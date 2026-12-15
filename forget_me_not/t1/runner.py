@@ -1,4 +1,4 @@
-"""T1 recurrent PPO launcher. Physics runs on CPU, the learner uses one chosen device."""
+"""T1 recurrent PPO launcher. MuJoCo or batched MJX-Warp physics with a Torch learner."""
 import argparse
 from contextlib import contextmanager, ExitStack
 import json
@@ -21,6 +21,8 @@ from .train import Stream, collect, make_optimizer, update
 def parser(server):
     name = "server" if server else "train"
     p = argparse.ArgumentParser(prog=f"./t1.sh {name}", description=__doc__)
+    p.add_argument("--engine", choices=("mujoco", "mjx-warp"),
+                   help="Default on CUDA server: mjx-warp. Use mujoco for CPU workers")
     p.add_argument("--profile", choices=["small", "paper"])
     p.add_argument("--device", default="cuda" if server else "cpu", help="cuda, cuda:N, cpu or auto")
     p.add_argument("--replay", choices=("packed", "serial"),
@@ -70,6 +72,13 @@ def configure(args, ckpt, server):
     if args.batch_envs is None:
         default = (16 if args.replay == "packed" else 4) if args.profile == "paper" else 32
         args.batch_envs = stored.get("batch_envs", default)
+    args.device = str(resolve_device(args.device))
+    args.engine = args.engine or ("mjx-warp" if server and args.device.startswith("cuda") else "mujoco")
+    if args.engine == "mjx-warp":
+        if args.workers:
+            raise ValueError("MJX-Warp runs one batch. Remove --workers or use --workers 0")
+        args.workers = 0
+        os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     if args.workers is None:
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         args.workers = min(max(cpu_count - 1, 0), 8, args.num_envs) if server else 0
@@ -86,7 +95,6 @@ def configure(args, ckpt, server):
         raise ValueError("--minibatches must be a positive divisor of --num-envs")
     args.batch_envs = min(args.num_envs // args.minibatches, args.batch_envs)
     args.workers = min(args.num_envs, args.workers)
-    args.device = str(resolve_device(args.device))
 
     env = dict(terrain="flat", wait_s=1., frequency=1.65, duty=.60, speed=.2, difficulty=1., approach_m=.30)
     fields = tuple(env)
@@ -204,7 +212,7 @@ def run(args, server=False):
             group["lr"] = args.lr
     samples = ckpt.get("total_samples", 0)
     del ckpt
-    training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay")}
+    training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine")}
     cfg = dict(vars(args), env=env, start=start, end=end, torch=str(torch.__version__),
                course=course.state() if course else None)
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)
@@ -220,7 +228,7 @@ def run(args, server=False):
         metrics_path = args.out / "metrics.jsonl"
         recover_log(metrics_path, start)
         log = stack.enter_context(metrics_path.open("a", buffering=1))
-        stream = Stream.start(model, args.num_envs, env, args.seed + start * args.num_envs, args.workers, course)
+        stream = Stream.start(model, args.num_envs, env, args.seed + start * args.num_envs, args.workers, course, args.engine)
         stack.callback(stream.envs.close)
         stop = stack.enter_context(stop_request())
         for iteration in range(start + 1, end + 1):
@@ -238,6 +246,9 @@ def run(args, server=False):
             metrics.update(stream.tracker.metrics(), total_samples=samples, collect_s=collected-begin,
                            update_s=finish-collected, samples_per_s=args.num_envs * args.steps / (finish-begin))
             if args.device.startswith("cuda"):
+                if args.engine == "mjx-warp":
+                    free, total = torch.cuda.mem_get_info(args.device)
+                    metrics["device_used_mib"] = (total - free) / 2**20
                 metrics["peak_cuda_mib"] = torch.cuda.max_memory_allocated(args.device) / 2**20
             line = json.dumps(dict(iteration=iteration, **metrics), allow_nan=False)
             archive = args.archive_every and iteration % args.archive_every == 0

@@ -56,18 +56,21 @@ class EpisodeTracker:
         self.finished = []
 
     def step(self, rewards, done, infos):
+        self.step_arrays(rewards, done, np.asarray([i["stage"] == "back" for i in infos]),
+                         np.asarray([i["progress"] for i in infos]), np.asarray([i["success"] for i in infos]))
+
+    def step_arrays(self, rewards, done, reverse, progress, wins):
         self.length += 1
         self.returns += rewards
-        self.reversed |= [info["stage"] == "back" for info in infos]
+        self.reversed |= reverse
         if not done.any():
             return
         ids = np.flatnonzero(done)
         for i in ids:
-            self.finished.append((self.length[i], self.returns[i], self.reversed[i],
-                                  infos[i]["progress"], infos[i]["success"]))
+            self.finished.append((self.length[i], self.returns[i], self.reversed[i], progress[i], wins[i]))
         if self.course:
             current = ids[self.generation[ids] == self.course.generation]
-            self.course.record(len(current), sum(infos[i]["success"] for i in current))
+            self.course.record(len(current), wins[current].sum())
             self.course.apply(self.config)
             self.generation[ids] = self.course.generation
         self.length[ids] = 0

@@ -3,9 +3,13 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 command="${1:-help}"
 if [[ $# -gt 0 ]]; then shift; fi
+export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
+if [[ "$command" == install && $# == 1 && "$1" == mjx ]]; then
+    exec bash "$root/scripts/t1_mjx_install.sh"
+fi
 if [[ "$command" == install ]]; then exec bash "$root/scripts/t1_install.sh" "$@"; fi
 if [[ -z "${T1_PYTHON:-}" ]]; then
-    for python_path in "$root/.venv-t1/bin/python" "${VIRTUAL_ENV:-/nonexistent}/bin/python" \
+    for python_path in "$root/.venv-t1-mjx/bin/python" "$root/.venv-t1/bin/python" "${VIRTUAL_ENV:-/nonexistent}/bin/python" \
         "$root/.venv/bin/python" "$HOME/mjlab_ws/t1_foothold/.venv/bin/python"; do
         if [[ -x "$python_path" ]]; then T1_PYTHON="$python_path"; break; fi
     done
@@ -23,5 +27,5 @@ case "$command" in
     doctor) exec "$py" -m forget_me_not.t1.doctor "$@" ;;
     test) exec "$py" -m unittest discover -s "$root/forget_me_not/t1" -t "$root" -v "$@" ;;
     board) exec "$py" -m tensorboard.main --logdir runs "$@" ;;
-    *) echo "Usage: $0 {install cu128|install cpu|doctor|test|server|train|eval|board} [options]. See T1.md." >&2; exit 2 ;;
+    *) echo "Usage: $0 {install mjx|install cu128|install cpu|doctor|test|server|train|eval|board} [options]. See T1.md." >&2; exit 2 ;;
 esac

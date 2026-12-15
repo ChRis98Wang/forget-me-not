@@ -25,7 +25,7 @@ def resolve_device(value):
     return torch.device("cuda", index)
 
 
-def check(request):
+def check(request, engine="mujoco"):
     import mujoco
     import numpy as np
     import tensorboard
@@ -39,13 +39,30 @@ def check(request):
           f"MuJoCo {mujoco.__version__} | NumPy {np.__version__} | "
           f"PyYAML {yaml.__version__} | TensorBoard {tensorboard.__version__}")
     device = resolve_device(request)
-    print(f"Physics CPU | policy {device} (requested {request})")
+    print(f"Physics {engine} | policy {device} (requested {request})")
     if device.type == "cuda":
         gpu = torch.cuda.get_device_properties(device)
         print(f"CUDA {torch.version.cuda} | {gpu.name} | {gpu.total_memory / 2**30:.1f} GiB")
 
     torch.set_num_threads(1)
     torch.manual_seed(0)
+    if engine == "mjx-warp":
+        from .train import Stream, collect, make_optimizer, update
+        model = T1Policy().to(device)
+        stream = Stream.start(model, 4, dict(terrain="stones", camera="tof_main", approach_m=.5),
+                              42, engine=engine)
+        try:
+            print(f"MJX {stream.envs.model.impl} | {stream.envs.device} | compiling first step", flush=True)
+            initial, batch = collect(model, stream, 11, compact=True)
+            if batch["depth_frames"].device != device or len(batch["depth_frames"]) < 3:
+                raise RuntimeError("Unexpected depth stream or device")
+            metrics = update(model, make_optimizer(model, 1.e-4), initial, batch, 1, 2, packed=True)
+            if not np.isfinite(list(metrics.values())).all():
+                raise RuntimeError("Non-finite PPO metrics")
+            print(f"OK | MJX-Warp | 4 worlds | 11 ticks | ToF | packed PPO loss {metrics['loss']:.5f}")
+        finally:
+            stream.envs.close()
+        return
     env = T1Env(terrain="stones", seed=0, camera="legacy")
     obs = env.reset()
     with torch.inference_mode():
@@ -70,9 +87,10 @@ def check(request):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda or cuda:N")
+    parser.add_argument("--engine", choices=("mujoco", "mjx-warp"), default="mujoco")
     args = parser.parse_args()
     try:
-        check(args.device)
+        check(args.device, args.engine)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"T1 preflight failed: {exc}\n")
 

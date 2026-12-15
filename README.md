@@ -11,15 +11,17 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 [T1 运行说明、训练与评测](T1.md) · [上游演示](https://github.com/amazon-far/forget-me-not/blob/b67573abc67d362c0c9d98946bd89760e75906ff/assets/teaser.gif)
 
-T1 使用独立的 MuJoCo + PyTorch 入口。Linux 单卡训练从平地开始，按往返成功率逐级增加踏石难度。默认使用前向 ToF 窗口估算外参、10 Hz 深度、50 Hz 动作和 1.65 Hz 对角步态时钟。无需子模块、数据集或预训练权重。
+T1 使用独立的 MJX-Warp + PyTorch 入口。Linux 单卡训练从平地开始，按往返成功率逐级增加踏石难度。默认使用前向 ToF 窗口估算外参、10 Hz 深度、50 Hz 动作和 1.65 Hz 对角步态时钟。无需子模块、数据集或预训练权重。
 
 ```bash
 git clone https://github.com/ChRis98Wang/forget-me-not.git
 cd forget-me-not
-git switch t1-fast-ppo
-./t1.sh install cu128
-./t1.sh test
-./t1.sh server
+git switch t1-mjx-warp
+unset T1_PYTHON
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=7
+./t1.sh install mjx
+./t1.sh doctor --device cuda --engine mjx-warp
+./t1.sh server --engine mjx-warp
 ```
 
 再次执行 `./t1.sh server` 自动从 `runs/t1_server/latest.pt` 续训。默认小模型，论文尺寸用 `./t1.sh server --profile paper --out runs/t1_paper`。旧版检查点首次切换建议追加 `--replay packed --batch-envs 16`。CPU 预检、[加速续训和单卡扩容](T1.md#旧模型加速续训)、监控与评测见 [T1.md](T1.md)。下方安装与运行步骤供原版 G1 使用。

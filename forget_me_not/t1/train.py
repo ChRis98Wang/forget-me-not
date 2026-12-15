@@ -1,4 +1,4 @@
-"""Recurrent PPO on CPU MuJoCo with the upstream Forget-Me-Not Torch actor."""
+"""Recurrent PPO on MuJoCo or MJX-Warp with the upstream Forget-Me-Not Torch actor."""
 from dataclasses import dataclass
 
 import numpy as np
@@ -119,15 +119,27 @@ class Stream:
     prior_pose: torch.Tensor
     fresh_ids: list
     tracker: EpisodeTracker
+    engine: str = "mujoco"
 
     @classmethod
-    def start(cls, model, count, env_cfg, seed, workers=0, course=None):
-        envs = VectorEnv(count, dict(env_cfg), seed, workers)
+    def start(cls, model, count, env_cfg, seed, workers=0, course=None, engine="mujoco"):
+        state = model.initial(count)
+        if engine == "mjx-warp":
+            if workers:
+                raise ValueError("MJX-Warp uses a single batched simulation. Set --workers 0")
+            try:
+                from .mjx_env import WarpEnv
+            except ImportError as exc:
+                raise ValueError(f"Run ./t1.sh install mjx before using MJX-Warp ({exc})") from exc
+            envs = WarpEnv(count, env_cfg, seed, state.device)
+        elif engine == "mujoco":
+            envs = VectorEnv(count, dict(env_cfg), seed, workers)
+        else:
+            raise ValueError(f"Unknown physics engine: {engine}")
         try:
-            state = model.initial(count)
-            obs = _device_obs(envs.reset(), state.device)
+            obs = envs.reset() if engine == "mjx-warp" else _device_obs(envs.reset(), state.device)
             return cls(envs, obs, state, obs["pose"], list(range(count)),
-                       EpisodeTracker(count, env_cfg, course))
+                       EpisodeTracker(count, env_cfg, course), engine)
         except BaseException:
             envs.close()
             raise
@@ -147,30 +159,43 @@ def collect(model, stream, steps, *, compact=False):
         dist = _distribution(model, mean)
         raw = dist.sample()
         # Keep the pre-clipping Gaussian variable for likelihood ratios.
-        rows, rewards, terms, timeouts, infos = stream.envs.step(raw.clamp(-1, 1).cpu().numpy())
-        done = terms | timeouts
-        stream.tracker.step(rewards, done, infos)
-        if timeouts.any():
-            # The reset observation is not a valid bootstrap for the expired episode.
-            terminal_rows = {k: rows[k][timeouts] for k in ("proprio", "command", "velocity", "height")}
-            time_limits.append((tick, np.flatnonzero(timeouts), _value(model, _device_obs(terminal_rows, device))))
-        if done.any():
-            reset = stream.envs.reset_done(done, dict(stream.tracker.config))
-            for key in rows:
-                rows[key][done] = reset[key]
-        mask = torch.from_numpy(done).to(device, non_blocking=True)
+        action = raw.clamp(-1, 1)
+        if stream.engine == "mjx-warp":
+            rows, info, done, timeouts, fresh = stream.envs.step_torch(action, stream.tracker)
+            mask = info["done"]
+            if timeouts.any():
+                ids = np.flatnonzero(timeouts)
+                time_limits.append((tick, ids, _value(model, rows)[ids]))
+            if done.any():
+                rows = stream.envs.reset_done(done, stream.tracker.config)
+            stream.obs = rows
+        else:
+            rows, rewards, terms, timeouts, infos = stream.envs.step(action.cpu().numpy())
+            done = terms | timeouts
+            stream.tracker.step(rewards, done, infos)
+            if timeouts.any():
+                terminal = {k: rows[k][timeouts] for k in ("proprio", "command", "velocity", "height")}
+                time_limits.append((tick, np.flatnonzero(timeouts), _value(model, _device_obs(terminal, device))))
+            if done.any():
+                reset = stream.envs.reset_done(done, dict(stream.tracker.config))
+                for key in rows:
+                    rows[key][done] = reset[key]
+            mask = torch.from_numpy(done).to(device, non_blocking=True)
+            info = dict(reward=rewards, timeout=timeouts, done=mask,
+                        **{k: [i[k] for i in infos] for k in ("fall", "outside", "success", "gait_match")})
+            fresh = np.flatnonzero(rows["fresh"])
+            if compact:
+                images = rows.pop("depth")
+            stream.obs = _device_obs(rows, device)
         data.append(dict(**obs, raw=raw, choice=choice, old_logp=dist.log_prob(raw).sum(-1),
-                         done=mask, target_step=_local_step(stream.prior_pose, obs["pose"]),
-                         reward=rewards, timeout=timeouts,
-                         **{k: [info[k] for info in infos] for k in ("fall", "outside", "success", "gait_match")}))
-        fresh = np.flatnonzero(rows["fresh"])
+                         target_step=_local_step(stream.prior_pose, obs["pose"]), **info))
         if compact:
             data[-1].pop("depth")
             camera.record(stream.fresh_ids)
-            current = camera.advance(rows.pop("depth"), fresh)
-            stream.obs = dict(_device_obs(rows, device), depth=current)
-        else:
-            stream.obs = _device_obs(rows, device)
+            if stream.engine == "mjx-warp":
+                camera.current = stream.obs["depth"]
+            else:
+                stream.obs["depth"] = camera.advance(images, fresh)
         stream.fresh_ids = fresh.tolist()
         if done.any():
             stream.state = new_state.masked_fill_(mask[:, None], 0.)

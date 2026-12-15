@@ -8,3 +8,4 @@ runs/
 .venv-t1/
 build/
 dist/
+.venv-t1-mjx/

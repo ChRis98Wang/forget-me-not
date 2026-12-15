@@ -1,0 +1,170 @@
+"""One fixed-topology MJX-Warp batch, sharing a device with the Torch learner."""
+import jax
+import jax.numpy as jnp
+import mujoco
+from mujoco import mjx
+import numpy as np
+import torch
+
+from forget_me_not.environments.jax import foot_force, terrain
+from . import depth, gait, mjx_task
+from .env import _layout, _scene, _PIT
+
+
+def _torch(tree):
+    return jax.tree.map(torch.from_dlpack, tree)
+
+
+def _device(device):
+    if device.type == "cpu":  # Explicit CPU test with the same Warp implementation.
+        return jax.devices("cpu")[0]
+    try:
+        gpus = jax.devices("gpu")
+    except RuntimeError as exc:
+        raise ValueError("No JAX GPU backend. Run ./t1.sh install mjx and check CUDA_VISIBLE_DEVICES") from exc
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    if idx >= len(gpus):
+        raise ValueError("Torch and JAX must see the same GPU. Select it with CUDA_VISIBLE_DEVICES")
+    return gpus[idx]
+
+
+class WarpEnv:
+    """Use MJX's Warp implementation for both forward and all physical substeps."""
+
+    def __init__(self, count, cfg, seed, device):
+        self.device = _device(device)
+        self.count, self.cfg = count, dict(cfg)
+        self.rng = [np.random.default_rng(seed + i) for i in range(count)]
+        # Keep one topology even when the curriculum mixes old and new levels.
+        self.layouts = np.broadcast_to(_layout(np.random.default_rng(0)), (count, 12, 5)).astype(np.float32)
+        self.stones = np.zeros(count, bool)
+        m = _scene(self.layouts[0])
+        m.opt.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+        m.opt.iterations = 4
+        m.opt.ls_iterations = 4
+        m.opt.impratio = 10.
+        self.task = mjx_task.Task(m, cfg)
+        self.substeps = round(gait.DT / m.opt.timestep)
+        if not np.isclose(gait.DT, self.substeps * m.opt.timestep):
+            raise ValueError("The simulation step must divide the policy period")
+        self.tiles = np.array([m.geom(f"tile_{i}").id for i in range(12)])
+        self.floor = m.geom("floor").id
+        self.world = m.geom_bodyid == 0
+        self.feet = np.full(m.ngeom, -1, np.int32)
+        for k, leg in enumerate(gait.LEGS):
+            self.feet[m.geom("foot_" + leg).id] = k
+        self.home = m.key("home").qpos.astype(np.float32)
+        self.capacity = count * 96
+        self.njmax = 576
+        self.base = mjx.put_model(m, device=self.device, impl="warp")
+        template = mjx.make_data(m, device=self.device, impl="warp",
+                                 naconmax=self.capacity, njmax=self.njmax)
+        with jax.default_device(self.device):
+            qpos = jnp.broadcast_to(template.qpos, (count, m.nq))
+            # Warp's shared contact buffers must not be broadcast per environment.
+            self.data = jax.vmap(lambda q: template.replace(qpos=q))(qpos)
+            self.state = dict(phase=jnp.zeros(count, jnp.float32), speed=jnp.zeros(count, jnp.float32),
+                              prev=jnp.zeros((count, 12), jnp.float32), steps=jnp.zeros(count, jnp.int32),
+                              waited=jnp.zeros(count, jnp.int32), stage=jnp.zeros(count, jnp.int32),
+                              image=jnp.zeros((count, depth.HEIGHT, depth.WIDTH), jnp.float32),
+                              stones=jnp.zeros(count, bool), layout=jnp.zeros((count, 12, 5), jnp.float32))
+        self._reset = jax.jit(self._reset_batch)
+        self._advance = jax.jit(self._step_batch)
+
+    def _vmap(self, fn, model, data):
+        axes = jax.tree.map(lambda x, base: 0 if jnp.ndim(x) == jnp.ndim(base) + 1 else None,
+                            model, self.base)
+        return jax.vmap(fn, in_axes=(axes, 0))(model, data)
+
+    def _reset_batch(self, data, state, mask, layout, stones):
+        def replace(x, value=0):
+            return jnp.where(mask.reshape((-1,) + (1,) * (x.ndim-1)), value, x)
+
+        state = dict(jax.tree.map(replace, state), layout=layout, stones=stones)
+        pos, half = mjx_task.terrain_boxes(layout, stones)
+        # Explicitly introduce the world axis, including when nworld == ngeom.
+        fields = {}
+        for name in ("geom_size", "geom_pos", "geom_aabb", "geom_rbound"):
+            field = getattr(self.base, name)
+            fields[name] = jnp.broadcast_to(field, (self.count, *field.shape))
+        model = terrain.write_box_model(self.base.replace(**fields), self.tiles, pos, half)
+        floor = jnp.where(stones, _PIT, 0.)
+        model = model.replace(geom_pos=model.geom_pos.at[:, self.floor, 2].set(floor))
+        data = data.replace(qpos=replace(data.qpos, jnp.asarray(self.home)), qvel=replace(data.qvel),
+                            time=replace(data.time), ctrl=replace(data.ctrl, mjx_task._f32(gait.HOME)),
+                            qacc_warmstart=replace(data.qacc_warmstart))
+        # Static world positions are initialized only once in Warp.
+        data = terrain.write_box_geom_xpos(data, self.tiles, pos)
+        data = data.replace(geom_xpos=data.geom_xpos.at[:, self.floor, 2].set(floor))
+        data = self._vmap(mjx.forward, model, data)
+        obs = self.task.observe(data, state)
+        return model, data, dict(state, image=obs["depth"]), obs
+
+    def _contact(self, data):
+        geom, world, valid, _, forces = foot_force._decode(data, True, self.count)
+        a, b = geom.T
+        first = jnp.asarray(self.world)[a]
+        second = jnp.asarray(self.world)[b]
+        foot = jnp.asarray(self.feet)[jnp.where(first, b, a)]
+        keep = valid & (first ^ second) & (foot >= 0)
+        fz = jnp.where(first, forces[:, 2], -forces[:, 2])
+        # Drop inactive buffer slots instead of accumulating their zeroes on world 0.
+        index = jnp.where(keep, world * 4 + foot, self.count * 4)
+        loads = jnp.zeros(self.count * 4).at[index].add(fz, mode="drop")
+        impl = data._impl
+        hit = valid & ((a == self.floor) | (b == self.floor)) & (impl.contact__dist <= 0)
+        pit = jnp.zeros(self.count, jnp.int32).at[jnp.where(hit, world, self.count)].add(1, mode="drop")
+        overflow = (impl.nacon.max() > self.capacity) | (impl.nefc.max() > self.njmax)
+        return loads.reshape(self.count, 4), pit > 0, overflow
+
+    def _step_batch(self, model, data, state, action):
+        spec = self.task
+        ctrl, phase, speed, stance, lift = mjx_task.targets(
+            state["phase"], state["speed"], spec.command(state["stage"]), action, spec.frequency, spec.duty)
+
+        def substep(_, carry):
+            d, load, pit, overflow = carry
+            d = self._vmap(mjx.step, model, d)
+            dz, hit, full = self._contact(d)
+            return d, load + dz, pit | hit, overflow | full
+
+        initial = (data.replace(ctrl=ctrl), jnp.zeros_like(lift), jnp.zeros(self.count, bool), jnp.array(False))
+        data, load, pit, overflow = jax.lax.fori_loop(0, self.substeps, substep, initial)
+        data = self._vmap(mjx.forward, model, data)
+        state, metrics, progress = spec.finish(data, state, action, phase, speed, stance, lift,
+                                               load / self.substeps > 2., pit)
+        obs = spec.observe(data, state)
+        # One small host transfer for the existing episode tracker and asynchronous camera scheduler.
+        status = jnp.stack((metrics["done"], metrics["timeout"], obs["fresh"], metrics["reward"],
+                            state["stage"] == 2, progress, metrics["success"],
+                            jnp.broadcast_to(overflow, (self.count,))), -1)
+        return data, dict(state, image=obs["depth"]), obs, metrics, status
+
+    def reset(self):
+        return self.reset_done(np.ones(self.count, bool), self.cfg)
+
+    def reset_done(self, done, cfg):
+        # Match the CPU random stream of each robot. Only draw layouts for new episodes.
+        self.stones[done] = cfg["terrain"] == "stones"
+        for i in np.flatnonzero(done & self.stones):
+            self.layouts[i] = _layout(self.rng[i], cfg.get("difficulty", 1.), self.task.approach)
+        with jax.default_device(self.device):
+            self.model, self.data, self.state, obs = self._reset(
+                self.data, self.state, jnp.asarray(done), jnp.array(self.layouts), jnp.array(self.stones))
+        return _torch(obs)
+
+    def step_torch(self, action, tracker):
+        with jax.default_device(self.device):
+            a = jax.dlpack.from_dlpack(action.contiguous())
+            self.data, self.state, obs, metrics, status = self._advance(self.model, self.data, self.state, a)
+        done, timeout, fresh, reward, reverse, progress, wins, overflow = np.asarray(status).T
+        if overflow.any():
+            raise RuntimeError("MJX-Warp contact or constraint buffer overflow")
+        if not np.isfinite(reward).all():
+            raise FloatingPointError("Non-finite MJX-Warp reward")
+        done = done.astype(bool)
+        tracker.step_arrays(reward, done, reverse.astype(bool), progress, wins.astype(bool))
+        return _torch(obs), _torch(metrics), done, timeout.astype(bool), np.flatnonzero(fresh.astype(bool) | done)
+
+    def close(self):
+        self.model = self.state = self.data = None
