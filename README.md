@@ -11,7 +11,17 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 [T1 运行说明、训练与评测](T1.md) · [上游演示](https://github.com/amazon-far/forget-me-not/blob/b67573abc67d362c0c9d98946bd89760e75906ff/assets/teaser.gif)
 
-本分支新增 T1 四足踏石往返任务。先运行 `./t1.sh test`，再用 `./t1.sh eval --reference --terrain flat --episodes 1` 检查 1.65 Hz 对角小跑。T1 使用独立的 MuJoCo + PyTorch 入口，下面的安装和运行步骤供原版 G1 使用。
+本分支新增 T1 四足踏石往返任务，使用独立的 MuJoCo + PyTorch 入口。克隆后按 [T1.md](T1.md) 安装依赖，再运行测试与 1.65 Hz 对角小跑。无需下载权重或初始化子模块。
+
+```bash
+git clone https://github.com/ChRis98Wang/forget-me-not.git
+cd forget-me-not
+# 按 T1.md 创建 Python 环境后执行
+./t1.sh test
+./t1.sh eval --reference --terrain flat --episodes 1
+```
+
+下方的安装和运行步骤供原版 G1 使用。
 
 ## Overview
 
