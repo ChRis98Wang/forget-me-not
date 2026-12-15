@@ -92,49 +92,71 @@ class T1Policy(nn.Module):
         x = torch.cat((proprio * self.scale, command, 5 * height, velocity), -1)
         return self.critic(x).squeeze(-1)
 
-    def act(self, proprio, command, depth, fresh, state, *, replay_choice=None):
+    def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None):
         """Process one 20 ms tick. Inputs are batched; depth is optical Z in metres.
 
         During replay pass each tick's original aux['choice']. Reset done rows to
         zero before the next episode. Detach state only at rollout boundaries.
+        When the CPU already knows which rows got a frame, pass their indices
+        in fresh_ids (equivalent to fresh.nonzero().flatten().tolist()). This
+        avoids a device-to-host synchronization on each CUDA control tick.
         """
         a = self.actor
         n = a.state_dim - a.odometer_side_state_dim
         memory, odo, vision = state.split((n, a.odometer_side_state_dim, self.depth_dim), dim=-1)
         p = proprio * self.scale
         x = a.odo_encoder(torch.cat((p, a.mirror_observation(p)), dim=0))
+        # Recurrent Linear and LayerNorm save their inputs for backward.
+        # A tiny view would pin the whole 200-token state for every 50 Hz tick.
+        if torch.is_grad_enabled():
+            odo = odo.clone()
         increments, next_odo = a._side_odometer_step(
             torch.cat(x.chunk(2), dim=-1), odo[None], a.reference_step_input(p)
         )
         step = increments[:, :3]
-        ids = fresh.nonzero(as_tuple=True)[0]
-        if ids.numel():
-            image = depth.index_select(0, ids).flatten(1).clamp(.2, 4.)
+        ids = fresh.nonzero(as_tuple=True)[0] if fresh_ids is None else fresh_ids
+        count = len(ids)
+        full = count > 0 and count == len(p)
+        if count:
+            if not full:
+                ids = torch.as_tensor(ids, dtype=torch.long).to(p.device, non_blocking=True)
+            image = (depth if full else depth.index_select(0, ids)).flatten(1).clamp(.2, 4.)
             latent = a.observation_encoders["actor_obs_camera_depth"]((image - 2.1) / 1.9)
-            vision = vision.index_copy(0, ids, latent)
+            vision = latent if full else vision.index_copy(0, ids, latent)
         features = torch.cat((p, command, vision), dim=-1)
         residual = a.residual_encoder(features)
-        # Advance existing pose tags at 50 Hz. _backbone_step performs this
-        # itself on fresh rows, so pass the unadvanced rows into that method.
-        valid = memory[:, a.cache_state_dim - a.memory_length:a.cache_state_dim] > .5
-        tags = pose_advance_torch(a._split_pose(memory), step.detach()) * valid[:, None]
-        updated = torch.cat((memory[:, :-3*a.memory_length], tags.flatten(1)), dim=1)
-        choice = fresh.new_zeros((len(p), a.long_term_length))
-        if ids.numel():
-            token = a.memory_encoder(features.index_select(0, ids))
-            active = memory.index_select(0, ids).clone()
-            # Gate by actual arrivals rather than by a global modulo counter.
+        if count:
+            token = a.memory_encoder(features if full else features.index_select(0, ids))
+            # Only change the counter on a private copy. index_select already
+            # returns independent storage for asynchronous arrivals.
+            active = memory.clone() if full else memory.index_select(0, ids)
             active[:, a.cache_state_dim + a.memory_dim] = a.frame_stride
-            a._pose_step = step.detach().index_select(0, ids)
+            a._pose_step = step.detach() if full else step.detach().index_select(0, ids)
+            if replay_choice is not None and not full:
+                replay_choice = replay_choice.index_select(0, ids)
             _, new, selected = a._backbone_step(
                 token, active[None], sequence_grad=True, return_choice=True,
-                replay_choice=None if replay_choice is None else replay_choice.index_select(0, ids),
+                replay_choice=replay_choice,
             )
-            updated = updated.index_copy(0, ids, new[0])
-            choice = choice.index_copy(0, ids, selected)
+        if full:
+            # The backbone already advanced every pose and produced every row.
+            updated = torch.cat((new[0], next_odo[0], vision), -1)
+            choice = selected
+        else:
+            # Hold the cache and move pose tags on non-camera ticks. Assemble
+            # once, then patch any fresh rows before using the new tensor.
+            valid = memory[:, a.cache_state_dim - a.memory_length:a.cache_state_dim] > .5
+            tags = pose_advance_torch(a._split_pose(memory), step.detach()) * valid[:, None]
+            updated = torch.cat((memory[:, :-3*a.memory_length], tags.flatten(1), next_odo[0], vision), -1)
+            choice = p.new_zeros((len(p), a.long_term_length), dtype=torch.bool)
+            if count:
+                updated[:, :n].index_copy_(0, ids, new[0])
+                choice.index_copy_(0, ids, selected)
         readout = updated[:, a.cache_state_dim:a.cache_state_dim + a.memory_dim]
+        if torch.is_grad_enabled():
+            readout = readout.clone()
         head = a._with_estimate(a._head_input(readout, residual), increments)
         mean = a.module(head)
         aux = dict(height=a.aux_terrain_prediction, velocity=a.aux_odometry_prediction,
                    stationary=a.aux_stationary_logit, step=step, choice=choice)
-        return mean, torch.cat((updated, next_odo[0], vision), -1), aux
+        return mean, updated, aux

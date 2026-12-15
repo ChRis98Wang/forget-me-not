@@ -89,6 +89,52 @@ class PolicyTest(unittest.TestCase):
             _, _, changed = train._act(self.m, dict(obs, command=-obs["command"], depth=obs["depth"] * .5), state)
             torch.testing.assert_close(changed["step"], aux["step"])
 
+    def test_host_arrivals_match_independent_sequences(self):
+        # A synchronized rollout becomes asynchronous when one robot resets.
+        # Compare both recurrent gradients and values to separate policy calls.
+        frames = torch.tensor([[1, 1, 1], [0, 0, 0], [0, 1, 0], [1, 0, 1]], dtype=torch.bool)
+        p, c = torch.randn(4, 3, 44), torch.randn(4, 3, 3)
+        depth = torch.rand(4, 3, 42, 72, requires_grad=True)
+
+        def unroll(rows, host_ids):
+            state = self.m.initial(len(rows))
+            actions = []
+            for t, fresh in enumerate(frames[:, rows]):
+                old = state.detach().clone()
+                ids = fresh.nonzero().flatten().tolist() if host_ids else None
+                mean, nxt, aux = self.m.act(p[t, rows], c[t, rows], depth[t, rows], fresh,
+                                            state, fresh_ids=ids)
+                torch.testing.assert_close(state, old)
+                actions.append(torch.cat((mean, aux["height"], aux["step"]), -1))
+                state = nxt
+            return torch.stack(actions, 1), state
+
+        batched = unroll([0, 1, 2], True)
+        singles = [unroll([i], False) for i in range(3)]
+        separate = tuple(torch.cat(group) for group in zip(*singles))
+        torch.testing.assert_close(batched, separate)
+        variables = (depth, self.m.actor.layers[0].v_proj.weight, self.m.actor.odo_head.weight)
+        g, reference = [torch.autograd.grad(x.square().mean(), variables) for x, _ in (batched, separate)]
+        torch.testing.assert_close(g, reference)
+        self.assertFalse(g[0][~frames].any())
+        self.assertGreater(g[0][frames].abs().sum().item(), 0.)
+
+    def test_stale_tick_does_not_pin_backbone_cache(self):
+        # A small view saved for the GRU or action head would hold all 200
+        # entries until backward, even on a tick with no new image.
+        state = self.m.initial(2).requires_grad_()
+        saved = set()
+
+        def pack(x):
+            saved.add(x.untyped_storage().data_ptr())
+            return x
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda x: x):
+            _, nxt, _ = self.m.act(torch.zeros(2, 44), torch.zeros(2, 3), torch.zeros(2, 42, 72),
+                                   torch.zeros(2, dtype=torch.bool), state, fresh_ids=[])
+        self.assertNotIn(state.untyped_storage().data_ptr(), saved)
+        self.assertNotIn(nxt.untyped_storage().data_ptr(), saved)
+
     def test_replay_done_boundary_and_ppo_update(self):
         stream = train.Stream.start(self.m, 2, dict(terrain="stones"), 27)
         stream.envs[0].max_steps = 3

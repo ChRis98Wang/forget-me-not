@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from forget_me_not.t1 import gait
+from forget_me_not.t1 import depth, gait
 from forget_me_not.t1.env import T1Env
 
 ZERO = np.zeros(12, dtype=np.float32)
@@ -48,6 +48,28 @@ class T1GaitTests(unittest.TestCase):
 
 
 class T1EnvTests(unittest.TestCase):
+    def test_front_window_sees_both_first_stones(self):
+        # Reproject real MuJoCo hits at the home pose onto the first tile tops.
+        rays, lengths = depth._rays(7.5)
+        for seed in range(8):
+            env = T1Env(terrain="stones", seed=seed, camera="tof_main", approach_m=.50)
+            obs = env.reset()
+            origin = obs["pose"][:3] + (.286, 0., -.014)
+            points = origin + rays * (lengths * obs["depth"].ravel())[:, None]
+            for tile in env.boxes[2:4]:
+                inside = (np.abs(points[:, :2] - tile[:2]) < tile[2:4]).all(-1)
+                self.assertGreater(np.sum(inside & (np.abs(points[:, 2] - tile[4]) < 1.e-5)), 10)
+
+    def test_custom_mount_does_not_change_clock_or_physics(self):
+        a = T1Env(camera="tof_main", mount=list(depth.MOUNT), pitch_deg=depth.PITCH_DEG)
+        b = T1Env()
+        np.testing.assert_array_equal(a.reset()["depth"], b.reset()["depth"])
+        for i in range(1, 6):
+            left, right = a.step(ZERO)[0], b.step(ZERO)[0]
+            self.assertEqual(left["fresh"], i == 5)
+            for key in ("depth", "proprio", "pose"):
+                np.testing.assert_array_equal(left[key], right[key])
+
     def test_robot_and_physics(self):
         env = T1Env()
         obs = env.reset()

@@ -1,16 +1,13 @@
 """Recurrent PPO on CPU MuJoCo with the upstream Forget-Me-Not Torch actor."""
-import argparse
 from dataclasses import dataclass
-import json
-from pathlib import Path
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 from torch.distributions import Normal
 
-from .env import T1Env
-from .policy import T1Policy
+from .curriculum import EpisodeTracker
+from .vector import VectorEnv
 
 
 def stack_obs(rows, device):
@@ -21,13 +18,13 @@ def _value(model, obs):
     return model.value(obs["proprio"], obs["command"], obs["height"], obs["velocity"])
 
 
-def _act(model, obs, state, choice=None):
+def _act(model, obs, state, choice=None, fresh_ids=None):
     return model.act(obs["proprio"], obs["command"], obs["depth"], obs["fresh"],
-                     state, replay_choice=choice)
+                     state, replay_choice=choice, fresh_ids=fresh_ids)
 
 
 def _distribution(model, mean):
-    return Normal(mean, model.log_std.clamp(-5., -.5).exp())
+    return Normal(mean, model.log_std.clamp(-5., -.5).exp(), validate_args=False)
 
 
 def _local_step(old, new):
@@ -49,52 +46,79 @@ def advantages(reward, value, bootstrap, done, gamma=.99, lam=.95):
     return gae
 
 
+def _device_obs(rows, device):
+    return {k: torch.from_numpy(v).to(device, non_blocking=True) for k, v in rows.items()}
+
+
 @dataclass
 class Stream:
-    envs: list
+    envs: VectorEnv
     obs: dict
     state: torch.Tensor
     prior_pose: torch.Tensor
+    fresh_ids: list
+    tracker: EpisodeTracker
 
     @classmethod
-    def start(cls, model, count, env_cfg, seed):
-        envs = [T1Env(**env_cfg, seed=seed + i) for i in range(count)]
-        state = model.initial(count)
-        obs = stack_obs([e.reset() for e in envs], state.device)
-        return cls(envs, obs, state, obs["pose"])
+    def start(cls, model, count, env_cfg, seed, workers=0, course=None):
+        envs = VectorEnv(count, dict(env_cfg), seed, workers)
+        try:
+            state = model.initial(count)
+            obs = _device_obs(envs.reset(), state.device)
+            return cls(envs, obs, state, obs["pose"], list(range(count)),
+                       EpisodeTracker(count, env_cfg, course))
+        except BaseException:
+            envs.close()
+            raise
 
 
 @torch.no_grad()
 def collect(model, stream, steps):
     initial = stream.state.detach()
-    data = []
+    data, time_limits = [], []
     device = initial.device
-    for _ in range(steps):
+    for tick in range(steps):
         obs = stream.obs
-        mean, new_state, aux = _act(model, obs, stream.state)
+        mean, new_state, aux = _act(model, obs, stream.state, fresh_ids=stream.fresh_ids)
         dist = _distribution(model, mean)
         raw = dist.sample()
-        # Store the pre-clipping Gaussian variable for likelihood ratios.
-        result = [env.step(a) for env, a in zip(stream.envs, raw.clamp(-1, 1).cpu().numpy())]
-        rows, rewards, terms, timeouts, infos = zip(*result)
-        terminated = torch.tensor(terms, device=device)
-        done = terminated | torch.tensor(timeouts, device=device)
-        final = stack_obs(rows, device)
-        bootstrap = _value(model, final).masked_fill(terminated, 0.)
+        # Keep the pre-clipping Gaussian variable for likelihood ratios.
+        rows, rewards, terms, timeouts, infos = stream.envs.step(raw.clamp(-1, 1).cpu().numpy())
+        done = terms | timeouts
+        stream.tracker.step(rewards, done, infos)
+        if timeouts.any():
+            # The reset observation is not a valid bootstrap for the expired episode.
+            terminal_rows = {k: rows[k][timeouts] for k in ("proprio", "command", "velocity", "height")}
+            time_limits.append((tick, np.flatnonzero(timeouts), _value(model, _device_obs(terminal_rows, device))))
+        if done.any():
+            reset = stream.envs.reset_done(done, dict(stream.tracker.config))
+            for key in rows:
+                rows[key][done] = reset[key]
+        mask = torch.from_numpy(done).to(device, non_blocking=True)
         data.append(dict(**obs, raw=raw, choice=aux["choice"], old_logp=dist.log_prob(raw).sum(-1),
-                         value=_value(model, obs), bootstrap=bootstrap, done=done,
-                         target_step=_local_step(stream.prior_pose, obs["pose"]),
-                         reward=torch.tensor(rewards, device=device, dtype=torch.float32),
-                         **{k: torch.tensor([info[k] for info in infos], device=device)
-                            for k in ("fall", "success", "gait_match")}))
-        if any(terms) or any(timeouts):
-            final = stack_obs([env.reset() if t or u else row for env, t, u, row in
-                               zip(stream.envs, terms, timeouts, rows)], device)
-        stream.state = new_state.masked_fill(done[:, None], 0.)
-        stream.prior_pose = torch.where(done[:, None], final["pose"], obs["pose"])
-        stream.obs = final
-    batch = {k: torch.stack([row[k] for row in data]) for k in data[0]}
-    gae = advantages(batch["reward"], batch["value"], batch["bootstrap"], batch["done"])
+                         done=mask, target_step=_local_step(stream.prior_pose, obs["pose"]),
+                         reward=rewards, timeout=timeouts,
+                         **{k: [info[k] for info in infos] for k in ("fall", "outside", "success", "gait_match")}))
+        stream.obs = _device_obs(rows, device)
+        stream.fresh_ids = np.flatnonzero(rows["fresh"]).tolist()
+        if done.any():
+            stream.state = new_state.masked_fill(mask[:, None], 0.)
+            stream.prior_pose = torch.where(mask[:, None], stream.obs["pose"], obs["pose"])
+        else:
+            stream.state, stream.prior_pose = new_state, obs["pose"]
+    batch = {}
+    for key, first in data[0].items():
+        values = [row[key] for row in data]
+        batch[key] = (torch.stack(values) if isinstance(first, torch.Tensor)
+                      else torch.from_numpy(np.asarray(values)).to(device, non_blocking=True))
+    # The critic is feed-forward. Evaluate the entire sequence in one pass.
+    batch["value"] = _value(model, batch)
+    bootstrap = torch.cat((batch["value"][1:], _value(model, stream.obs)[None]))
+    bootstrap.masked_fill_(batch["done"], 0.)
+    for tick, ids, values in time_limits:
+        bootstrap[tick, ids] = values
+    batch["bootstrap"] = bootstrap
+    gae = advantages(batch["reward"], batch["value"], bootstrap, batch["done"])
     batch["returns"] = gae + batch["value"]
     batch["adv"] = (gae - gae.mean()) / gae.std(unbiased=False).clamp_min(1e-6)
     return initial, batch
@@ -104,11 +128,14 @@ def replay(model, initial, batch):
     """Unroll each environment in order. Keep pre-rollout history as constant keys."""
     state = initial.detach()
     records = []
+    arrivals, resets = torch.stack((batch["fresh"], batch["done"])).cpu().numpy()
     for i, done in enumerate(batch["done"]):
         obs = {key: batch[key][i] for key in ("proprio", "command", "depth", "fresh")}
-        mean, state, aux = _act(model, obs, state, batch["choice"][i])
+        mean, state, aux = _act(model, obs, state, batch["choice"][i],
+                                 np.flatnonzero(arrivals[i]).tolist())
         records.append(dict(mean=mean, **aux))
-        state = state.masked_fill(done[:, None], 0.)
+        if resets[i].any():
+            state = state.masked_fill(done[:, None], 0.)
     return {k: torch.stack([r[k] for r in records]) for k in records[0]}
 
 
@@ -130,34 +157,50 @@ def odometer_loss(prediction, target, done):
     return delta + 10 * torch.stack(errors).square().mean()
 
 
-def update(model, optimizer, initial, batch, epochs):
-    for epoch in range(epochs):
-        out = replay(model, initial, batch)
-        dist = _distribution(model, out["mean"])
-        logratio = dist.log_prob(batch["raw"]).sum(-1) - batch["old_logp"]
-        ratio = logratio.exp()
-        adv = batch["adv"]
-        policy = -torch.minimum(ratio * adv, ratio.clamp(.9, 1.1) * adv).mean()
-        critic = .5 * F.mse_loss(_value(model, batch), batch["returns"])
-        height = F.smooth_l1_loss(out["height"], batch["height"], beta=.05)
-        velocity = F.mse_loss(out["velocity"], batch["velocity"][..., :2])
-        still = (batch["velocity"][..., :2].norm(dim=-1) < .05).float()
-        stationary = F.binary_cross_entropy_with_logits(out["stationary"], still)
-        odo = odometer_loss(out["step"], batch["target_step"], batch["done"])
-        entropy = dist.entropy().sum(-1).mean()
-        loss = policy + critic + 2 * height + velocity + .1 * stationary + odo - .002 * entropy
+def _loss(model, initial, batch):
+    out = replay(model, initial, batch)
+    dist = _distribution(model, out["mean"])
+    logratio = dist.log_prob(batch["raw"]).sum(-1) - batch["old_logp"]
+    ratio = logratio.exp()
+    adv = batch["adv"]
+    policy = -torch.minimum(ratio * adv, ratio.clamp(.9, 1.1) * adv).mean()
+    critic = .5 * F.mse_loss(_value(model, batch), batch["returns"])
+    height = F.smooth_l1_loss(out["height"], batch["height"], beta=.05)
+    velocity = F.mse_loss(out["velocity"], batch["velocity"][..., :2])
+    still = (batch["velocity"][..., :2].norm(dim=-1) < .05).float()
+    stationary = F.binary_cross_entropy_with_logits(out["stationary"], still)
+    odo = odometer_loss(out["step"], batch["target_step"], batch["done"])
+    entropy = dist.entropy().sum(-1).mean()
+    loss = policy + critic + 2 * height + velocity + .1 * stationary + odo - .002 * entropy
+    stats = dict(loss=loss, policy=policy, critic=critic, height_loss=height, velocity_loss=velocity,
+                 odometer_loss=odo, standing_loss=stationary, approx_kl=(ratio-1-logratio).mean(),
+                 clip_fraction=((ratio - 1).abs() > .1).float().mean(), entropy=entropy)
+    return loss, {k: v.detach() for k, v in stats.items()}
+
+
+def update(model, optimizer, initial, batch, epochs, batch_envs=None):
+    """Accumulate across environment slices. Never split a recurrent time axis."""
+    count = len(initial)
+    width = batch_envs or count
+    for _ in range(epochs):
         optimizer.zero_grad(set_to_none=True)
-        loss.backward()
+        stats = {}
+        for lo in range(0, count, width):
+            part = slice(lo, lo + width)
+            weight = min(width, count - lo) / count
+            loss, metrics = _loss(model, initial[part], {k: v[:, part] for k, v in batch.items()})
+            (weight * loss).backward()
+            for key, value in metrics.items():
+                stats[key] = stats.get(key, 0.) + weight * value
         # Clip optimizer groups separately, keeping the supervised GRU independent.
         for group in optimizer.param_groups:
             torch.nn.utils.clip_grad_norm_(group["params"], 1., error_if_nonfinite=True)
         optimizer.step()
-    return {k: float(x.detach()) for k, x in dict(
-        loss=loss, policy=policy, critic=critic, height_loss=height, velocity_loss=velocity,
-        odometer_loss=odo, standing_loss=stationary, approx_kl=(ratio-1-logratio).mean(),
-        reward=batch["reward"].mean(), gait_match=batch["gait_match"].float().mean(),
-        episodes=batch["done"].sum(), successes=batch["success"].sum(), falls=batch["fall"].sum(),
-        camera_frames=batch["fresh"].sum()).items()}
+    stats.update(reward=batch["reward"].mean(), gait_match=batch["gait_match"].float().mean(),
+                 episodes=batch["done"].sum(), successes=batch["success"].sum(), falls=batch["fall"].sum(),
+                 outside=batch["outside"].sum(), timeouts=batch["timeout"].sum(),
+                 camera_frames=batch["fresh"].sum())
+    return dict(zip(stats, torch.stack([v.float() for v in stats.values()]).cpu().tolist()))
 
 
 def make_optimizer(model, lr):
@@ -168,69 +211,6 @@ def make_optimizer(model, lr):
     return torch.optim.Adam([{"params": params} for params in groups.values()], lr=lr)
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--profile", choices=["small", "paper"])
-    p.add_argument("--terrain", choices=["flat", "stones"])
-    p.add_argument("--approach-m", type=float, help="Extra runway before stones, default 0.30 m")
-    p.add_argument("--difficulty", type=float, help="Stone difficulty 0..1, default 1")
-    p.add_argument("--wait-s", type=float)
-    p.add_argument("--frequency", type=float)
-    p.add_argument("--duty", type=float)
-    p.add_argument("--speed", type=float)
-    p.add_argument("--num-envs", type=int, default=4)
-    p.add_argument("--steps", type=int, default=64)
-    p.add_argument("--iterations", type=int, default=10, help="Additional PPO iterations")
-    p.add_argument("--epochs", type=int, default=3)
-    p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--device", default="cpu", help="Network device only. MuJoCo runs on CPU.")
-    p.add_argument("--threads", type=int, default=1)
-    p.add_argument("--out", type=Path, default=Path("runs/t1"))
-    p.add_argument("--resume", type=Path, help="Continue weights/optimizer; start new episodes")
-    p.add_argument("--save-every", type=int, default=10)
-    args = p.parse_args()
-    if min(args.num_envs, args.iterations, args.epochs, args.threads, args.save_every) < 1 or args.steps < 5:
-        p.error("Use positive counts and at least 5 steps per rollout")
-    if not 0 < args.lr < 1:
-        p.error("Expected a learning rate between zero and one")
-    torch.set_num_threads(args.threads)
-    ckpt = torch.load(args.resume, weights_only=True, map_location="cpu") if args.resume else {}
-    start = ckpt.get("iteration", 0)
-    torch.manual_seed(args.seed + start)
-    profile = args.profile or ckpt.get("profile", "small")
-    env = dict(terrain="flat", wait_s=1., frequency=1.65, duty=.60, speed=.2, difficulty=1., approach_m=.30)
-    env.update(ckpt.get("env", {}))
-    env.update({k: getattr(args, k) for k in env if getattr(args, k) is not None})
-    model = T1Policy(profile).to(args.device)
-    optimizer = make_optimizer(model, args.lr)
-    if ckpt:
-        model.load_state_dict(ckpt["model"])
-        optimizer.load_state_dict(ckpt["optimizer"])
-        for group in optimizer.param_groups:
-            group["lr"] = args.lr
-    stream = Stream.start(model, args.num_envs, env, args.seed + start * args.num_envs)
-    args.out.mkdir(parents=True, exist_ok=True)
-    if (args.out / "latest.pt").exists() and (
-        not args.resume or args.resume.resolve() != (args.out / "latest.pt").resolve()
-    ):
-        p.error("Output already contains latest.pt. Use --resume on it or a new --out directory")
-    opts = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    opts.update(env, profile=profile, start=start)
-    (args.out / f"config_{start}.json").write_text(json.dumps(opts, indent=2) + "\n")
-    for iteration in range(start+1, start + args.iterations+1):
-        initial, batch = collect(model, stream, args.steps)
-        metrics = update(model, optimizer, initial, batch, args.epochs)
-        line = json.dumps(dict(iteration=iteration, **metrics), allow_nan=False)
-        print(line, flush=True)
-        with (args.out / "metrics.jsonl").open("a") as f:
-            print(line, file=f)
-        if iteration % args.save_every == 0 or iteration == start + args.iterations:
-            tmp = args.out / "latest.pt.tmp"
-            torch.save(dict(iteration=iteration, profile=profile, env=env,
-                            model=model.state_dict(), optimizer=optimizer.state_dict()), tmp)
-            tmp.replace(args.out / "latest.pt")
-
-
 if __name__ == "__main__":
+    from .runner import main
     main()

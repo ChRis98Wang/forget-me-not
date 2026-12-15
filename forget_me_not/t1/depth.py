@@ -1,9 +1,10 @@
 """T1 head depth for the policy. Output is optical Z in metres, float32 H×W.
 
-The translation is from shoumen/runs/calibration/head_camera.json. The
-87°×58° rectified pinhole and 0.25–6 m operating interval follow that
-project's depth simulation. A downward pitch of 25° is a locomotion
-assumption. None of these defaults certify a physical ToF installation.
+The legacy translation is from shoumen/runs/calibration/head_camera.json
+with 25° downward pitch for locomotion. The tof_main preset approximates
+the centre and outward normal of the T1-V2 front window in baselink.STL.
+Both assume the same 87°×58° rectified pinhole and 0.25–6 m interval.
+Neither preset is a measured optical calibration.
 """
 
 from functools import lru_cache
@@ -16,6 +17,10 @@ HEIGHT, WIDTH = 42, 72
 NEAR, FAR = 0.25, 6.0
 MOUNT = (0.2306492334, 0.0009002243, 0.0833819215)
 PITCH_DEG = 25.0
+CAMERAS = {
+    "legacy": (MOUNT, PITCH_DEG),
+    "tof_main": ((.286, 0., -.014), 7.5),
+}
 _X = math.tan(math.radians(87 / 2))
 _Y = math.tan(math.radians(58 / 2))
 _U, _V = np.meshgrid(
@@ -23,6 +28,42 @@ _U, _V = np.meshgrid(
     ((np.arange(HEIGHT) + 0.5) * (2 / HEIGHT) - 1) * _Y,
 )
 _TERRAIN = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8)
+
+
+def camera_pose(camera="legacy", mount=None, pitch_deg=None):
+    """Resolve BASELINK translation in metres and positive-down pitch in degrees."""
+    if camera not in CAMERAS:
+        raise ValueError(f"Unknown camera {camera!r}. Choose from {tuple(CAMERAS)}")
+    xyz, pitch = CAMERAS[camera]
+    xyz = np.asarray(xyz if mount is None else mount)
+    pitch = np.asarray(pitch if pitch_deg is None else pitch_deg)
+    if xyz.shape != (3,) or xyz.dtype.kind not in "iuf" or not ((xyz >= -1) & (xyz <= 1)).all():
+        raise ValueError("Expected a BASELINK camera mount [x, y, z] in metres, within ±1 m")
+    if pitch.ndim or pitch.dtype.kind not in "iuf" or not -90 <= pitch <= 90:
+        raise ValueError("Expected camera pitch from -90 to 90 degrees")
+    return tuple(map(float, xyz)), float(pitch)
+
+
+def add_camera_args(parser):
+    parser.add_argument("--camera", choices=tuple(CAMERAS),
+                        help="Simulated camera preset. tof_main uses the estimated front window pose")
+    parser.add_argument("--mount", type=float, nargs=3, metavar=("X", "Y", "Z"),
+                        help="Camera position in BASELINK metres, forward/left/up")
+    parser.add_argument("--pitch-deg", type=float, help="Camera pitch relative to BASELINK, positive down")
+
+
+def apply_camera_args(config, args):
+    """Keep checkpoint settings unless explicitly switching presets or overriding fields."""
+    config.setdefault("camera", "legacy")
+    if args.camera is not None and args.camera != config["camera"]:
+        config.update(camera=args.camera, mount=None, pitch_deg=None)
+    if args.mount is not None:
+        config["mount"] = args.mount
+    if args.pitch_deg is not None:
+        config["pitch_deg"] = args.pitch_deg
+    # Record resolved numbers so runs remain reproducible if a preset changes.
+    xyz, pitch = camera_pose(config["camera"], config.get("mount"), config.get("pitch_deg"))
+    config.update(mount=list(xyz), pitch_deg=pitch)
 
 
 def _depth(z):

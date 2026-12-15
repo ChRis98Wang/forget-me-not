@@ -67,7 +67,7 @@ class T1Env:
     """
 
     def __init__(self, terrain="flat", seed=0, wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2,
-                 difficulty=1.0, approach_m=.30):
+                 difficulty=1.0, approach_m=.30, camera="legacy", mount=None, pitch_deg=None):
         if terrain not in ("flat", "stones"):
             raise ValueError("Expected flat or stones")
         if not math.isfinite(wait_s) or wait_s < 0 or not 0 < speed <= 0.5:
@@ -78,6 +78,8 @@ class T1Env:
             raise ValueError("Expected stone difficulty in [0,1]")
         if not 0. <= approach_m <= .6:
             raise ValueError("Expected approach_m in [0,0.6]")
+        self.camera = camera
+        self.mount, self.pitch_deg = depth.camera_pose(camera, mount, pitch_deg)
         self.approach_m = approach_m if terrain == "stones" else 0.
         self.turn = _BASE_TURN + self.approach_m
         self.difficulty = difficulty
@@ -133,7 +135,7 @@ class T1Env:
         xy = _GRID @ [[c, s], [-s, c]] + d.qpos[:2]
         fresh = self.steps % _CAMERA_STEPS == 0
         if fresh:
-            self._depth = depth.render(self.model, d)
+            self._depth = depth.render(self.model, d, mount=self.mount, pitch_deg=self.pitch_deg)
         return dict(
             proprio=gait.proprio(d.qvel[3:6], -r[2], d.qpos[self._q], d.qvel[self._qd], self.prev, self.state),
             command=np.array([self.vx, 0, 0], dtype=np.float32),

@@ -16,6 +16,7 @@ import time
 import numpy as np
 import torch
 
+from . import depth
 from .env import T1Env
 from .gait import DT
 
@@ -115,9 +116,10 @@ def main():
     parser.add_argument("--terrain", choices=("flat", "stones"), help="default: checkpoint setting or flat")
     parser.add_argument("--episodes", type=int, default=3)
     parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--approach-m", type=float, help="Extra runway before stones, default 0.30 m")
+    parser.add_argument("--approach-m", type=float, help="Extra runway before stones in metres")
     parser.add_argument("--difficulty", type=float, help="Override stone difficulty 0..1")
     parser.add_argument("--wait-s", type=float, help="default: checkpoint setting or 1 s")
+    depth.add_camera_args(parser)
     camera = parser.add_mutually_exclusive_group()
     camera.add_argument("--occlude-return", action="store_true", help="10 Hz constant far depth on return")
     camera.add_argument("--blind-return", action="store_true", help="stop receiving new camera frames at reversal")
@@ -144,12 +146,22 @@ def main():
         model.load_state_dict(ckpt["model"])
     if args.terrain is not None:
         config["terrain"] = args.terrain
-    if args.approach_m is not None:
-        config["approach_m"] = args.approach_m
     if args.difficulty is not None:
-        config["difficulty"] = args.difficulty
+        if args.terrain == "flat":
+            parser.error("Use --difficulty with stones")
+        config.update(terrain="stones", difficulty=args.difficulty)
     if args.wait_s is not None:
         config["wait_s"] = args.wait_s
+    try:
+        previous = config.get("camera", "legacy")
+        depth.apply_camera_args(config, args)
+        if config["camera"] != previous:
+            config["approach_m"] = .50 if config["camera"] == "tof_main" else .30
+        if args.approach_m is not None:
+            config["approach_m"] = args.approach_m
+        T1Env(**config)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     options = dict(blind_return=args.blind_return, clear_return=args.clear_return,
                    occlude_return=args.occlude_return, viewer=args.viewer)

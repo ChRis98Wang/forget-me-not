@@ -1,10 +1,13 @@
+import argparse
 import math
 import unittest
 
 import mujoco
 import numpy as np
 
-from forget_me_not.t1.depth import FAR, MOUNT, NEAR, preprocess_tof, render
+from forget_me_not.t1.depth import (
+    FAR, MOUNT, NEAR, add_camera_args, apply_camera_args, camera_pose, preprocess_tof, render,
+)
 
 
 def _scene(terrain):
@@ -25,6 +28,43 @@ def _scene(terrain):
 
 
 class DepthTest(unittest.TestCase):
+    def test_camera_overrides_and_checkpoint_defaults(self):
+        parser = argparse.ArgumentParser()
+        add_camera_args(parser)
+        config = {}
+        apply_camera_args(config, parser.parse_args([]))
+        self.assertEqual(camera_pose(**config), (MOUNT, 25.))
+        apply_camera_args(config, parser.parse_args("--mount .29 -.01 .02 --pitch-deg 0".split()))
+        self.assertEqual(camera_pose(**config), ((.29, -.01, .02), 0.))
+        # Old custom mount must not silently take precedence over another preset.
+        apply_camera_args(config, parser.parse_args(["--camera", "tof_main"]))
+        self.assertEqual(camera_pose(**config), ((.286, 0., -.014), 7.5))
+        apply_camera_args(config, parser.parse_args(["--pitch-deg", "-2"]))
+        apply_camera_args(config, parser.parse_args([]))
+        self.assertEqual(camera_pose(**config), ((.286, 0., -.014), -2.))
+
+    def test_camera_faults(self):
+        for invalid in (dict(camera="unknown"), dict(mount=[0., 0.]), dict(mount=[0., np.nan, 0.]),
+                        dict(mount=[286, 0, -14]), dict(pitch_deg=np.inf), dict(pitch_deg=91.)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                camera_pose(**invalid)
+
+    def test_front_window_occlusion_and_body_pitch(self):
+        m, d = _scene("""
+            <geom type="box" pos="2.1 0 .5" size=".1 3 2"/>
+            <geom type="box" pos="1.1 .3 .4" size=".1 .16 .35"/>
+        """)
+        mount, pitch = camera_pose("tof_main")
+        # Pitch the entire body up by 7.5 degrees. Optical Z now points along
+        # world X, and the mount translation must rotate with the body too.
+        a = math.radians(pitch)
+        d.qpos[3:7] = (math.cos(a / 2), 0, -math.sin(a / 2), 0)
+        mujoco.mj_forward(m, d)
+        z = render(m, d, mount=mount, pitch_deg=pitch)
+        origin_x = mount[0] * math.cos(a) - mount[2] * math.sin(a)
+        self.assertAlmostEqual(z[20, 20], 1 - origin_x, places=5)
+        np.testing.assert_allclose(z[:, 36:], 2 - origin_x, atol=1e-6)
+
     def test_floor_and_pitch(self):
         m, d = _scene('<geom type="plane" size="0 0 .1"/>')
         z = render(m, d)
