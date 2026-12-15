@@ -16,12 +16,13 @@ T1 使用独立的 MuJoCo + PyTorch 入口。Linux 单卡训练从平地开始�
 ```bash
 git clone https://github.com/ChRis98Wang/forget-me-not.git
 cd forget-me-not
+git switch t1-fast-ppo
 ./t1.sh install cu128
 ./t1.sh test
 ./t1.sh server
 ```
 
-再次执行 `./t1.sh server` 自动从 `runs/t1_server/latest.pt` 续训。默认小模型，论文尺寸用 `./t1.sh server --profile paper --out runs/t1_paper`。CPU 预检、监控与评测见 [T1.md](T1.md)。下方安装与运行步骤供原版 G1 使用。
+再次执行 `./t1.sh server` 自动从 `runs/t1_server/latest.pt` 续训。默认小模型，论文尺寸用 `./t1.sh server --profile paper --out runs/t1_paper`。旧版检查点首次切换建议追加 `--replay packed --batch-envs 16`。CPU 预检、[加速续训和单卡扩容](T1.md#旧模型加速续训)、监控与评测见 [T1.md](T1.md)。下方安装与运行步骤供原版 G1 使用。
 
 ## Overview
 

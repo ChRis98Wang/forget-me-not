@@ -8,6 +8,7 @@ from torch.distributions import Normal
 
 from .curriculum import EpisodeTracker
 from .vector import VectorEnv
+from .packed import integrated_steps, packed_replay
 
 
 def stack_obs(rows, device):
@@ -21,6 +22,25 @@ def _value(model, obs):
 def _act(model, obs, state, choice=None, fresh_ids=None):
     return model.act(obs["proprio"], obs["command"], obs["depth"], obs["fresh"],
                      state, replay_choice=choice, fresh_ids=fresh_ids)
+
+
+def _sample_action(model, obs, state, fresh_ids, width=128):
+    """Bound temporary copies of the full 200-token state at large env counts."""
+    if len(state) <= width:
+        mean, updated, aux = _act(model, obs, state, fresh_ids=fresh_ids)
+        return mean, updated, aux["choice"]
+    updated = torch.empty_like(state)
+    means, choices = [], []
+    for start in range(0, len(state), width):
+        part = slice(start, start + width)
+        ids = [i - start for i in fresh_ids if start <= i < start + width]
+        partial = {k: v[part] for k, v in obs.items()}
+        mean, next_state, aux = _act(model, partial, state[part], fresh_ids=ids)
+        updated[part] = next_state
+        del next_state
+        means.append(mean)
+        choices.append(aux["choice"])
+    return torch.cat(means), updated, torch.cat(choices)
 
 
 def _distribution(model, mean):
@@ -50,6 +70,47 @@ def _device_obs(rows, device):
     return {k: torch.from_numpy(v).to(device, non_blocking=True) for k, v in rows.items()}
 
 
+class _DepthFrames:
+    """One live image per robot, plus a time-major buffer of actual arrivals."""
+
+    def __init__(self, depth, steps, stride):
+        self.current = depth
+        self.counts = np.zeros(len(depth), dtype=np.int64)
+        self.frames = depth.new_zeros(((steps + stride - 1) // stride, *depth.shape))
+
+    def record(self, fresh_ids):
+        if not fresh_ids:
+            return
+        ids = np.asarray(fresh_ids, dtype=np.int64)
+        slots = self.counts[ids]
+        last = int(slots.max())
+        if last >= len(self.frames):
+            # Early resets can advance the camera ahead of its nominal stride.
+            self.frames.resize_(last + max(2, last // 4), *self.current.shape)
+            self.frames[last:].zero_()
+        if len(ids) == len(self.current) and slots.min() == last:
+            self.frames[last].copy_(self.current)
+        else:
+            index = torch.from_numpy(np.stack((slots, ids))).to(self.frames.device, non_blocking=True)
+            self.frames[index[0], index[1]] = self.current.index_select(0, index[1])
+        self.counts[ids] += 1
+
+    def advance(self, images, ids):
+        # The CPU already knows which rows changed. Avoid copying held frames
+        # back to the GPU at every intermediate 50 Hz control tick.
+        device = self.current.device
+        if len(ids) == len(self.current):
+            self.current = torch.from_numpy(images).to(device, non_blocking=True)
+        elif len(ids):
+            index = torch.from_numpy(ids).to(device, non_blocking=True)
+            fresh = torch.from_numpy(images[ids]).to(device, non_blocking=True)
+            self.current.index_copy_(0, index, fresh)
+        return self.current
+
+    def result(self):
+        return self.frames[:max(1, int(self.counts.max()))]
+
+
 @dataclass
 class Stream:
     envs: VectorEnv
@@ -73,13 +134,16 @@ class Stream:
 
 
 @torch.no_grad()
-def collect(model, stream, steps):
+def collect(model, stream, steps, *, compact=False):
+    """In compact mode return depth_frames [frames, env, H, W] instead of dense depth."""
     initial = stream.state.detach()
     data, time_limits = [], []
     device = initial.device
+    if compact:
+        camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride)
     for tick in range(steps):
         obs = stream.obs
-        mean, new_state, aux = _act(model, obs, stream.state, fresh_ids=stream.fresh_ids)
+        mean, new_state, choice = _sample_action(model, obs, stream.state, stream.fresh_ids)
         dist = _distribution(model, mean)
         raw = dist.sample()
         # Keep the pre-clipping Gaussian variable for likelihood ratios.
@@ -95,14 +159,21 @@ def collect(model, stream, steps):
             for key in rows:
                 rows[key][done] = reset[key]
         mask = torch.from_numpy(done).to(device, non_blocking=True)
-        data.append(dict(**obs, raw=raw, choice=aux["choice"], old_logp=dist.log_prob(raw).sum(-1),
+        data.append(dict(**obs, raw=raw, choice=choice, old_logp=dist.log_prob(raw).sum(-1),
                          done=mask, target_step=_local_step(stream.prior_pose, obs["pose"]),
                          reward=rewards, timeout=timeouts,
                          **{k: [info[k] for info in infos] for k in ("fall", "outside", "success", "gait_match")}))
-        stream.obs = _device_obs(rows, device)
-        stream.fresh_ids = np.flatnonzero(rows["fresh"]).tolist()
+        fresh = np.flatnonzero(rows["fresh"])
+        if compact:
+            data[-1].pop("depth")
+            camera.record(stream.fresh_ids)
+            current = camera.advance(rows.pop("depth"), fresh)
+            stream.obs = dict(_device_obs(rows, device), depth=current)
+        else:
+            stream.obs = _device_obs(rows, device)
+        stream.fresh_ids = fresh.tolist()
         if done.any():
-            stream.state = new_state.masked_fill(mask[:, None], 0.)
+            stream.state = new_state.masked_fill_(mask[:, None], 0.)
             stream.prior_pose = torch.where(mask[:, None], stream.obs["pose"], obs["pose"])
         else:
             stream.state, stream.prior_pose = new_state, obs["pose"]
@@ -111,6 +182,9 @@ def collect(model, stream, steps):
         values = [row[key] for row in data]
         batch[key] = (torch.stack(values) if isinstance(first, torch.Tensor)
                       else torch.from_numpy(np.asarray(values)).to(device, non_blocking=True))
+    del data, values, first
+    if compact:
+        batch["depth_frames"] = camera.result()
     # The critic is feed-forward. Evaluate the entire sequence in one pass.
     batch["value"] = _value(model, batch)
     bootstrap = torch.cat((batch["value"][1:], _value(model, stream.obs)[None]))
@@ -145,9 +219,12 @@ def _integrate(pose, step):
     return pose + torch.stack((dx*c - dy*s, dx*s + dy*c, da), -1)
 
 
-def odometer_loss(prediction, target, done):
+def odometer_loss(prediction, target, done, *, packed=False):
     # Re-anchor each replay segment. Pose integration uses each path's own heading.
     delta = ((prediction - target) / .01).square().mean()
+    if packed:
+        residual = integrated_steps(prediction, done) - integrated_steps(target, done)
+        return delta + 10 * residual.square().mean()
     q = p = torch.zeros_like(target[0])
     errors = []
     for estimate, label, reset in zip(prediction, target, done):
@@ -157,8 +234,11 @@ def odometer_loss(prediction, target, done):
     return delta + 10 * torch.stack(errors).square().mean()
 
 
-def _loss(model, initial, batch):
-    out = replay(model, initial, batch)
+def _loss(model, initial, batch, *, frames=None, cuts=None):
+    if frames is None:
+        out = replay(model, initial, batch)
+    else:
+        out = packed_replay(model, initial, batch, frames, cuts)
     dist = _distribution(model, out["mean"])
     logratio = dist.log_prob(batch["raw"]).sum(-1) - batch["old_logp"]
     ratio = logratio.exp()
@@ -169,7 +249,7 @@ def _loss(model, initial, batch):
     velocity = F.mse_loss(out["velocity"], batch["velocity"][..., :2])
     still = (batch["velocity"][..., :2].norm(dim=-1) < .05).float()
     stationary = F.binary_cross_entropy_with_logits(out["stationary"], still)
-    odo = odometer_loss(out["step"], batch["target_step"], batch["done"])
+    odo = odometer_loss(out["step"], batch["target_step"], batch["done"], packed=frames is not None)
     entropy = dist.entropy().sum(-1).mean()
     loss = policy + critic + 2 * height + velocity + .1 * stationary + odo - .002 * entropy
     stats = dict(loss=loss, policy=policy, critic=critic, height_loss=height, velocity_loss=velocity,
@@ -178,24 +258,44 @@ def _loss(model, initial, batch):
     return loss, {k: v.detach() for k, v in stats.items()}
 
 
-def update(model, optimizer, initial, batch, epochs, batch_envs=None):
-    """Accumulate across environment slices. Never split a recurrent time axis."""
+def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=False, minibatches=1):
+    """One optimizer step per minibatch. Microbatches keep complete trajectories."""
     count = len(initial)
-    width = batch_envs or count
+    if minibatches < 1 or count % minibatches:
+        raise ValueError("minibatches must be a positive divisor of the environment count")
+    size = count // minibatches
+    width = batch_envs or size
+    # Fetch timing flags once for all epochs. Use each slice's own maximum
+    # so a frequently resetting robot doesn't pad the entire rollout.
+    if packed:
+        fresh, done = torch.stack((batch["fresh"], batch["done"])).cpu().numpy()
+        arrivals = fresh.sum(0)
     for _ in range(epochs):
-        optimizer.zero_grad(set_to_none=True)
         stats = {}
-        for lo in range(0, count, width):
-            part = slice(lo, lo + width)
-            weight = min(width, count - lo) / count
-            loss, metrics = _loss(model, initial[part], {k: v[:, part] for k, v in batch.items()})
-            (weight * loss).backward()
-            for key, value in metrics.items():
-                stats[key] = stats.get(key, 0.) + weight * value
-        # Clip optimizer groups separately, keeping the supervised GRU independent.
-        for group in optimizer.param_groups:
-            torch.nn.utils.clip_grad_norm_(group["params"], 1., error_if_nonfinite=True)
-        optimizer.step()
+        # Default to zero-copy slices and the original single update per epoch.
+        # With several updates, reshuffle environments without copying the full
+        # rollout or changing the order of ticks within any episode.
+        if minibatches > 1:
+            order = torch.randperm(count, device="cpu")
+            indices = order.to(initial.device, non_blocking=True)
+        for start in range(0, count, size):
+            optimizer.zero_grad(set_to_none=True)
+            for lo in range(start, start + size, width):
+                part = slice(lo, min(lo + width, start + size))
+                host = order[part].numpy() if minibatches > 1 else part
+                rows = indices[part] if minibatches > 1 else part
+                frames = max(1, int(arrivals[host].max())) if packed else None
+                cuts = (np.flatnonzero(done[:-1, host].any(axis=1)) + 1).tolist() if packed else None
+                data = {k: v[:, rows] for k, v in batch.items()}
+                loss, metrics = _loss(model, initial[rows], data, frames=frames, cuts=cuts)
+                n = part.stop - part.start
+                ((n / size) * loss).backward()
+                for key, value in metrics.items():
+                    stats[key] = stats.get(key, 0.) + (n / count) * value
+            # Clip optimizer groups separately, keeping the supervised GRU independent.
+            for group in optimizer.param_groups:
+                torch.nn.utils.clip_grad_norm_(group["params"], 1., error_if_nonfinite=True)
+            optimizer.step()
     stats.update(reward=batch["reward"].mean(), gait_match=batch["gait_match"].float().mean(),
                  episodes=batch["done"].sum(), successes=batch["success"].sum(), falls=batch["fall"].sum(),
                  outside=batch["outside"].sum(), timeouts=batch["timeout"].sum(),

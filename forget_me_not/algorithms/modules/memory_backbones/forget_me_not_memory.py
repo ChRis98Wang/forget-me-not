@@ -155,6 +155,10 @@ class ForgetMeNotMemory(TransformerXLModule):
             self.age_rel_seconds = self.frame_stride / AGE_HEAD_CONTROL_HZ
             self.age_offset = nn.Parameter(torch.zeros(self.d_model + 1))
             self.age_rel_map = nn.Parameter(torch.zeros(len(self.layers), self.d_model, AGE_REL_FEATURES))
+            # Positions and sinusoidal codes never change. Avoid a CPU to GPU
+            # copy (and synchronization) for every camera frame or PPO slice.
+            fixed = relative_encodings(self.code_count, self.d_model, positions=self.code_positions())
+            self.register_buffer("relative_table", fixed * self.age_near_rows[:, None], persistent=False)
         if self.age_far:
             far = torch.arange(self.code_count) > self.recent_length
             seconds = self.code_positions() * (self.frame_stride / AGE_HEAD_CONTROL_HZ)
@@ -263,7 +267,15 @@ class ForgetMeNotMemory(TransformerXLModule):
         return state[:, start : start + 3 * entries].reshape(state.shape[0], 3, entries)
 
     def _selection_block(self, block, h, cache, relative, codes, mask, bias, pose=None, far=None, rel=None):
-        """Run one layer for one new entry. cache [B, M, D], codes, mask and bias [B, M + 1]."""
+        """One or several queries. Batched replay supplies per-query ages, masks and poses."""
+        if codes.ndim == 2:
+            codes, mask = codes[:, None], mask[:, None]
+            if bias is not None:
+                bias = bias[:, None]
+            if pose is not None:
+                pose = (pose[0][:, None], *pose[1:])
+            if rel is not None:
+                rel = (rel[0][:, None], rel[1])
         batch, steps, d_model = h.shape
         normalized = block.attention_norm(h)
         keys_input = torch.cat((block.attention_norm(cache), normalized), dim=1)
@@ -276,25 +288,25 @@ class ForgetMeNotMemory(TransformerXLModule):
         r = r.view(-1, block.num_heads, block.head_dim)
         content = torch.einsum("bthd,bjhd->bhtj", q + block.content_bias, k)
         by_code = torch.einsum("bthd,khd->bhtk", q + block.position_bias, r)
-        position = torch.gather(by_code, 3, codes[:, None, None, :].expand(batch, block.num_heads, steps, codes.shape[-1]))
+        position = torch.gather(by_code, 3, codes[:, None].expand(batch, block.num_heads, steps, -1))
         if rel is not None:
             # Age encoding of the long-term entries: log(age) minus the learned age offset
             weights = torch.einsum("bthd,hdf->bthf", q + block.position_bias, rel[1].to(q.dtype).reshape(block.num_heads, block.head_dim, -1))
-            position = position + torch.einsum("bthf,bjf->bhtj", weights.to(torch.float32), rel[0]).to(position.dtype)
+            position = position + torch.einsum("bthf,btjf->bhtj", weights.to(torch.float32), rel[0]).to(position.dtype)
         if pose is None:
             scores = (content + position) * block.head_dim**-0.5
         else:
             # Attention logits of the pose tags: (q + v) . (W phi)
             coefficients = torch.einsum("bthd,hdf->bthf", q + pose[2], pose[1].reshape(block.num_heads, block.head_dim, -1))
-            scores = (content + position + torch.einsum("bthf,bjf->bhtj", coefficients, pose[0])) * block.head_dim**-0.5
+            scores = (content + position + torch.einsum("bthf,btjf->bhtj", coefficients, pose[0])) * block.head_dim**-0.5
         if bias is not None:
-            scores = scores + bias[:, None, None, :]
-        scores = scores.masked_fill(~mask[:, None, None, :], MASKED_SCORE)
+            scores = scores + bias[:, None]
+        scores = scores.masked_fill(~mask[:, None], MASKED_SCORE)
         probabilities = torch.softmax(scores, dim=-1)
         attended = torch.einsum("bhtj,bjhd->bthd", probabilities, v).reshape(batch, steps, d_model)
         if pose is not None and pose[3] is not None:
             # Add the attention-weighted mean of the pose tag encodings to the output
-            mix = torch.einsum("bhtj,bjf->bthf", probabilities, pose[0]).reshape(batch, steps, -1)
+            mix = torch.einsum("bhtj,btjf->bthf", probabilities, pose[0]).reshape(batch, steps, -1)
             h = h + block.out_proj(attended) + torch.matmul(mix, pose[3].t())
         else:
             h = h + block.out_proj(attended)
@@ -315,9 +327,12 @@ class ForgetMeNotMemory(TransformerXLModule):
         bias = None
         if p is not None:
             bias = torch.cat((self.decay_bias(p, age.to(torch.float32)), p.new_zeros((batch, 1))), dim=1)
-        relative = relative_encodings(self.code_count, self.d_model, x.device, self.code_positions().to(x.device))
-        if self.age_far or self.age_rel or self.age_none:
-            relative = relative * self.age_near_rows.to(relative.dtype)[:, None]
+        if self.age_rel:
+            relative = self.relative_table
+        else:
+            relative = relative_encodings(self.code_count, self.d_model, x.device, self.code_positions().to(x.device))
+            if self.age_far or self.age_none:
+                relative = relative * self.age_near_rows.to(relative.dtype)[:, None]
         h = self.embedding(x)[:, None]
         rel_features = None
         if self.age_rel:

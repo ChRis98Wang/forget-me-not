@@ -23,6 +23,8 @@ def parser(server):
     p = argparse.ArgumentParser(prog=f"./t1.sh {name}", description=__doc__)
     p.add_argument("--profile", choices=["small", "paper"])
     p.add_argument("--device", default="cuda" if server else "cpu", help="cuda, cuda:N, cpu or auto")
+    p.add_argument("--replay", choices=("packed", "serial"),
+                   help="Batched causal camera-frame replay or the original tick-by-tick update")
     p.add_argument("--num-envs", type=int)
     p.add_argument("--workers", type=int, help="CPU physics processes, 0 for in-process")
     p.add_argument("--threads", type=int, default=1, help="Intra-op threads in learner")
@@ -32,6 +34,7 @@ def parser(server):
     count.add_argument("--iterations", type=int, help="Additional updates (train default 10)")
     count.add_argument("--until", type=int, help="Stop at this total update count (server default 10000)")
     p.add_argument("--epochs", type=int)
+    p.add_argument("--minibatches", type=int, help="Optimizer steps per epoch, must divide num-envs (default 1)")
     p.add_argument("--lr", type=float)
     p.add_argument("--seed", type=int)
     p.add_argument("--terrain", choices=["flat", "stones"], help="Fixed course, disables curriculum")
@@ -57,14 +60,15 @@ def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
     start = ckpt.get("iteration", 0)
     stored = ckpt.get("training", {})
-    for key, default in dict(num_envs=32 if server else 4, steps=64, epochs=3, seed=42, lr=1e-4).items():
+    for key, default in dict(num_envs=32 if server else 4, steps=64, epochs=3, minibatches=1, seed=42, lr=1e-4).items():
         if getattr(args, key) is None:
             setattr(args, key, stored.get(key, default))
     args.profile = args.profile or ckpt.get("profile", "small")
     if args.profile != ckpt.get("profile", args.profile):
         raise ValueError("The checkpoint profile cannot be changed when resuming")
+    args.replay = args.replay or stored.get("replay", "packed" if server else "serial")
     if args.batch_envs is None:
-        default = 4 if args.profile == "paper" else 32
+        default = (16 if args.replay == "packed" else 4) if args.profile == "paper" else 32
         args.batch_envs = stored.get("batch_envs", default)
     if args.workers is None:
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
@@ -78,7 +82,9 @@ def configure(args, ckpt, server):
         raise ValueError("--iterations must be positive")
     if min(args.seed, args.workers, args.archive_every) < 0 or not 0 < args.lr < 1:
         raise ValueError("Expected nonnegative seed, workers, archive interval, and 0 < lr < 1")
-    args.batch_envs = min(args.num_envs, args.batch_envs)
+    if args.minibatches < 1 or args.num_envs % args.minibatches:
+        raise ValueError("--minibatches must be a positive divisor of --num-envs")
+    args.batch_envs = min(args.num_envs // args.minibatches, args.batch_envs)
     args.workers = min(args.num_envs, args.workers)
     args.device = str(resolve_device(args.device))
 
@@ -198,7 +204,7 @@ def run(args, server=False):
             group["lr"] = args.lr
     samples = ckpt.get("total_samples", 0)
     del ckpt
-    training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "seed", "lr", "batch_envs")}
+    training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay")}
     cfg = dict(vars(args), env=env, start=start, end=end, torch=str(torch.__version__),
                course=course.state() if course else None)
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)
@@ -219,9 +225,14 @@ def run(args, server=False):
         stop = stack.enter_context(stop_request())
         for iteration in range(start + 1, end + 1):
             begin = time.perf_counter()
-            initial, batch = collect(model, stream, args.steps)
+            initial, batch = collect(model, stream, args.steps, compact=args.replay == "packed")
+            if args.device.startswith("cuda"):
+                # Keep pending rollout work out of the measured update time.
+                torch.cuda.synchronize(args.device)
             collected = time.perf_counter()
-            metrics = update(model, optimizer, initial, batch, args.epochs, args.batch_envs)
+            metrics = update(model, optimizer, initial, batch, args.epochs, args.batch_envs,
+                             packed=args.replay == "packed", minibatches=args.minibatches)
+            del initial, batch  # Free rollout storage before collecting the next one.
             finish = time.perf_counter()
             samples += args.num_envs * args.steps
             metrics.update(stream.tracker.metrics(), total_samples=samples, collect_s=collected-begin,
