@@ -342,10 +342,13 @@ class ForgetMeNotMemory(TransformerXLModule):
             readout = readout + torch.matmul(stats, self.age_head_map.to(torch.float32).t()).to(readout.dtype)
         return readout, torch.stack(layer_inputs, dim=1), attention_score
 
-    def _backbone_step(self, x, hidden):
+    def _backbone_step(self, x, hidden, *, sequence_grad=False, replay_choice=None, return_choice=False):
+        # T1 torch PPO: opt-in gradients within the current rollout, and replay
+        # its discrete slot decisions across PPO epochs. Original defaults stay unchanged.
         own, n, tau, attention_score = self._split_selection(hidden[0])
         cache, flags, held, counter = self._unpack(own[None])
-        cache = cache.detach()
+        if not sequence_grad:
+            cache = cache.detach()
         batch, long_term_length, recent_length, stride = x.shape[0], self.long_term_length, self.recent_length, self.long_term_stride
         is_camera_frame = counter >= self.frame_stride
         valid = flags > 0.5
@@ -379,6 +382,9 @@ class ForgetMeNotMemory(TransformerXLModule):
         enters = leaves & (score[:, long_term_length] > replaced_entry_score)
         chosen = enters[:, None] & (torch.arange(long_term_length, device=x.device)[None, :] == replaced_entry[:, None])
 
+        if replay_choice is not None:
+            chosen = replay_choice
+
         next_long_term = torch.where(chosen[:, None, :, None], departing[:, :, None, :], long_term)
         long_term_flags = flags[:, :long_term_length]
         next_long_term_flags = torch.where(chosen, torch.ones_like(long_term_flags), long_term_flags)
@@ -405,7 +411,8 @@ class ForgetMeNotMemory(TransformerXLModule):
             next_recent_pose = torch.where(is_camera_frame[:, None, None], torch.cat((recent_pose[:, :, 1:], recent_pose.new_zeros((batch, 3, 1))), dim=2), recent_pose)
             next_valid = (torch.cat((next_long_term_flags, next_recent_flags), dim=1) > 0.5).to(pose.dtype)
             parts.append((torch.cat((next_long_term_pose, next_recent_pose), dim=2) * next_valid[:, None, :]).flatten(1))
-        return readout, torch.cat(parts, dim=-1)[None]
+        result = readout, torch.cat(parts, dim=-1)[None]
+        return (*result, chosen) if return_choice else result
 
     def departure_phase(self, n):
         return torch.remainder(torch.clamp(torch.round(n) - self.recent_length, min=0), self.long_term_stride)

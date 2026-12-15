@@ -7,7 +7,11 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 [Paper](https://arxiv.org/abs/2612.12774) / [Project page](https://forget-me-not-rl.github.io/)
 
-![Forget-Me-Not](assets/teaser.gif)
+## QYRO T1-V2 四足版
+
+[T1 运行说明、训练与评测](T1.md) · [上游演示](https://github.com/amazon-far/forget-me-not/blob/b67573abc67d362c0c9d98946bd89760e75906ff/assets/teaser.gif)
+
+本分支新增 T1 四足踏石往返任务。先运行 `./t1.sh test`，再用 `./t1.sh eval --reference --terrain flat --episodes 1` 检查 1.65 Hz 对角小跑。T1 使用独立的 MuJoCo + PyTorch 入口，下面的安装和运行步骤供原版 G1 使用。
 
 ## Overview
 

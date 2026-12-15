@@ -1,0 +1,138 @@
+# Extracted from configs/stones/fgn.yaml at b67573a for wheel installs.
+type: FORGET_ME_NOT
+input_dim:
+- actor_obs
+output_dim:
+- robot_action_dim
+layer_config:
+  hidden_dims:
+  - 512
+  - 256
+  - 128
+  activation: ELU
+  dropout_prob: 0.0
+  use_layer_norm: true
+  encoder_activation: ELU
+  encoder_output_dim: null
+  encoder_hidden_dims: null
+  encoder_input_name: ''
+  input_channels: 1
+  input_height: 1
+  input_width: 1
+  hidden_channels: null
+  kernel_size: 3
+  stride: 1
+  padding: same
+  module_input_name: []
+observation_encoders:
+  camera_depth:
+  - 64
+observation_encoder_type: CNN
+observation_encoder_cnn_channels:
+- 16
+- 32
+- 32
+observation_encoder_cnn_strides:
+- 2
+- 2
+- 1
+observation_encoder_checkpoint_size: null
+obs_encoding_dim: 256
+gru_hidden_dim: 64
+gru_down_projection_dim: 0
+gru_backend: native
+memory_input: both
+residual_input: both
+memory_combine_method: concat
+share_memory_encoder: false
+window_length: 8
+window_hidden_dim: 64
+window_offsets: null
+window_read_sigma_scale: 1.0
+window_soft_reads: false
+window_interp_reads: false
+window_interp_max_offset: null
+mamba_d_model: 128
+mamba_num_layers: 1
+mamba_expand: 2
+mamba_state_dim: 8
+mamba_conv_kernel: 4
+mamba_down_projection_dim: 16
+mamba_head_dim: 64
+mamba_dt_min: 0.001
+mamba_dt_max: 0.1
+deltanet_d_model: 128
+deltanet_num_layers: 2
+deltanet_nhead: 1
+deltanet_dim_feedforward: 256
+deltanet_down_projection_dim: 64
+deltanet_beta_scale: 1.0
+dmap_dt: 0.02
+txl_num_layers: 6
+txl_d_model: 256
+txl_nhead: 8
+txl_dim_feedforward: 1024
+txl_memory_length: 200
+txl_down_projection_dim: 64
+txl_init_std: 0.02
+txl_frame_stride: 5
+backbone_frame_stride: 1
+txl_long_term_stride: 8
+txl_recent_entries: 40
+txl_long_term_pool: sample
+txl_long_term_scales: ''
+txl_entry_selection: attention_score
+txl_replay_masks: true
+txl_pose_code: logit+read
+txl_age_head: false
+txl_age_head_code: linear
+txl_age_code: log_rel
+txl_pose_tag: long
+txl_pose_step_term: ''
+txl_attention_score_half_life_entries: null
+txl_gru_gate: false
+aux_terrain_decoder: true
+aux_terrain_hidden_dim: 0
+aux_moving_decoder: false
+aux_moving_term: moving_stone_state
+aux_odometry_head: 2
+aux_standing_head: true
+aux_critic_terms: []
+aux_touch_decoder: false
+aux_critic_mask_term: ''
+ref_skip_terms: null
+backbone_input_exclude_terms: null
+odometer:
+  hidden_dim: 256
+  encoding_dim: 256
+  increment_scale: 0.01
+  sum_coef: 10.0
+  increment_coef: 1.0
+  target: lt
+  position_scale_m: 10.0
+  goal_start_m: 5.0
+  integrate: pose
+  pose_step_max_m: 0.1
+  pose_step_max_rad: 0.4
+  start: home
+  core: gru
+  policy_input: true
+  reference_step: none
+  yaw_from_gyro: false
+  gyro_dt_s: 0.02
+  gyro_obs_scale: 0.25
+  gyro_term: base_ang_vel
+  gyro_waist_dofs:
+  - 12
+  - 13
+  - 14
+  gyro_bias_bound_deg_s: 0.0
+  mirror_equivariant: true
+  input_terms: []
+  step_base: learned
+  camera_input: false
+  head_mask: true
+min_noise_std: 0.01
+max_noise_std: 2.0
+mean_clip: 10.0
+min_mean_noise_std: null

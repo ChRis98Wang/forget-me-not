@@ -6,7 +6,12 @@ import torch
 from torch import nn
 
 from forget_me_not.algorithms.modules.cnn_observation_encoder import CNNObservationEncoder
-from holosoma.config_types.algo import LayerConfig, ModuleConfig
+# T1 adaptation: these annotations are deferred. Standalone torch inference
+# does not require the G1 simulation stack.
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from holosoma.config_types.algo import LayerConfig, ModuleConfig
 
 
 class ImgChLayerNorm(nn.Module):
