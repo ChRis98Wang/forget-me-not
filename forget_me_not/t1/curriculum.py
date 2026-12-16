@@ -16,6 +16,8 @@ class Curriculum:
     attempts: int = 0
     wins: int = 0
     last_rate: float | None = None
+    stable: bool = False
+    streak: int = 0
 
     def __post_init__(self):
         if not 0 <= self.level < len(DIFFICULTIES) or self.window < 1:
@@ -34,6 +36,13 @@ class Curriculum:
         # Count all simultaneous finishes before making a single decision.
         self.last_rate = self.wins / self.attempts
         change = int(self.last_rate >= .65) - int(self.last_rate < .20)
+        if self.stable:
+            up = .90 if self.level == 0 else .80
+            direction = int(self.last_rate >= up) - int(self.last_rate < .20)
+            self.streak = self.streak + direction if direction*self.streak > 0 else direction
+            change = direction if abs(self.streak) >= 2 else 0
+            if change:
+                self.streak = 0
         target = max(0, min(len(DIFFICULTIES) - 1, self.level + change))
         if target != self.level:
             self.generation += 1

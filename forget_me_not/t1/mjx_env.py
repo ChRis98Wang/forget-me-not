@@ -76,7 +76,7 @@ class WarpEnv:
                             model, self.base)
         return jax.vmap(fn, in_axes=(axes, 0))(model, data)
 
-    def _reset_batch(self, data, state, mask, layout, stones):
+    def _reset_batch(self, data, state, mask, layout, stones, starts):
         def replace(x, value=0):
             return jnp.where(mask.reshape((-1,) + (1,) * (x.ndim-1)), value, x)
 
@@ -90,7 +90,7 @@ class WarpEnv:
         model = terrain.write_box_model(self.base.replace(**fields), self.tiles, pos, half)
         floor = jnp.where(stones, _PIT, 0.)
         model = model.replace(geom_pos=model.geom_pos.at[:, self.floor, 2].set(floor))
-        data = data.replace(qpos=replace(data.qpos, jnp.asarray(self.home)), qvel=replace(data.qvel),
+        data = data.replace(qpos=replace(data.qpos, starts), qvel=replace(data.qvel),
                             time=replace(data.time), ctrl=replace(data.ctrl, mjx_task._f32(gait.HOME)),
                             qacc_warmstart=replace(data.qacc_warmstart))
         # Static world positions are initialized only once in Warp.
@@ -148,9 +148,15 @@ class WarpEnv:
         self.stones[done] = cfg["terrain"] == "stones"
         for i in np.flatnonzero(done & self.stones):
             self.layouts[i] = _layout(self.rng[i], cfg.get("difficulty", 1.), self.task.approach)
+        starts = np.broadcast_to(self.home, (self.count, self.home.size)).copy()
+        if self.task.stable:
+            for i in np.flatnonzero(done):
+                y, yaw = mjx_task.route.spawn(self.rng[i])
+                starts[i, 1] = y
+                starts[i, 3:7] = (np.cos(yaw/2), 0., 0., np.sin(yaw/2))
         with jax.default_device(self.device):
             self.model, self.data, self.state, obs = self._reset(
-                self.data, self.state, jnp.asarray(done), jnp.array(self.layouts), jnp.array(self.stones))
+                self.data, self.state, jnp.asarray(done), jnp.array(self.layouts), jnp.array(self.stones), jnp.asarray(starts))
         return _torch(obs)
 
     def step_torch(self, action, tracker):

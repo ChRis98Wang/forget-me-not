@@ -10,7 +10,7 @@ from xml.etree import ElementTree as ET
 import mujoco
 import numpy as np
 
-from . import depth, gait
+from . import depth, gait, route
 
 _CAMERA_STEPS = 5
 _PIT = -0.24
@@ -67,7 +67,8 @@ class T1Env:
     """
 
     def __init__(self, terrain="flat", seed=0, wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2,
-                 difficulty=1.0, approach_m=.30, camera="legacy", mount=None, pitch_deg=None):
+                 difficulty=1.0, approach_m=.30, camera="legacy", mount=None, pitch_deg=None, stable=False):
+        self.stable = stable
         if terrain not in ("flat", "stones"):
             raise ValueError("Expected flat or stones")
         if not math.isfinite(wait_s) or wait_s < 0 or not 0 < speed <= 0.5:
@@ -109,6 +110,10 @@ class T1Env:
         if self.model is None or self.terrain == "stones":
             self._build()
         mujoco.mj_resetDataKeyframe(self.model, self.data, self.model.key("home").id)
+        if self.stable:
+            y, yaw = route.spawn(self.rng)
+            self.data.qpos[1] = y
+            self.data.qpos[3:7] = (math.cos(yaw/2), 0., 0., math.sin(yaw/2))
         mujoco.mj_forward(self.model, self.data)
         self.state = gait.GaitState()
         self.prev = np.zeros(12, dtype=np.float32)
@@ -138,7 +143,8 @@ class T1Env:
             self._depth = depth.render(self.model, d, mount=self.mount, pitch_deg=self.pitch_deg)
         return dict(
             proprio=gait.proprio(d.qvel[3:6], -r[2], d.qpos[self._q], d.qvel[self._qd], self.prev, self.state),
-            command=np.array([self.vx, 0, 0], dtype=np.float32),
+            command=(route.command(np, self.vx, d.qpos[1], yaw).astype(np.float32)
+                     if self.stable else np.array([self.vx, 0, 0], dtype=np.float32)),
             depth=self._depth.copy(),
             fresh=fresh,
             height=(self.height_at(xy) + 0.4 - d.qpos[2]).astype(np.float32),
@@ -184,11 +190,8 @@ class T1Env:
         x, y, z = d.qpos[:3]
         R = d.xmat[self._base].reshape(3, 3)
         fall = bool(z < 0.205 or R[2, 2] < 0.62 or pit)
-        outside = bool(abs(y) > 0.42 or x < -0.4 or x > self.turn + 0.4)
-        # A policy must stay on the far pad while waiting and face forward
-        # throughout the return. Turning around would expose the stones again.
-        if (self.stage == "wait" and x < self.turn - 0.18) or R[0, 0] < 0.5:
-            outside = True
+        exits = route.exits(np, x, y, R[0, 0], self.turn, ("out", "wait", "back").index(self.stage))
+        outside = bool(exits["outside"])
         if self.stage == "out" and x >= self.turn:
             self.stage = "wait" if self.wait_steps else "back"
         elif self.stage == "wait":
@@ -208,6 +211,8 @@ class T1Env:
         # Measure clearance from the nominal deck when the foot is over a gap.
         error = (soles[:, 2] - _RADII) - np.maximum(ground, -0.02) - clearance
         velocity = R.T @ d.qvel[:3]
+        if self.stable:
+            velocity = d.qvel[:3]
         motion = np.exp(-((velocity[0] - vx) / 0.2) ** 2 - (velocity[1] / 0.22) ** 2)
         # At gamma=.99 a perfect nonterminal step is worth at most 2.65.
         # Credit its discounted continuation on success so loitering near
@@ -218,6 +223,9 @@ class T1Env:
                   - 0.035 * np.sum(d.qvel[3:6] ** 2) - 0.1 * np.mean(a**2)
                   - 0.08 * np.mean((a - self.prev) ** 2) - 1.5 * y**2 + 0.35 * R[0, 0]
                   - 8.0 * (fall or outside) + finish * success)
+        if self.stable:
+            # Offset the additional maximum per-step progress when finishing.
+            reward += route.shaping(np, vx, y, R[0, 0], d.qvel[:3]) + .45*99*success
         self.prev = a
         if self.stage == "back":
             progress = 1 + max(0, self.turn - x) / (self.turn - 0.08)
@@ -225,4 +233,5 @@ class T1Env:
             progress = 1 if self.stage == "wait" else x / self.turn
         info = dict(success=success, fall=fall, outside=outside, progress=float(np.clip(progress / 2, 0, 1)),
                     gait_match=sync, stage=self.stage, contacts=contacts, stance=stance)
+        info.update(exits)
         return self._observe(), float(reward), terminated, truncated, info

@@ -5,7 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import depth, gait
+from . import depth, gait, route
 from .env import _BASE_TURN, _CAMERA_STEPS, _GRID, _PIT, _RADII
 
 
@@ -81,6 +81,8 @@ def targets(phase, speed, vx, action, frequency, duty):
     return ctrl, phase, speed, stance | (speed[:, None] == 0.), lift
 
 
+
+
 class Task:
     def __init__(self, m, cfg):
         from .env import T1Env
@@ -90,6 +92,7 @@ class Task:
         self.wait = spec.wait_steps
         self.limits = np.array([self.wait + math.ceil((4*turn/self.speed + 2)/gait.DT)
                                 for turn in (_BASE_TURN, _BASE_TURN + self.approach)], np.int32)
+        self.stable = spec.stable
         self.mount = spec.mount
         rays, lengths = depth._rays(spec.pitch_deg)
         self.rays = rays * lengths[:, None]
@@ -119,6 +122,8 @@ class Task:
             return jnp.where(fresh[:, None, None], image, old)
         image = jax.lax.cond(fresh.any(), expose, lambda old: old, task["image"])
         cmd = jnp.zeros_like(xyz).at[:, 0].set(self.command(task["stage"]))
+        if self.stable:
+            cmd = route.command(jnp, cmd[:, 0], xyz[:, 1], yaw)
         return dict(proprio=p, command=cmd, depth=image, fresh=fresh, height=height,
                     velocity=jnp.einsum("bji,bj->bi", r, v[:, :3]),
                     pose=jnp.concatenate((xyz, yaw[:, None]), -1))
@@ -129,8 +134,8 @@ class Task:
         stones, stage = task["stones"], task["stage"]
         turn = _BASE_TURN + jnp.where(stones, self.approach, 0.)
         fall = (z < .205) | (r[:, 2, 2] < .62) | (stones & pit)
-        outside = ((jnp.abs(y) > .42) | (x < -.4) | (x > turn + .4) |
-                   ((stage == 1) & (x < turn - .18)) | (r[:, 0, 0] < .5))
+        exits = route.exits(jnp, x, y, r[:, 0, 0], turn, stage)
+        outside = exits["outside"]
         vx = self.command(stage)
         waited = task["waited"] + (stage == 1)
         stage = jnp.where((stage == 0) & (x >= turn), 1 if self.wait else 2,
@@ -145,15 +150,19 @@ class Task:
         floor = ground(soles[..., :2], task["layout"], stones)
         error = soles[..., 2] - _f32(_RADII) - jnp.maximum(floor, -.02) - lift
         v = jnp.einsum("bji,bj->bi", r, data.qvel[:, :3])
+        if self.stable:
+            v = data.qvel[:, :3]
         motion = jnp.exp(-((v[:, 0] - vx)/.2)**2 - (v[:, 1]/.22)**2)
         reward = (1.4*motion + .9*sync - 7.*jnp.abs(error).mean(-1)
                   - 2.5*(1-r[:, 2, 2]) - 15*(z-.37)**2
                   - .035*(data.qvel[:, 3:6]**2).sum(-1) - .1*(action**2).mean(-1)
                   - .08*((action-task["prev"])**2).mean(-1) - 1.5*y**2 + .35*r[:, 0, 0]
                   - 8.*(fall | outside) + (2.65*.99/.01 + 10.)*success)
+        if self.stable:
+            reward += route.shaping(jnp, vx, y, r[:, 0, 0], data.qvel[:, :3]) + .45*99*success
         progress = jnp.where(stage == 2, 1 + jnp.maximum(0., turn-x)/(turn-.08),
                              jnp.where(stage == 1, 1., x/turn))
         metrics = dict(reward=reward, timeout=timeout, done=term | timeout,
-                       success=success, fall=fall, outside=outside, gait_match=sync)
+                       success=success, fall=fall, gait_match=sync, **exits)
         task = dict(task, stage=stage, waited=waited, steps=steps, prev=action, speed=speed, phase=phase)
         return task, metrics, jnp.clip(progress / 2., 0., 1.)

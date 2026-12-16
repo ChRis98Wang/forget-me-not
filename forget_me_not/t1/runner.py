@@ -37,6 +37,9 @@ def parser(server):
     count.add_argument("--until", type=int, help="Stop at this total update count (server default 10000)")
     p.add_argument("--epochs", type=int)
     p.add_argument("--minibatches", type=int, help="Optimizer steps per epoch, must divide num-envs (default 1)")
+    p.add_argument("--stable", action="store_true", help="Random starts, route feedback and stable curriculum")
+    p.add_argument("--fresh", action="store_true", help="Require an unused output directory and no checkpoint")
+    p.add_argument("--target-kl", type=float, help="Reject minibatch above this approximate KL and stop PPO (0 disables)")
     p.add_argument("--lr", type=float)
     p.add_argument("--seed", type=int)
     p.add_argument("--terrain", choices=["flat", "stones"], help="Fixed course, disables curriculum")
@@ -62,7 +65,14 @@ def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
     start = ckpt.get("iteration", 0)
     stored = ckpt.get("training", {})
-    for key, default in dict(num_envs=32 if server else 4, steps=64, epochs=3, minibatches=1, seed=42, lr=1e-4).items():
+    if args.stable and ckpt and not ckpt["env"].get("stable"):
+        raise ValueError("Start --stable with a new training run")
+    args.stable = args.stable or ckpt.get("env", {}).get("stable", False)
+    if args.target_kl is None:
+        args.target_kl = stored.get("target_kl", .015 if args.stable else 0.)
+    if not 0 <= args.target_kl < float("inf"):
+        raise ValueError("Expected finite nonnegative target KL")
+    for key, default in dict(num_envs=32 if server else 4, steps=64, epochs=3, minibatches=1, seed=42, lr=3e-5 if args.stable else 1e-4).items():
         if getattr(args, key) is None:
             setattr(args, key, stored.get(key, default))
     args.profile = args.profile or ckpt.get("profile", "small")
@@ -99,6 +109,8 @@ def configure(args, ckpt, server):
     env = dict(terrain="flat", wait_s=1., frequency=1.65, duty=.60, speed=.2, difficulty=1., approach_m=.30)
     fields = tuple(env)
     env.update(ckpt.get("env", {}))
+    if args.stable:
+        env["stable"] = True
     if server and not ckpt:
         env["camera"] = "tof_main"
     previous = env.get("camera", "legacy")
@@ -124,7 +136,8 @@ def configure(args, ckpt, server):
                 raise ValueError("Use a new run to change the saved episode window")
         else:
             course = Curriculum(level=args.start_level if args.start_level is not None else 0,
-                                window=args.window if args.window is not None else 64)
+                                window=args.window if args.window is not None else (2048 if args.stable else 64),
+                                stable=args.stable)
         course.apply(env)
     elif args.start_level is not None or args.window is not None:
         raise ValueError("--start-level and --window require a curriculum")
@@ -189,6 +202,11 @@ def recover_log(path, start):
 
 
 def run(args, server=False):
+    if args.fresh:
+        if args.resume:
+            raise ValueError("--fresh cannot be combined with --resume")
+        if any(p.name != ".training.lock" for p in args.out.iterdir()):
+            raise ValueError("--fresh requires an empty output directory")
     latest = args.out / "latest.pt"
     if server and args.resume is None and latest.exists():
         args.resume = latest
@@ -212,7 +230,7 @@ def run(args, server=False):
             group["lr"] = args.lr
     samples = ckpt.get("total_samples", 0)
     del ckpt
-    training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine")}
+    training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
     cfg = dict(vars(args), env=env, start=start, end=end, torch=str(torch.__version__),
                course=course.state() if course else None)
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)
@@ -239,7 +257,7 @@ def run(args, server=False):
                 torch.cuda.synchronize(args.device)
             collected = time.perf_counter()
             metrics = update(model, optimizer, initial, batch, args.epochs, args.batch_envs,
-                             packed=args.replay == "packed", minibatches=args.minibatches)
+                             packed=args.replay == "packed", minibatches=args.minibatches, target_kl=args.target_kl)
             del initial, batch  # Free rollout storage before collecting the next one.
             finish = time.perf_counter()
             samples += args.num_envs * args.steps

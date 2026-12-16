@@ -82,3 +82,16 @@ class WarpTests(unittest.TestCase):
         self.assertTrue(np.isfinite(list(metrics.values())).all())
         self.assertEqual(metrics["timeouts"], 1.)
         self.assertGreater(metrics["gait_match"], 0.)
+
+    def test_route_reset(self):
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        cfg = dict(terrain="flat", camera="tof_main", stable=True)
+        s = train.Stream.start(T1Policy().to(device), 2, cfg, 42, engine="mjx-warp")
+        self.addCleanup(s.envs.close)
+        for i in range(2):
+            ref = T1Env(seed=42+i, **cfg).reset()
+            for k in ("pose", "command"):
+                np.testing.assert_allclose(s.obs[k][i].cpu().numpy(), ref[k], atol=1.e-5)
+        reset = s.envs.reset_done(np.array([True, False]), cfg)
+        torch.testing.assert_close(reset["pose"][1], s.obs["pose"][1])
+        self.assertFalse(torch.equal(reset["pose"][0], s.obs["pose"][0]))

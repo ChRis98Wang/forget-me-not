@@ -5,7 +5,7 @@ import math
 import numpy as np
 import torch
 
-from . import gait
+from . import gait, route
 from .depth import FAR, HEIGHT, NEAR, WIDTH
 
 
@@ -26,7 +26,8 @@ class T1Controller:
     """
 
     def __init__(self, policy, *, device="cpu", frequency=1.65, duty=0.60,
-                 max_age_s=0.15, timeout_s=0.50):
+                 max_age_s=0.15, timeout_s=0.50, stable=False):
+        self.stable = stable
         if not 0.5 <= frequency <= 4 or not 0.5 <= duty < 0.85:
             raise ValueError("Expected frequency [0.5,4] Hz and duty [0.5,0.85)")
         if not 0 < max_age_s < timeout_s < math.inf:
@@ -46,7 +47,7 @@ class T1Controller:
         model = T1Policy(profile=ckpt["profile"])
         model.load_state_dict(ckpt["model"], strict=True)
         env = ckpt["env"]
-        return cls(model, device=device, frequency=env["frequency"], duty=env["duty"], **timing)
+        return cls(model, device=device, frequency=env["frequency"], duty=env["duty"], stable=env.get("stable", False), **timing)
 
     @torch.inference_mode()
     def reset(self):
@@ -73,12 +74,14 @@ class T1Controller:
         return self._depth, self.depth_time_s, False
 
     @torch.inference_mode()
-    def step(self, *, time_s, omega, gravity, q, qd, command, depth_m=None, depth_time_s=None):
+    def step(self, *, time_s, omega, gravity, q, qd, command, route_pose=None, depth_m=None, depth_time_s=None):
         """Return 12 absolute joint targets in gait.MOTORS order, in radians.
 
         Inputs are body gyro (rad/s), unit projected gravity, 12 actuated leg
         positions (rad) and velocities (rad/s), [vx, 0, 0] in m/s and the
-        optional preprocessed axial depth frame. No wheel commands are issued.
+        optional preprocessed axial depth frame. Stable policies also need
+        route_pose=(signed lateral error in m, heading error in rad), both
+        measured relative to the original outbound path even during return.
         """
         if not math.isfinite(time_s):
             raise ValueError("Expected finite control time")
@@ -93,6 +96,9 @@ class T1Controller:
         command = _vector(command, 3, "command")
         if np.any(command[1:] != 0):
             raise ValueError("The T1 out-and-back task supports [vx, 0, 0] only")
+        if self.stable:
+            y, yaw = _vector(route_pose, 2, "route_pose")
+            command = route.command(np, command[0], y, yaw)
         x = gait.proprio(omega, gravity, q, qd, self.prev, self.state)
         next_state = gait.advance(self.state, command[0], self.frequency)
         depth, stamp, fresh = self._frame(time_s, depth_m, depth_time_s)

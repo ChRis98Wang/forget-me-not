@@ -7,6 +7,7 @@ from torch.nn import functional as F
 from torch.distributions import Normal
 
 from .curriculum import EpisodeTracker
+from . import route
 from .vector import VectorEnv
 from .packed import integrated_steps, packed_replay
 
@@ -182,7 +183,7 @@ def collect(model, stream, steps, *, compact=False):
                     rows[key][done] = reset[key]
             mask = torch.from_numpy(done).to(device, non_blocking=True)
             info = dict(reward=rewards, timeout=timeouts, done=mask,
-                        **{k: [i[k] for i in infos] for k in ("fall", "outside", "success", "gait_match")})
+                        **{k: [i[k] for i in infos] for k in ("fall", "success", "gait_match", *route.KEYS)})
             fresh = np.flatnonzero(rows["fresh"])
             if compact:
                 images = rows.pop("depth")
@@ -283,7 +284,7 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
     return loss, {k: v.detach() for k, v in stats.items()}
 
 
-def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=False, minibatches=1):
+def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=False, minibatches=1, target_kl=0.):
     """One optimizer step per minibatch. Microbatches keep complete trajectories."""
     count = len(initial)
     if minibatches < 1 or count % minibatches:
@@ -295,8 +296,10 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
     if packed:
         fresh, done = torch.stack((batch["fresh"], batch["done"])).cpu().numpy()
         arrivals = fresh.sum(0)
+    applied = 0
+    stopped = False
+    stats = {}
     for _ in range(epochs):
-        stats = {}
         # Default to zero-copy slices and the original single update per epoch.
         # With several updates, reshuffle environments without copying the full
         # rollout or changing the order of ticks within any episode.
@@ -305,6 +308,7 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
             indices = order.to(initial.device, non_blocking=True)
         for start in range(0, count, size):
             optimizer.zero_grad(set_to_none=True)
+            kl = 0.
             for lo in range(start, start + size, width):
                 part = slice(lo, min(lo + width, start + size))
                 host = order[part].numpy() if minibatches > 1 else part
@@ -315,12 +319,27 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
                 loss, metrics = _loss(model, initial[rows], data, frames=frames, cuts=cuts)
                 n = part.stop - part.start
                 ((n / size) * loss).backward()
+                kl = kl + (n / size) * metrics["approx_kl"]
                 for key, value in metrics.items():
-                    stats[key] = stats.get(key, 0.) + (n / count) * value
+                    stats[key] = stats.get(key, 0.) + (n / size) * value
+            if target_kl and kl.item() > target_kl:
+                optimizer.zero_grad(set_to_none=True)
+                stopped = True
+                break
             # Clip optimizer groups separately, keeping the supervised GRU independent.
             for group in optimizer.param_groups:
                 torch.nn.utils.clip_grad_norm_(group["params"], 1., error_if_nonfinite=True)
             optimizer.step()
+            applied += 1
+        if stopped:
+            break
+    stats = {k: v/(applied + int(stopped)) for k, v in stats.items()}
+    if target_kl:
+        stats.update(ppo_steps=kl.new_tensor(applied), kl_stop=kl.new_tensor(int(stopped)),
+                     last_minibatch_kl=kl)
+    for key in route.KEYS:
+        if key in batch and key != "outside":
+            stats[key] = batch[key].mean() if key == "abs_y" else batch[key].sum()
     stats.update(reward=batch["reward"].mean(), gait_match=batch["gait_match"].float().mean(),
                  episodes=batch["done"].sum(), successes=batch["success"].sum(), falls=batch["fall"].sum(),
                  outside=batch["outside"].sum(), timeouts=batch["timeout"].sum(),

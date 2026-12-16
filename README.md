@@ -16,15 +16,15 @@ T1 使用独立的 MJX-Warp + PyTorch 入口。Linux 单卡训练从平地开始
 ```bash
 git clone https://github.com/ChRis98Wang/forget-me-not.git
 cd forget-me-not
-git switch t1-mjx-warp
+git switch t1-stable
 unset T1_PYTHON
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=7
 ./t1.sh install mjx
 ./t1.sh doctor --device cuda --engine mjx-warp
-./t1.sh server --engine mjx-warp
+./t1.sh stable
 ```
 
-再次执行 `./t1.sh server` 自动从 `runs/t1_server/latest.pt` 续训。默认小模型，论文尺寸用 `./t1.sh server --profile paper --out runs/t1_paper`。旧版检查点首次切换建议追加 `--replay packed --batch-envs 16`。CPU 预检、[加速续训和单卡扩容](T1.md#旧模型加速续训)、监控与评测见 [T1.md](T1.md)。下方安装与运行步骤供原版 G1 使用。
+首次用 `./t1.sh stable` 从零训练 1024 个环境，目录非空时拒绝启动。后续用 `./t1.sh server --stable --out runs/t1_stable_1024` 续训已有 latest.pt。新策略用仿真位姿生成路线纠偏指令，部署需外部位姿估计。详见 [T1.md](T1.md)。下方为上游 G1 说明。
 
 ## Overview
 
