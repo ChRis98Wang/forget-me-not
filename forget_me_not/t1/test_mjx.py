@@ -95,3 +95,58 @@ class WarpTests(unittest.TestCase):
         reset = s.envs.reset_done(np.array([True, False]), cfg)
         torch.testing.assert_close(reset["pose"][1], s.obs["pose"][1])
         self.assertFalse(torch.equal(reset["pose"][0], s.obs["pose"][0]))
+
+    def test_isolate_nan_and_continue(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import jax.numpy as jnp
+
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        policy = T1Policy().to(device)
+        cfg = dict(terrain="stones", stable=True, camera="tof_main", difficulty=0.)
+        s = train.Stream.start(policy, 2, cfg, 7, engine="mjx-warp")
+        env = s.envs
+        self.addCleanup(env.close)
+        finish = env.task.finish
+
+        def inject(*args):
+            state, metrics, progress = finish(*args)
+            # Trigger only on the first step of the first world.
+            reward = metrics["reward"]
+            metrics["reward"] = reward.at[0].set(jnp.where(
+                args[0].time[0] < .03, jnp.nan, reward[0]))
+            return state, metrics, progress
+
+        env.task.finish = inject
+        with TemporaryDirectory() as folder:
+            env.fault_log = Path(folder)/"faults.jsonl"
+            with self.assertRaisesRegex(FloatingPointError, "Too many"):
+                train.collect(policy, s, 5, compact=True)
+            event = json.loads(env.fault_log.read_text().splitlines()[0])
+            self.assertEqual(event["fields"], ["reward"])
+            self.assertEqual(event["env"], 0)
+            env.fault_log = None
+
+    def test_divergent_velocity_and_invalid_policy(self):
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        policy = T1Policy().to(device)
+        cfg = dict(terrain="stones", stable=True, camera="tof_main", difficulty=0.)
+        s = train.Stream.start(policy, 2, cfg, 7, engine="mjx-warp")
+        env = s.envs
+        self.addCleanup(env.close)
+        env.data = env.data.replace(qvel=env.data.qvel.at[0, 0].set(2000.))
+        initial, batch = train.collect(policy, s, 8, compact=True)
+        self.assertTrue(batch["done"][0, 0])
+        self.assertFalse(batch["timeout"][0, 0])
+        self.assertEqual(batch["reward"][0, 0].item(), -8.)
+        self.assertEqual(batch["bootstrap"][0, 0].item(), 0.)
+        self.assertFalse(batch["done"][:, 1].any())
+        self.assertFalse(batch["target_step"][1, 0].any())
+        self.assertTrue(batch["fresh"][1, 0])
+        self.assertTrue(torch.isfinite(batch["returns"]).all())
+        metrics = train.update(policy, train.make_optimizer(policy, 3.e-5), initial, batch, 1, packed=True)
+        self.assertEqual(metrics["numeric_reset"], 1.)
+        self.assertTrue(np.isfinite(list(metrics.values())).all())
+        with self.assertRaisesRegex(FloatingPointError, "policy action"):
+            env.step_torch(torch.full((2, 12), float("nan"), device=device), s.tracker)

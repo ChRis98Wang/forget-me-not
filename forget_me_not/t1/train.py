@@ -154,6 +154,8 @@ def collect(model, stream, steps, *, compact=False):
     device = initial.device
     if compact:
         camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride)
+    if stream.engine == "mjx-warp":
+        stream.envs.faults = 0
     for tick in range(steps):
         obs = stream.obs
         mean, new_state, choice = _sample_action(model, obs, stream.state, stream.fresh_ids)
@@ -162,7 +164,10 @@ def collect(model, stream, steps, *, compact=False):
         # Keep the pre-clipping Gaussian variable for likelihood ratios.
         action = raw.clamp(-1, 1)
         if stream.engine == "mjx-warp":
-            rows, info, done, timeouts, fresh = stream.envs.step_torch(action, stream.tracker)
+            stream.envs.tick = tick
+            # Preserve +/-inf through clipping so policy faults fail closed.
+            rows, info, done, timeouts, fresh = stream.envs.step_torch(
+                torch.where(torch.isfinite(raw), action, raw), stream.tracker)
             mask = info["done"]
             if timeouts.any():
                 ids = np.flatnonzero(timeouts)
@@ -337,7 +342,7 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
     if target_kl:
         stats.update(ppo_steps=kl.new_tensor(applied), kl_stop=kl.new_tensor(int(stopped)),
                      last_minibatch_kl=kl)
-    for key in route.KEYS:
+    for key in (*route.KEYS, "numeric_reset"):
         if key in batch and key != "outside":
             stats[key] = batch[key].mean() if key == "abs_y" else batch[key].sum()
     stats.update(reward=batch["reward"].mean(), gait_match=batch["gait_match"].float().mean(),

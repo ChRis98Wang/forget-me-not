@@ -248,8 +248,12 @@ def run(args, server=False):
         log = stack.enter_context(metrics_path.open("a", buffering=1))
         stream = Stream.start(model, args.num_envs, env, args.seed + start * args.num_envs, args.workers, course, args.engine)
         stack.callback(stream.envs.close)
+        if args.engine == "mjx-warp":
+            stream.envs.fault_log = args.out / "numeric_faults.jsonl"
         stop = stack.enter_context(stop_request())
         for iteration in range(start + 1, end + 1):
+            if args.engine == "mjx-warp":
+                stream.envs.iteration = iteration
             begin = time.perf_counter()
             initial, batch = collect(model, stream, args.steps, compact=args.replay == "packed")
             if args.device.startswith("cuda"):

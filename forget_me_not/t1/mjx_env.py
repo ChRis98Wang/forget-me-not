@@ -1,4 +1,7 @@
 """One fixed-topology MJX-Warp batch, sharing a device with the Torch learner."""
+import json
+import sys
+
 import jax
 import jax.numpy as jnp
 import mujoco
@@ -9,6 +12,20 @@ import torch
 from forget_me_not.environments.jax import foot_force, terrain
 from . import depth, gait, mjx_task
 from .env import _layout, _scene, _PIT
+
+
+_FAULTS = ("action", "qpos", "qvel", "qacc", "foot_load", "velocity_limit",
+           "reward", "progress", "proprio", "command", "depth", "height", "velocity", "pose")
+
+
+def _bad(x):
+    return ~jnp.all(jnp.isfinite(x.reshape(x.shape[0], -1)), axis=1)
+
+
+def _physics_flags(d, load):
+    # A divergent wheel or joint can still be finite one tick before a NaN.
+    return (2*_bad(d.qpos) + 4*_bad(d.qvel) + 8*_bad(d.qacc) + 16*_bad(load)
+            + 32*jnp.any(jnp.abs(d.qvel) > 1000., axis=1))
 
 
 def _torch(tree):
@@ -68,6 +85,8 @@ class WarpEnv:
                               waited=jnp.zeros(count, jnp.int32), stage=jnp.zeros(count, jnp.int32),
                               image=jnp.zeros((count, depth.HEIGHT, depth.WIDTH), jnp.float32),
                               stones=jnp.zeros(count, bool), layout=jnp.zeros((count, 12, 5), jnp.float32))
+        self.fault_log = None
+        self.iteration = self.tick = self.faults = 0
         self._reset = jax.jit(self._reset_batch)
         self._advance = jax.jit(self._step_batch)
 
@@ -119,24 +138,48 @@ class WarpEnv:
 
     def _step_batch(self, model, data, state, action):
         spec = self.task
+        bad_action = _bad(action)
+        action = jnp.where(bad_action[:, None], 0., action)
         ctrl, phase, speed, stance, lift = mjx_task.targets(
             state["phase"], state["speed"], spec.command(state["stage"]), action, spec.frequency, spec.duty)
 
-        def substep(_, carry):
-            d, load, pit, overflow = carry
+        def substep(i, carry):
+            d, load, pit, overflow, flags, first = carry
             d = self._vmap(mjx.step, model, d)
             dz, hit, full = self._contact(d)
-            return d, load + dz, pit | hit, overflow | full
+            code = _physics_flags(d, dz)
+            first = jnp.where((flags == 0) & (code != 0), i+1, first)
+            flags = flags | code
+            # Keep invalid coordinates out of the next collision pass. The
+            # regular done path resets physics, camera and recurrent state.
+            failed = (flags != 0)[:, None]
+            d = d.replace(qpos=jnp.where(failed, self.home, d.qpos),
+                          qvel=jnp.where(failed, 0., d.qvel),
+                          qacc_warmstart=jnp.where(failed, 0., d.qacc_warmstart))
+            return d, load + dz, pit | hit, overflow | full, flags, first
 
-        initial = (data.replace(ctrl=ctrl), jnp.zeros_like(lift), jnp.zeros(self.count, bool), jnp.array(False))
-        data, load, pit, overflow = jax.lax.fori_loop(0, self.substeps, substep, initial)
+        initial = (data.replace(ctrl=ctrl), jnp.zeros_like(lift), jnp.zeros(self.count, bool),
+                   jnp.array(False), bad_action.astype(jnp.int32), jnp.zeros(self.count, jnp.int32))
+        data, load, pit, overflow, flags, first = jax.lax.fori_loop(0, self.substeps, substep, initial)
         data = self._vmap(mjx.forward, model, data)
+        flags = flags | _physics_flags(data, load)
+        old_stage = state["stage"]
         state, metrics, progress = spec.finish(data, state, action, phase, speed, stance, lift,
                                                load / self.substeps > 2., pit)
         obs = spec.observe(data, state)
+        flags |= 64*~jnp.isfinite(metrics["reward"]) + 128*~jnp.isfinite(progress)
+        for bit, key in enumerate(_FAULTS[8:], 8):
+            flags |= (1 << bit)*_bad(obs[key])
+        failed = flags != 0
+        # Distinct terminal cause, no bootstrap, no success or fall double count.
+        metrics = {k: jnp.where(failed, -8. if k == "reward" else k == "done", v)
+                   for k, v in metrics.items()}
+        metrics["numeric_reset"] = failed
+        progress = jnp.where(failed, 0., progress)
         # One small host transfer for the existing episode tracker and asynchronous camera scheduler.
         status = jnp.stack((metrics["done"], metrics["timeout"], obs["fresh"], metrics["reward"],
-                            state["stage"] == 2, progress, metrics["success"],
+                            jnp.where(failed, old_stage, state["stage"]) == 2, progress, metrics["success"],
+                            flags, first, old_stage,
                             jnp.broadcast_to(overflow, (self.count,))), -1)
         return data, dict(state, image=obs["depth"]), obs, metrics, status
 
@@ -163,11 +206,28 @@ class WarpEnv:
         with jax.default_device(self.device):
             a = jax.dlpack.from_dlpack(action.contiguous())
             self.data, self.state, obs, metrics, status = self._advance(self.model, self.data, self.state, a)
-        done, timeout, fresh, reward, reverse, progress, wins, overflow = np.asarray(status).T
+        done, timeout, fresh, reward, reverse, progress, wins, codes, first, stage, overflow = np.asarray(status).T
         if overflow.any():
             raise RuntimeError("MJX-Warp contact or constraint buffer overflow")
-        if not np.isfinite(reward).all():
-            raise FloatingPointError("Non-finite MJX-Warp reward")
+        invalid = np.flatnonzero(codes)
+        if len(invalid):
+            self.faults += len(invalid)
+            for i in invalid[:8]:
+                fields = [k for bit, k in enumerate(_FAULTS) if int(codes[i]) & (1 << bit)]
+                event = dict(iteration=self.iteration, tick=self.tick, env=int(i),
+                             terrain="stones" if self.stones[i] else "flat",
+                             stage=("out", "wait", "back")[int(stage[i])], fields=fields,
+                             first_substep=int(first[i]), affected=len(invalid))
+                print("MJX numeric fault", json.dumps(event), file=sys.stderr, flush=True)
+                if self.fault_log is not None:
+                    with self.fault_log.open("a") as log:
+                        print(json.dumps(event), file=log)
+            if np.any(codes.astype(np.int32) & 1):
+                raise FloatingPointError("Non-finite policy action before MJX step")
+            if self.faults > max(2, self.count // 100):
+                raise FloatingPointError("Too many MJX numeric faults in one rollout")
+            # Other rows may need timeout bootstrapping before reset_done.
+            obs = {k: v.at[invalid].set(0) for k, v in obs.items()}
         done = done.astype(bool)
         tracker.step_arrays(reward, done, reverse.astype(bool), progress, wins.astype(bool))
         return _torch(obs), _torch(metrics), done, timeout.astype(bool), np.flatnonzero(fresh.astype(bool) | done)
