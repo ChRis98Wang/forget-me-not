@@ -11,6 +11,8 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 [T1 运行说明、训练与评测](T1.md) · [上游演示](https://github.com/amazon-far/forget-me-not/blob/b67573abc67d362c0c9d98946bd89760e75906ff/assets/teaser.gif)
 
+五点往返和 V25 前向 ToF 可用 `./t1.sh stairs --waypoint --dr-preset deploy --vision-dr v25`，也可将 `stairs` 换为 `bridge` 或 `toys`。固定 112°×82° 视场，原始光轴深度 288×190。详见[五点训练、部署接口和回放](T1.md#五点往返与-v25-前向-tof)。
+
 已有踏石权重可用 `./t1.sh toys` 训练玩具往返、`./t1.sh stairs` 训练登顶和倒退下楼、`./t1.sh bridge` 训练上下楼往返。三种任务独立保存，详见[迁移与评测](T1.md#楼梯和玩具往返)。
 
 要同时增强物理和前向 ToF，可用 `./t1.sh toys --dr-preset deploy --vision-dr strong --out runs/t1_toys_dr`。楼梯和踏石任务也支持相同参数。旧断点保留原设置。详见[随机化范围和对照评测](T1.md#t1-物理与视觉随机化)。

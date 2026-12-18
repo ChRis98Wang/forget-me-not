@@ -4,6 +4,7 @@
     python -m forget_me_not.t1.evaluate --checkpoint runs/latest.pt --terrain stones --output eval.json
     python -m forget_me_not.t1.evaluate --checkpoint runs/latest.pt --terrain stairs --difficulty .5
     python -m forget_me_not.t1.evaluate --checkpoint runs/latest.pt --terrain toys --occlude-return
+    python -m forget_me_not.t1.evaluate --reference --command-mode waypoint --terrain toys --viewer
 
 Re-use the same seeds to compare a policy with and without return ablations.
 The reference controller is the gait clock plus IK with zero residuals.
@@ -23,6 +24,24 @@ from .env import T1Env
 from .gait import DT
 
 
+def _waypoint_markers(scene, env):
+    """Decorate only viewer.user_scn. Neither contacts nor ToF can see these markers."""
+    import mujoco
+
+    if scene.maxgeom < len(env.path):
+        raise ValueError("Not enough viewer space for waypoint markers")
+    heights = np.maximum(0., env.height_at(env.path))  # Stay visible over gaps between stones.
+    for i, ((x, y), z) in enumerate(zip(env.path, heights)):
+        active = i == env.wp_index
+        radius = .075 if active else .042
+        color = (1., .64, .04) if active else ((.15, .88, .4) if i == 0 else (.15, .78, 1.))
+        geom = scene.geoms[i]
+        mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_SPHERE, np.full(3, radius),
+                            np.array([x, y, z + .09]), np.eye(3).ravel(), np.array([*color, .95], np.float32))
+        geom.label = "Home" if i == 0 else str(i)
+    scene.ngeom = len(env.path)
+
+
 def _viewer(env):
     import mujoco.viewer
 
@@ -31,6 +50,14 @@ def _viewer(env):
         viewer.cam.distance = 2.2
         viewer.cam.azimuth = 125
         viewer.cam.elevation = -22
+        if env.command_mode == "waypoint":
+            # Keep all five targets and the home position in the initial view.
+            viewer.cam.lookat[:2] = (env.path.min(axis=0) + env.path.max(axis=0)) / 2
+            viewer.cam.lookat[2] = .2
+            viewer.cam.distance = max(3., 1.3 * (np.ptp(env.path[:, 0]) + .8))
+            viewer.cam.azimuth = 90
+            viewer.cam.elevation = -48
+            _waypoint_markers(viewer.user_scn, env)
     return viewer
 
 
@@ -39,6 +66,8 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
     obs = env.reset()
     state = model.initial(1) if model is not None else None
     first_reverse = None
+    waypoint = getattr(env, "command_mode", "velocity") == "waypoint"
+    events = []
     peak_x = float(obs["pose"][0])
     start_z = peak_z = float(obs["pose"][2])
     toy_events = toy_back_events = 0
@@ -52,7 +81,16 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
             if window is not None and not window.is_running():
                 raise SystemExit("Viewer closed before evaluation finished")
             command = obs["command"]
-            if first_reverse is None and command[0] < 0:
+            # During dwell the far waypoint can be behind the robot. Only the
+            # actual stage transition starts a return ablation.
+            if waypoint:
+                stage, target = env.stage, int(env.wp_index)
+                reversing = stage == "back"
+                velocity_command = (env.vx, 0.)
+            else:
+                reversing = command[0] < 0
+                velocity_command = command[:2]
+            if first_reverse is None and reversing:
                 first_reverse = step
                 if clear_return:
                     state = model.initial(1)
@@ -69,17 +107,25 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
                 )
                 action = mean[0].clamp(-1, 1).numpy()
             obs, _, terminated, truncated, info = env.step(action)
+            if waypoint and (info["waypoint_hit"] or info["waypoint_switch"]):
+                events.append(dict(step=step, stage=stage, target_index=target,
+                                   hit=bool(info["waypoint_hit"]), switch=bool(info["waypoint_switch"]),
+                                   error_m=float(info["waypoint_error_m"])))
             peak_x = max(peak_x, float(obs["pose"][0]))
             peak_z = max(peak_z, float(obs["pose"][2]))
             toy_events += int(info["toy_events"])
             toy_back_events += int(info["toy_back_events"])
             toy_peak_n = max(toy_peak_n, float(info["toy_peak_n"]))
             gait_match += info["gait_match"]
-            # Compare the measured post-action velocity to the command that drove this step.
-            error += float(np.linalg.norm(obs["velocity"][:2] - command[:2]))
+            # For waypoints this measures gait speed tracking, not distance to the goal.
+            error += float(np.linalg.norm(obs["velocity"][:2] - velocity_command))
             if window is not None:
                 with window.lock():
-                    window.cam.lookat[:] = obs["pose"][:3]
+                    if waypoint:
+                        if target != env.wp_index:
+                            _waypoint_markers(window.user_scn, env)
+                    else:
+                        window.cam.lookat[:] = obs["pose"][:3]
                 window.sync()
                 time.sleep(max(0.0, start + (step + 1) * DT - time.monotonic()))
             if terminated or truncated:
@@ -89,7 +135,7 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
 
     steps = step + 1
     arrived = bool(terminated and not truncated and info["arrived"])
-    return {
+    result = {
         "success": bool(terminated and not truncated and info["success"]),
         "arrived": arrived,
         "clean": arrived and toy_events == 0,
@@ -112,6 +158,15 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
         "mean_gait_match": gait_match / steps,
         "mean_xy_velocity_error_m_s": error / steps,
     }
+    if waypoint:
+        result.update(waypoint_path_xy_m=env.path.tolist(), waypoint_events=events, **_waypoint_metrics(events))
+    return result
+
+
+def _waypoint_metrics(events):
+    errors = [event["error_m"] for event in events if event["hit"]]
+    return dict(waypoint_hits=len(errors), waypoint_switches=sum(event["switch"] for event in events),
+                mean_waypoint_hit_error_m=float(np.mean(errors)) if errors else None)
 
 
 def summarize(rows):
@@ -121,6 +176,8 @@ def summarize(rows):
     reversed_count = sum(row["first_reverse_step"] is not None for row in rows)
     means = {key: float(np.mean([row[key] for row in rows]))
              for key in ("mean_gait_match", "mean_xy_velocity_error_m_s")}
+    if "waypoint_events" in rows[0]:
+        means.update(_waypoint_metrics([event for row in rows for event in row["waypoint_events"]]))
     return {
         "episodes": len(rows), **counts, "started_return": reversed_count,
         "success_rate": counts["success"] / len(rows),
@@ -143,6 +200,11 @@ def main(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--checkpoint", type=Path)
     source.add_argument("--reference", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--command-mode", choices=("velocity", "waypoint"),
+                      help="Reference goal format. Checkpoints keep the command format used in training.")
+    mode.add_argument("--waypoint", dest="command_mode", action="store_const", const="waypoint",
+                      help="Shorthand for --command-mode waypoint")
     parser.add_argument("--terrain", choices=("flat", "stones", *challenges.TASKS),
                         help="stairs climbs and reverses down, bridge traverses both flights in each direction")
     parser.add_argument("--episodes", type=int, default=3)
@@ -154,6 +216,7 @@ def main(argv=None):
                         help="Override checkpoint physics and feedback randomization (default off for reference)")
     parser.add_argument("--vision-dr", choices=vision_dr.PRESETS,
                         help="Override checkpoint depth randomization independently of --dr-preset")
+    parser.add_argument("--vision-steps", type=int, help="V25 curriculum tick (default checkpoint or full ramp)")
     depth.add_camera_args(parser)
     camera = parser.add_mutually_exclusive_group()
     camera.add_argument("--occlude-return", action="store_true", help="10 Hz constant far depth on return")
@@ -171,16 +234,31 @@ def main(argv=None):
 
     model = None
     config = dict(terrain="flat", wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2, difficulty=1.0, approach_m=.30)
+    config["command_mode"] = args.command_mode or "velocity"
     if args.checkpoint:
         from .policy import T1Policy
 
         torch.set_num_threads(1)
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         config.update(ckpt["env"])
-        model = T1Policy(profile=ckpt["profile"]).eval()
+        saved_mode = ckpt["env"].get("command_mode", "velocity")
+        if args.command_mode and args.command_mode != saved_mode:
+            parser.error(f"--command-mode differs from checkpoint ({saved_mode})")
+        model = T1Policy(profile=ckpt["profile"], command_mode=saved_mode,
+                         camera=config.get("camera", "legacy")).eval()
         model.load_state_dict(ckpt["model"])
+    elif args.command_mode == "waypoint":
+        config["stable"] = True
     for key in ("dr_preset", "vision_dr"):
         config[key] = getattr(args, key) or config.get(key, "off")
+    if config["vision_dr"] == "v25":
+        if args.vision_steps is not None:
+            config["vision_steps"] = args.vision_steps
+        config.setdefault("vision_steps", vision_dr.V25_RAMP_STEPS)
+    elif args.vision_steps is not None:
+        parser.error("--vision-steps requires V25 vision randomization")
+    else:
+        config.pop("vision_steps", None)
     if args.terrain is not None:
         config["terrain"] = args.terrain
     if args.difficulty is not None:
@@ -195,7 +273,7 @@ def main(argv=None):
         previous = config.get("camera", "legacy")
         depth.apply_camera_args(config, args)
         if config["camera"] != previous:
-            config["approach_m"] = .50 if config["camera"] == "tof_main" else .30
+            config["approach_m"] = .50 if config["camera"] in ("tof_main", "tof_v25") else .30
         if args.approach_m is not None:
             config["approach_m"] = args.approach_m
         T1Env(**config)

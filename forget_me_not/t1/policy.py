@@ -13,6 +13,8 @@ import torch
 from torch import nn
 import yaml
 
+from .depth import FAR, NEAR
+
 from forget_me_not.algorithms.modules.memory import AuxTerrainTarget
 from forget_me_not.algorithms.modules.memory_backbones.forget_me_not_memory import (
     ForgetMeNotMemory, pose_advance_torch,
@@ -61,11 +63,18 @@ def _mirror():
 class T1Policy(nn.Module):
     """Asymmetric actor-critic. Only value() has access to simulation labels."""
 
-    def __init__(self, profile="small"):
+    def __init__(self, profile="small", command_mode="velocity", camera="legacy"):
         super().__init__()
         self.profile = profile
+        self.camera = camera
+        if command_mode not in ("velocity", "waypoint"):
+            raise ValueError(f"Unsupported command mode {command_mode!r}")
+        self.command_mode = command_mode
+        self.command_dim = 5 if command_mode == "waypoint" else 3
+        if command_mode == "waypoint":
+            self.register_buffer("waypoint_scale", torch.tensor([.2, .2, 1., 1., .02]), persistent=False)
         cfg = actor_config(profile)
-        terms = {"proprio": 44, "command": 3, "camera_depth": 42 * 72}
+        terms = {"proprio": 44, "command": self.command_dim, "camera_depth": 42 * 72}
         self.actor = a = ForgetMeNotMemory(
             {"actor_obs": sum(terms.values())}, cfg, {"actor_obs": 1},
             obs_term_dims={"actor_obs": terms},
@@ -80,16 +89,47 @@ class T1Policy(nn.Module):
         nn.init.zeros_(a.module[-1].bias)
         self.depth_dim = cfg.observation_encoders["camera_depth"][-1]
         self.log_std = nn.Parameter(torch.full((12,), -2.6))
-        self.critic = nn.Sequential(nn.Linear(44 + 3 + 81 + 3, 256), nn.ELU(),
+        self.critic = nn.Sequential(nn.Linear(44 + self.command_dim + 81 + 3, 256), nn.ELU(),
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
         self.register_buffer("scale", torch.tensor([.25] * 3 + [1.] * 15 + [.05] * 12 + [1.] * 14))
+
+    def load_transfer(self, state_dict, source_mode):
+        """Load weights for a fresh run. Normal checkpoint resumes always load strictly."""
+        if source_mode == self.command_mode:
+            return self.load_state_dict(state_dict, strict=True)
+        if (source_mode, self.command_mode) != ("velocity", "waypoint"):
+            raise ValueError(f"Unsupported command transfer {source_mode!r} to {self.command_mode!r}")
+        # Only these projections consume [proprio, command, vision or critic labels].
+        # Preserve both flanks and initialize the new columns to zero, equivalent
+        # to the source policy evaluated with a zero velocity command.
+        weights = state_dict.copy()
+        start = self.scale.numel()
+        for name in ("actor.memory_encoder.0.weight", "actor.residual_encoder.0.weight", "critic.0.weight"):
+            old = weights.get(name)
+            rows, width = self.get_parameter(name).shape
+            if old is None or old.shape != (rows, width - self.command_dim + 3):
+                raise ValueError(f"Expected a matching velocity checkpoint at {name}")
+            weights[name] = torch.cat((old[:, :start], old.new_zeros((rows, self.command_dim)), old[:, start+3:]), 1)
+        return self.load_state_dict(weights, strict=True)
+
+    def encode_depth(self, image):
+        """V25 keeps the complete 0.25–6 m interval, including its far return."""
+        if self.camera == "tof_v25":
+            return (image.clamp(NEAR, FAR) - (NEAR+FAR)/2) / ((FAR-NEAR)/2)
+        return (image.clamp(.2, 4.) - 2.1) / 1.9
+
+    def encode_command(self, command):
+        """Normalize heading-frame xy by 5 m and remaining time by 50 s at the network boundary."""
+        if command.shape[-1] != self.command_dim:
+            raise ValueError(f"Expected {self.command_dim} values for {self.command_mode} commands")
+        return command * self.waypoint_scale if self.command_mode == "waypoint" else command
 
     def initial(self, batch_size):
         """One row per robot: transformer cache, side GRU state, latest CNN feature."""
         return self.scale.new_zeros((batch_size, self.actor.state_dim + self.depth_dim))
 
     def value(self, proprio, command, height, velocity):
-        x = torch.cat((proprio * self.scale, command, 5 * height, velocity), -1)
+        x = torch.cat((proprio * self.scale, self.encode_command(command), 5 * height, velocity), -1)
         return self.critic(x).squeeze(-1)
 
     def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None):
@@ -120,10 +160,10 @@ class T1Policy(nn.Module):
         if count:
             if not full:
                 ids = torch.as_tensor(ids, dtype=torch.long).to(p.device, non_blocking=True)
-            image = (depth if full else depth.index_select(0, ids)).flatten(1).clamp(.2, 4.)
-            latent = a.observation_encoders["actor_obs_camera_depth"]((image - 2.1) / 1.9)
+            image = (depth if full else depth.index_select(0, ids)).flatten(1)
+            latent = a.observation_encoders["actor_obs_camera_depth"](self.encode_depth(image))
             vision = latent if full else vision.index_copy(0, ids, latent)
-        features = torch.cat((p, command, vision), dim=-1)
+        features = torch.cat((p, self.encode_command(command), vision), dim=-1)
         residual = a.residual_encoder(features)
         if count:
             token = a.memory_encoder(features if full else features.index_select(0, ids))

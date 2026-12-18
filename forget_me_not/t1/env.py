@@ -11,11 +11,12 @@ from xml.etree import ElementTree as ET
 import mujoco
 import numpy as np
 
-from . import challenges, depth, domain, gait, route, vision_dr as vision
+from . import challenges, depth, domain, gait, route, waypoint, vision_dr as vision
 
 _CAMERA_STEPS = 5
 _PIT = -0.24
 _BASE_TURN = 1.8
+_STAGES = ("out", "wait", "back")
 _START_EDGE, _END_EDGE = 0.35, 1.45
 _AXIS = np.linspace(-0.48, 0.48, 9)
 _GRID = np.stack(np.meshgrid(_AXIS, _AXIS, indexing="ij"), axis=-1).reshape(-1, 2)
@@ -74,9 +75,13 @@ class T1Env:
     """
 
     def __init__(self, terrain="flat", seed=0, wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2,
-                 difficulty=1.0, approach_m=.30, camera="legacy", mount=None, pitch_deg=None, stable=False,
-                 dr_preset="off", vision_dr="off"):
-        self.stable = stable
+                 difficulty=1.0, approach_m=.30, camera=None, mount=None, pitch_deg=None, stable=False,
+                 dr_preset="off", vision_dr="off", command_mode="velocity", vision_steps=0):
+        if command_mode not in ("velocity", "waypoint"):
+            raise ValueError("Expected velocity or waypoint command_mode")
+        self.command_mode = command_mode
+        self.wp_rng = waypoint.generator(seed) if command_mode == "waypoint" else None
+        self.stable = stable or command_mode == "waypoint"
         self.challenge = terrain if terrain in challenges.TASKS else None
         if terrain not in ("flat", "stones", *challenges.TASKS):
             raise ValueError("Expected flat or stones, or a challenge terrain (stairs, bridge, toys)")
@@ -88,6 +93,13 @@ class T1Env:
             raise ValueError("Expected stone difficulty in [0,1]")
         if not 0. <= approach_m <= .6:
             raise ValueError("Expected approach_m in [0,0.6]")
+        if camera is None:
+            camera = "tof_v25" if vision_dr == "v25" else "legacy"
+        if vision_dr == "v25" and camera != "tof_v25":
+            raise ValueError("V25 vision requires the fixed tof_v25 camera")
+        if not isinstance(vision_steps, (int, np.integer)) or vision_steps < 0:
+            raise ValueError("Expected a nonnegative control step count for vision")
+        self.vision_steps = int(vision_steps)
         self.camera = camera
         self.mount, self.pitch_deg = depth.camera_pose(camera, mount, pitch_deg)
         self.dr = None if dr_preset == "off" else domain.Episodes(1, seed, dr_preset)
@@ -135,7 +147,7 @@ class T1Env:
             self._last_ctrl = gait.HOME.copy()
             self._previous_sensor = None
         if self.visual is not None:
-            self.visual_state = self.visual.reset(np.ones(1, bool))
+            self.visual_state = self.visual.reset(np.ones(1, bool), self.vision_steps)
         if self.stable:
             y, yaw = route.spawn(self.rng)
             self.data.qpos[1] = y
@@ -148,11 +160,21 @@ class T1Env:
         self.toy_count = 0
         self.toy_peak = 0.
         self.stage = "out"
+        if self.command_mode == "waypoint":
+            self.path = waypoint.make_path(self.terrain, self.turn, self.boxes, self.wp_rng)
+            self.wp_index = 1
         self._done = False
         return self._observe()
 
+    def _waypoint_command(self, yaw):
+        return waypoint.command(np, self.path, self.wp_index, _STAGES.index(self.stage),
+                                self.data.qpos[:2], yaw, (self.max_steps-self.steps)*gait.DT)
+
     @property
     def vx(self):
+        if self.command_mode == "waypoint":
+            r = self.data.xmat[self._base].reshape(3, 3)
+            return float(waypoint.gait_speed(np, self._waypoint_command(math.atan2(r[1, 0], r[0, 0])), self.speed))
         return {"out": self.speed, "wait": 0.0, "back": -self.speed}[self.stage]
 
     def height_at(self, xy):
@@ -171,18 +193,21 @@ class T1Env:
         if self.visual is not None:
             pose = (d.xpos[self._base].copy(), r.copy())
             if self.steps == 0:
-                length = vision.MAX_LATENCY + 1
+                length = vision.max_latency(self.visual.preset) + 1
                 self._poses = deque([pose] * length, maxlen=length)
             else:
                 self._poses.appendleft(pose)
         if fresh:
             mount, pitch = self.mount, self.pitch_deg
-            capture = None
+            capture, roll, camera_yaw = None, 0., 0.
             if self.visual is not None:
                 mount = mount + self.visual_state["mount"][0]
                 pitch = np.clip(pitch + self.visual_state["pitch"][0], -90., 90.)
+                if self.visual.preset == "v25":
+                    roll, camera_yaw = self.visual_state["roll"][0], self.visual_state["yaw"][0]
                 capture = self._poses[int(self.visual_state["latency"][0])]
-            frame = depth.render(self.model, d, mount=mount, pitch_deg=pitch, pose=capture)
+            frame = depth.render(self.model, d, mount=mount, pitch_deg=pitch, pose=capture,
+                                 camera=self.camera, roll_deg=roll, yaw_deg=camera_yaw)
             if self.visual is not None:
                 previous = self._depth if self.steps else frame
                 frame = vision.corrupt(np, self.visual_state, np.array([self.steps], np.int32),
@@ -195,7 +220,8 @@ class T1Env:
             proprio = noisy[0]
         return dict(
             proprio=proprio,
-            command=(route.command(np, self.vx, d.qpos[1], yaw).astype(np.float32)
+            command=(self._waypoint_command(yaw) if self.command_mode == "waypoint" else
+                     route.command(np, self.vx, d.qpos[1], yaw).astype(np.float32)
                      if self.stable else np.array([self.vx, 0, 0], dtype=np.float32)),
             depth=self._depth.copy(),
             fresh=fresh,
@@ -260,11 +286,15 @@ class T1Env:
             raise RuntimeError("Call reset() before stepping or after the episode ends")
         a = gait.clipped_action(action)
         d = self.data
+        wp = self.command_mode == "waypoint"
+        if wp:
+            before, index, stage = d.qpos[:2].copy(), self.wp_index, _STAGES.index(self.stage)
         vx = self.vx
         self.state = gait.advance(self.state, vx, self.frequency)
         issued = gait.targets(self.state, a, self.frequency, self.duty)
         contacts, pit = self._physics(issued)
         self.steps += 1
+        self.vision_steps += 1
         x, y, z = d.qpos[:3]
         R = d.xmat[self._base].reshape(3, 3)
         if self.terrain in challenges.STAIRS:
@@ -272,9 +302,13 @@ class T1Env:
             z -= self.height_at(probes).mean()
         was_back = self.stage == "back"
         fall = bool(z < 0.205 or R[2, 2] < 0.62 or pit)
-        exits = route.exits(np, x, y, R[0, 0], self.turn, ("out", "wait", "back").index(self.stage))
+        exits = route.exits(np, x, y, R[0, 0], self.turn, _STAGES.index(self.stage))
         outside = bool(exits["outside"])
-        if self.stage == "out" and x >= self.turn:
+        if wp:
+            new_stage, new_index, waited, home, hit, distance = waypoint.advance(
+                np, self.path, index, stage, self.waited, self.wait_steps, d.qpos[:2], d.qvel, R[0, 0])
+            self.stage, self.wp_index, self.waited = _STAGES[int(new_stage)], int(new_index), int(waited)
+        elif self.stage == "out" and x >= self.turn:
             self.stage = "wait" if self.wait_steps else "back"
         elif self.stage == "wait":
             if self.challenge:
@@ -283,8 +317,9 @@ class T1Env:
                 self.waited += 1
             if self.waited >= self.wait_steps:
                 self.stage = "back"
-        success = bool(self.stage == "back" and abs(x) <= 0.08 and abs(y) < 0.22 and R[0, 0] > 0.85
-                       and not (fall or outside))
+        if not wp:
+            home = self.stage == "back" and abs(x) <= 0.08 and abs(y) < 0.22 and R[0, 0] > 0.85
+        success = bool(home and not (fall or outside))
         terminated = fall or outside or success
         truncated = self.steps >= self.max_steps and not terminated
         self._done = terminated or truncated
@@ -297,10 +332,15 @@ class T1Env:
         error = (soles[:, 2] - _RADII) - np.maximum(ground, -0.02) - clearance
         if self.challenge:
             error = np.where(stance, error, np.minimum(error, 0.))
-        velocity = R.T @ d.qvel[:3]
-        if self.stable:
-            velocity = d.qvel[:3]
-        motion = np.exp(-((velocity[0] - vx) / 0.2) ** 2 - (velocity[1] / 0.22) ** 2)
+        if wp:
+            motion, cross, heading, shaping = waypoint.tracking(
+                np, self.path, index, stage, before, d.qpos[:2], R, d.qvel, self.speed)
+        else:
+            cross, heading = y, R[0, 0]
+            velocity = d.qvel[:3] if self.stable else R.T @ d.qvel[:3]
+            motion = np.exp(-((velocity[0] - vx) / 0.2) ** 2 - (velocity[1] / 0.22) ** 2)
+            if self.stable:
+                shaping = route.shaping(np, vx, y, R[0, 0], d.qvel[:3])
         # At gamma=.99 a perfect nonterminal step is worth at most 2.65.
         # Credit its discounted continuation on success so loitering near
         # home cannot earn a higher return than completing the trip.
@@ -308,11 +348,11 @@ class T1Env:
         reward = (1.4 * motion + 0.9 * sync - 7.0 * np.abs(error).mean()
                   - 2.5 * (1 - R[2, 2]) - 15 * (z - 0.37) ** 2
                   - 0.035 * np.sum(d.qvel[3:6] ** 2) - 0.1 * np.mean(a**2)
-                  - 0.08 * np.mean((a - self.prev) ** 2) - 1.5 * y**2 + 0.35 * R[0, 0]
+                  - 0.08 * np.mean((a - self.prev) ** 2) - 1.5 * cross**2 + 0.35 * heading
                   - 8.0 * (fall or outside) + finish * success)
         if self.stable:
             # Offset the additional maximum per-step progress when finishing.
-            reward += route.shaping(np, vx, y, R[0, 0], d.qvel[:3]) + .45*99*success
+            reward += shaping + .45*99*success
         arrived = success
         if self._toys:
             reward -= challenges.toy_cost(np, soles, self.boxes, self.tick_events, self.tick_peak)
@@ -326,6 +366,9 @@ class T1Env:
         info = dict(success=success, fall=fall, outside=outside, progress=float(np.clip(progress / 2, 0, 1)),
                     gait_match=sync, stage=self.stage, contacts=contacts, stance=stance)
         info.update(exits)
+        if wp:
+            info.update(waypoint_hit=bool(hit and not (fall or outside)), waypoint_switch=self.wp_index != index,
+                        waypoint_error_m=float(distance))
         info.update(arrived=arrived, gentle=arrived and self.toy_count <= 2 and self.toy_peak <= 60.,
                     toy_events=self.tick_events, toy_back_events=self.tick_events if was_back else 0,
                     toy_peak_n=self.tick_peak)

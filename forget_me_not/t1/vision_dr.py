@@ -6,11 +6,18 @@ sharing any random draws with the terrain or physical randomization.
 """
 import numpy as np
 
+from . import depth
 from .depth import FAR, NEAR
 
 
-PRESETS = ("off", "deploy", "strong")
+PRESETS = ("off", "deploy", "strong", "v25")
 MAX_LATENCY = 4
+V25_RAMP_STEPS = 30_000
+_LIGHT_PROBABILITY = .30
+_V25_POSE = dict(mount=.003, roll=2., pitch=3., yaw=2.)
+# Endpoints for linear interpolation, including at cold start.
+_V25_LIMITS = dict(scale_error=(.01, .02), sigma=(.030, .050),
+                   pixel_drop=(.015, .030), hole_fraction=(.02, .04), max_latency=(3, 6))
 _EDGE_M = .04
 # Each interval is sampled uniformly once per episode. Pixel sizes refer to
 # the 42 x 72 depth image seen by the policy, after camera rectification.
@@ -26,11 +33,40 @@ _RANGES = {
 }
 
 
+def max_latency(preset):
+    """Maximum history offset in 50 Hz ticks, shared by native and batched simulation."""
+    return _V25_LIMITS["max_latency"][1] if preset == "v25" else MAX_LATENCY
+
+
+def v25_progress(control_steps):
+    """Fraction of the light-to-heavy ramp available to newly reset episodes."""
+    if not np.isfinite(control_steps) or control_steps < 0:
+        raise ValueError("Expected nonnegative elapsed control steps")
+    return min(control_steps / V25_RAMP_STEPS, 1.)
+
+
 def describe(preset):
     if preset not in PRESETS:
         raise ValueError(f"Unknown T1 vision preset {preset!r}")
     if preset == "off":
         return dict(preset=preset)
+    if preset == "v25":
+        return dict(
+            preset=preset, raw_width=depth.V25_WIDTH, raw_height=depth.V25_HEIGHT,
+            fixed_fov_deg=[depth.V25_HFOV, depth.V25_VFOV], optical_z_m=[NEAR, FAR], invalid_m=FAR,
+            light_probability=_LIGHT_PROBABILITY, heavy_probability=1. - _LIGHT_PROBABILITY,
+            ramp_control_steps=V25_RAMP_STEPS,
+            reset="Independent per episode. Heavy limits interpolate from light to full at reset",
+            pose_symmetric_limits=_V25_POSE.copy(),
+            units="Translation per axis and sigma in m, roll/pitch/yaw in deg, latency in 20 ms ticks",
+            light_limits={k: pair[0] for k, pair in _V25_LIMITS.items()},
+            heavy_limits={k: pair[1] for k, pair in _V25_LIMITS.items()},
+            latency="Uniform integer 2 to floor(max_latency), inclusive. History primed at reset",
+            sampling="Uniform symmetric pose and scale error. Uniform sigma and pixel_drop from zero to limit",
+            noise="Independent Gaussian, assumed std(z) = sigma * z / 6 for valid optical depths in metres",
+            hole="One raw rectangle per frame, uniform area fraction from zero to limit before rounding, "
+                 "uniform aspect ratio 0.5 to 2, uniform placement within frame",
+            resize="Nearest raw pixel centre. Noise, pixel loss and rectangle use raw coordinates")
     return dict(preset=preset, per_episode_uniform={k: list(v) for k, v in _RANGES[preset].items()},
                 units="mount XYZ delta, bias, quantum and sigma in m, pitch delta in deg, patch size in policy pixels",
                 latency="uniform integer 50 Hz control ticks, inclusive, reset history primed with initial pose",
@@ -46,17 +82,39 @@ class Episodes:
         describe(preset)
         self.preset = preset
         self.rng = [np.random.default_rng([seed + i, 0x544F46]) for i in range(count)]
+        fields = _RANGES["deploy"]
+        if preset == "v25":
+            # A zero quantum also identifies the tolerance for unquantized CPU/JAX comparisons.
+            fields = (*_V25_POSE, "scale", "sigma", "pixel_drop", "hole_fraction", "strength", "quantum")
         self.params = {k: np.zeros((count, 3) if k == "mount" else count, np.float32)
-                       for k in _RANGES["deploy"]}
+                       for k in fields}
+        if preset == "v25":
+            self.params["heavy"] = np.zeros(count, bool)
         self.params["latency"] = np.zeros(count, np.int32)
         self.params["scale"].fill(1.)
         self.params["key"] = np.zeros(count, np.uint32)
 
-    def reset(self, mask):
+    def reset(self, mask, control_steps=0):
         mask = np.asarray(mask, dtype=bool)
         if mask.shape != (len(self.rng),):
             raise ValueError("Expected one reset flag per T1")
-        if self.preset != "off":
+        if self.preset == "v25":
+            ramp = v25_progress(control_steps)
+            for i in np.flatnonzero(mask):
+                rng, p = self.rng[i], self.params
+                p["key"][i] = rng.integers(2**32, dtype=np.uint32)
+                heavy = rng.random() >= _LIGHT_PROBABILITY
+                strength = ramp if heavy else 0.
+                p["heavy"][i], p["strength"][i] = heavy, strength
+                limits = {k: low + strength * (high - low) for k, (low, high) in _V25_LIMITS.items()}
+                for name, bound in _V25_POSE.items():
+                    p[name][i] = rng.uniform(-bound, bound, size=3 if name == "mount" else None)
+                p["scale"][i] = 1. + rng.uniform(-limits["scale_error"], limits["scale_error"])
+                p["sigma"][i] = rng.uniform(0., limits["sigma"])
+                p["pixel_drop"][i] = rng.uniform(0., limits["pixel_drop"])
+                p["hole_fraction"][i] = limits["hole_fraction"]
+                p["latency"][i] = rng.integers(2, int(limits["max_latency"]) + 1)
+        elif self.preset != "off":
             ranges = _RANGES[self.preset]
             for i in np.flatnonzero(mask):
                 rng = self.rng[i]
@@ -87,6 +145,40 @@ def _valid_depth(xp, z):
     return xp.clip(xp.where(xp.isfinite(z) & (z > 0), z, FAR), NEAR, FAR).astype(xp.float32)
 
 
+def _v25_corrupt(xp, p, frame, z):
+    """Evaluate raw image faults only where rays are sampled. No full-grid allocation on rollout."""
+    h, w = depth.V25_HEIGHT, depth.V25_WIDTH
+    if z.shape[1:] == (depth.HEIGHT, depth.WIDTH):
+        rows, cols = depth.V25_ROWS, depth.V25_COLS
+    elif z.shape[1:] == (h, w):
+        rows, cols = np.arange(h), np.arange(w)
+    else:
+        raise ValueError("Expected V25 raw or policy image size")
+    x = xp.asarray(cols, dtype=xp.int32)[None, None, :]
+    y = xp.asarray(rows, dtype=xp.int32)[None, :, None]
+
+    # The area cap applies before independent rounding of both side lengths.
+    area_draw, aspect_draw = _pair(xp, frame)
+    area = area_draw * p["hole_fraction"] * (h*w)
+    aspect = .5 + 1.5 * aspect_draw
+    width = xp.rint(xp.sqrt(area * aspect))[:, None, None]
+    height = xp.rint(xp.sqrt(area / aspect))[:, None, None]
+    u, v = _pair(xp, _mix(xp, frame ^ xp.uint32(0x735a2d97)))
+    left = xp.floor(u[:, None, None] * (w + 1 - width))
+    top = xp.floor(v[:, None, None] * (h + 1 - height))
+    hole = (x >= left) & (x < left + width) & (y >= top) & (y < top + height)
+
+    counter = frame[:, None, None] + (y * w + x).astype(xp.uint32) + xp.uint32(1)
+    lost, _ = _pair(xp, _mix(xp, counter))
+    a, b = _pair(xp, _mix(xp, counter ^ xp.uint32(0x68bc21eb)))
+    # Box-Muller with open-interval radial draws to avoid log(0).
+    gaussian = xp.sqrt(-2. * xp.log(a + .5 / 65536.)) * xp.cos(2. * np.pi * b)
+    std = p["sigma"][:, None, None] * (z / FAR)
+    faulty = z * p["scale"][:, None, None] + gaussian * std
+    invalid = (z >= FAR) | hole | (lost < p["pixel_drop"][:, None, None])
+    return xp.where(invalid, FAR, xp.clip(faulty, NEAR, FAR)).astype(xp.float32)
+
+
 def corrupt(xp, p, steps, clean, previous):
     """Corrupt scheduled N x H x W captures. The caller holds intervening frames.
 
@@ -101,6 +193,8 @@ def corrupt(xp, p, steps, clean, previous):
         return p[name][:, None, None]
 
     frame = _mix(xp, p["key"] + steps.astype(xp.uint32) * xp.uint32(0x9e3779b9))
+    if "hole_fraction" in p:
+        return _v25_corrupt(xp, p, frame, z)
     freeze, patch = _pair(xp, frame)
     u, v = _pair(xp, _mix(xp, frame ^ xp.uint32(0x735a2d97)))
     x = xp.arange(w)[None, None, :]

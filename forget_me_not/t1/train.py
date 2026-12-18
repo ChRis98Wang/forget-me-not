@@ -7,7 +7,7 @@ from torch.nn import functional as F
 from torch.distributions import Normal
 
 from .curriculum import EpisodeTracker
-from . import challenges, route
+from . import challenges, route, waypoint
 from .vector import VectorEnv
 from .packed import integrated_steps, packed_replay
 
@@ -189,6 +189,8 @@ def collect(model, stream, steps, *, compact=False):
             mask = torch.from_numpy(done).to(device, non_blocking=True)
             info = dict(reward=rewards, timeout=timeouts, done=mask,
                         **{k: [i[k] for i in infos] for k in ("fall", "success", "gait_match", *route.KEYS)})
+            if stream.tracker.config.get("command_mode") == "waypoint":
+                info.update({k: [i[k] for i in infos] for k in waypoint.KEYS})
             if stream.tracker.config.get("terrain") == "toys":
                 info.update({k: [i[k] for i in infos] for k in challenges.TOY_KEYS})
             fresh = np.flatnonzero(rows["fresh"])
@@ -347,6 +349,11 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
     for key in (*route.KEYS, "numeric_reset"):
         if key in batch and key != "outside":
             stats[key] = batch[key].mean() if key == "abs_y" else batch[key].sum()
+    if "waypoint_hit" in batch:
+        hits = batch["waypoint_hit"].sum()
+        stats.update(waypoint_hits=hits, waypoint_switches=batch["waypoint_switch"].sum(),
+                     mean_waypoint_hit_error_m=(batch["waypoint_error_m"] * batch["waypoint_hit"]).sum()
+                     / hits.clamp_min(1))
     if "toy_events" in batch:
         stats.update(toy_events=batch["toy_events"].sum(), toy_back_events=batch["toy_back_events"].sum(),
                      toy_out_wait_events=(batch["toy_events"] - batch["toy_back_events"]).sum(),

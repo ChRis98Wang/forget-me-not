@@ -24,6 +24,11 @@ def parser(server):
     p.add_argument("--engine", choices=("mujoco", "mjx-warp"),
                    help="Default on CUDA server: mjx-warp. Use mujoco for CPU workers")
     p.add_argument("--profile", choices=["small", "paper"])
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--command-mode", choices=("velocity", "waypoint"),
+                      help="Policy input. Inherits the checkpoint mode, otherwise velocity")
+    mode.add_argument("--waypoint", dest="command_mode", action="store_const", const="waypoint",
+                      help="Use five-point route commands and stable training")
     p.add_argument("--device", default="cuda" if server else "cpu", help="cuda, cuda:N, cpu or auto")
     p.add_argument("--replay", choices=("packed", "serial"),
                    help="Batched causal camera-frame replay or the original tick-by-tick update")
@@ -79,14 +84,18 @@ def configure(args, ckpt, server):
     # Repeating a training command must never override the saved vision preset.
     if args.vision_dr is None and (not ckpt or args.init_from is not None) and args.dr_preset is not None:
         args.vision_dr = "off" if args.dr_preset == "off" else "deploy"
-    for key in ("dr_preset", "vision_dr"):
-        previous = saved_env.get(key, "off")
+    for key, default in (("command_mode", "velocity"), ("dr_preset", "off"), ("vision_dr", "off")):
+        previous = saved_env.get(key, default)
         requested = getattr(args, key)
         if requested is None:
             setattr(args, key, previous)
+        elif key == "command_mode" and previous == "waypoint" and requested == "velocity":
+            raise ValueError("--command-mode velocity requires a velocity checkpoint or a new run from scratch")
         elif ckpt and args.init_from is None and requested != previous:
             option = "--" + key.replace("_", "-")
             raise ValueError(f"{option} differs from checkpoint ({previous}). Use --init-from in a new directory")
+    if args.command_mode == "waypoint":
+        args.stable = True
     if ckpt and args.init_from is None:
         previous_challenge = (saved or {}).get("challenge")
         previous_terrain = ckpt.get("env", {}).get("terrain")
@@ -149,15 +158,23 @@ def configure(args, ckpt, server):
     env = dict(terrain="flat", wait_s=1., frequency=1.65, duty=.60, speed=.2, difficulty=1., approach_m=.30)
     fields = tuple(env)
     env.update(saved_env)
-    env.update(dr_preset=args.dr_preset, vision_dr=args.vision_dr)
+    # Count elapsed control ticks per robot, independent of PPO batch size,
+    # curriculum resets and changes to --steps or --num-envs on resume.
+    if args.vision_dr == "v25":
+        env["vision_steps"] = 0 if args.init_from else saved_env.get("vision_steps", 0)
+    else:
+        env.pop("vision_steps", None)
+    env.update(command_mode=args.command_mode, dr_preset=args.dr_preset, vision_dr=args.vision_dr)
     if args.stable:
         env["stable"] = True
     if server and not ckpt:
         env["camera"] = "tof_main"
     previous = env.get("camera", "legacy")
     depth.apply_camera_args(env, args)
+    if args.resume and previous != env["camera"] and "tof_v25" in (previous, env["camera"]):
+        raise ValueError("Switch V25 intrinsics with --init-from in a new directory")
     if not ckpt or env["camera"] != previous:
-        env["approach_m"] = .50 if env["camera"] == "tof_main" else .30
+        env["approach_m"] = .50 if env["camera"] in ("tof_main", "tof_v25") else .30
     env.update({key: getattr(args, key) for key in fields if getattr(args, key) is not None})
     fixed = args.terrain is not None or args.difficulty is not None
     if args.difficulty is not None:
@@ -264,15 +281,17 @@ def run(args, server=False):
         return
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed + start)
-    model = T1Policy(args.profile).to(args.device)
+    model = T1Policy(args.profile, command_mode=args.command_mode, camera=env["camera"]).to(args.device)
     optimizer = make_optimizer(model, args.lr)
-    if ckpt:
-        model.load_state_dict(ckpt["model"])
+    if args.init_from:
+        model.load_transfer(ckpt["model"], ckpt["env"].get("command_mode", "velocity"))
     if args.resume:
+        model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         for group in optimizer.param_groups:
             group["lr"] = args.lr
     samples = ckpt.get("total_samples", 0) if args.resume else 0
+    vision_steps = env.get("vision_steps", 0)
     del ckpt
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
     randomization = dict(domain_randomization=domain.describe(args.dr_preset),
@@ -318,11 +337,15 @@ def run(args, server=False):
                     free, total = torch.cuda.mem_get_info(args.device)
                     metrics["device_used_mib"] = (total - free) / 2**20
                 metrics["peak_cuda_mib"] = torch.cuda.max_memory_allocated(args.device) / 2**20
+            if args.vision_dr == "v25":
+                vision_steps += args.steps
+                metrics.update(vision_control_steps=vision_steps, vision_ramp=vision_dr.v25_progress(vision_steps))
             line = json.dumps(dict(iteration=iteration, **metrics), allow_nan=False)
             archive = args.archive_every and iteration % args.archive_every == 0
             stopping = bool(stop)
             if archive or iteration % args.save_every == 0 or iteration == end or stopping:
-                state = dict(iteration=iteration, profile=model.profile, training=training, env=env,
+                saved_env = dict(env, vision_steps=vision_steps) if args.vision_dr == "v25" else env
+                state = dict(iteration=iteration, profile=model.profile, training=training, env=saved_env,
                              total_samples=samples, curriculum=course.state() if course else None,
                              model=model.state_dict(), optimizer=optimizer.state_dict(), **randomization)
                 save(latest, state)
@@ -346,12 +369,19 @@ def main(argv=None):
         argv.pop(0)
     p = parser(server)
     if shortcut:
-        p.set_defaults(out=Path(f"runs/t1_{shortcut}_1024"))
+        p.set_defaults(out=None)
     args = p.parse_args(argv)
     if shortcut:
         if args.terrain or args.challenge or args.fresh:
             p.error("Use server for --fresh, --terrain or explicit --challenge")
         args.challenge = shortcut
+        source = args.init_from or args.resume
+        if args.out is None and args.command_mode is None and source and source.is_file():
+            # Select the right directory before acquiring its training lock.
+            saved = torch.load(source, map_location="meta", weights_only=True)
+            args.command_mode = saved["env"].get("command_mode", "velocity")
+        suffix = "_waypoint" if args.command_mode == "waypoint" else ""
+        args.out = args.out or Path(f"runs/t1_{shortcut}{suffix}_1024")
     try:
         with locked_run(args.out):
             if shortcut and not args.resume and not (args.out/"latest.pt").exists():

@@ -5,8 +5,8 @@ import math
 import numpy as np
 import torch
 
-from . import gait, route
-from .depth import FAR, HEIGHT, NEAR, WIDTH
+from . import gait, route, waypoint
+from .depth import CAMERAS, FAR, HEIGHT, NEAR, WIDTH, preprocess_tof
 
 
 def _vector(value, length, name):
@@ -26,8 +26,15 @@ class T1Controller:
     """
 
     def __init__(self, policy, *, device="cpu", frequency=1.65, duty=0.60,
-                 max_age_s=0.15, timeout_s=0.50, stable=False):
+                 max_age_s=0.15, timeout_s=0.50, stable=False, speed=0.2):
         self.stable = stable
+        self.command_mode = policy.command_mode
+        self.speed = speed
+        if policy.camera not in CAMERAS:
+            raise ValueError(f"Unknown camera {policy.camera!r}")
+        self.camera = policy.camera
+        if not 0 < speed <= .5:
+            raise ValueError("Expected speed in (0, 0.5] m/s")
         if not 0.5 <= frequency <= 4 or not 0.5 <= duty < 0.85:
             raise ValueError("Expected frequency [0.5,4] Hz and duty [0.5,0.85)")
         if not 0 < max_age_s < timeout_s < math.inf:
@@ -44,10 +51,12 @@ class T1Controller:
         from .policy import T1Policy
 
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
-        model = T1Policy(profile=ckpt["profile"])
-        model.load_state_dict(ckpt["model"], strict=True)
         env = ckpt["env"]
-        return cls(model, device=device, frequency=env["frequency"], duty=env["duty"], stable=env.get("stable", False), **timing)
+        model = T1Policy(profile=ckpt["profile"], command_mode=env.get("command_mode", "velocity"),
+                         camera=env.get("camera", "legacy"))
+        model.load_state_dict(ckpt["model"], strict=True)
+        return cls(model, device=device, frequency=env["frequency"], duty=env["duty"],
+                   stable=env.get("stable", False), speed=env.get("speed", .2), **timing)
 
     @torch.inference_mode()
     def reset(self):
@@ -64,6 +73,8 @@ class T1Controller:
                 raise ValueError("Exposure time must be finite and no later than the control tick")
             if (self.depth_time_s is None or stamp > self.depth_time_s) and now - stamp <= self.max_age_s:
                 z = np.asarray(frame, dtype=np.float32)
+                if self.camera == "tof_v25" and z.shape != (HEIGHT, WIDTH):
+                    z = preprocess_tof(z, camera=self.camera)
                 if z.shape != (HEIGHT, WIDTH) or not ((z >= NEAR) & (z <= FAR)).all():
                     raise ValueError("Expected 42×72 optical depth in metres from preprocess_tof")
                 return torch.tensor(z[None], device=self.device), stamp, True
@@ -78,10 +89,16 @@ class T1Controller:
         """Return 12 absolute joint targets in gait.MOTORS order, in radians.
 
         Inputs are body gyro (rad/s), unit projected gravity, 12 actuated leg
-        positions (rad) and velocities (rad/s), [vx, 0, 0] in m/s and the
-        optional preprocessed axial depth frame. Stable policies also need
-        route_pose=(signed lateral error in m, heading error in rad), both
-        measured relative to the original outbound path even during return.
+        positions (rad) and velocities (rad/s), and optional axial depth.
+        Supply 42×72 processed depth in metres. The tof_v25 preset also
+        accepts raw (190, 288) optical Z in metres on the original pixel grid.
+        Waypoint policies take [x_h, y_h, sin(delta_yaw), cos(delta_yaw), seconds_left]
+        relative to the current heading, in metres (5 m radius). Supply the
+        desired heading minus the current heading, including while reversing.
+        The caller updates this local target each tick.
+        Velocity policies take [vx, 0, 0] in m/s. Stable velocity policies
+        additionally need route_pose=(lateral error in m, heading error in rad)
+        relative to the original outbound path even during return.
         """
         if not math.isfinite(time_s):
             raise ValueError("Expected finite control time")
@@ -93,14 +110,28 @@ class T1Controller:
             raise ValueError("Use unit projected gravity, not linear acceleration")
         q = _vector(q, 12, "q")
         qd = _vector(qd, 12, "qd")
-        command = _vector(command, 3, "command")
-        if np.any(command[1:] != 0):
-            raise ValueError("The T1 out-and-back task supports [vx, 0, 0] only")
-        if self.stable:
-            y, yaw = _vector(route_pose, 2, "route_pose")
-            command = route.command(np, command[0], y, yaw)
+        if self.command_mode == "waypoint":
+            if route_pose is not None:
+                raise ValueError("Waypoint commands already use the heading frame. Omit route_pose")
+            command = _vector(command, 5, "waypoint command")
+            if math.hypot(*command[:2]) > waypoint.MAX_DISTANCE + 1.e-6:
+                raise ValueError(f"Expected a waypoint within a {waypoint.MAX_DISTANCE:g} m radius")
+            if abs(math.hypot(*command[2:4]) - 1.) > 1.e-4:
+                raise ValueError("Expected a unit waypoint heading pair [sin(delta_yaw), cos(delta_yaw)]")
+            if not 0. <= command[4] <= np.finfo(np.float32).max:
+                raise ValueError("Expected nonnegative waypoint time in seconds representable in float32")
+            command = command.astype(np.float32)
+            vx = waypoint.gait_speed(np, command, self.speed)
+        else:
+            command = _vector(command, 3, "command")
+            if np.any(command[1:] != 0):
+                raise ValueError("The T1 out-and-back task supports [vx, 0, 0] only")
+            vx = command[0]
+            if self.stable:
+                y, yaw = _vector(route_pose, 2, "route_pose")
+                command = route.command(np, vx, y, yaw)
         x = gait.proprio(omega, gravity, q, qd, self.prev, self.state)
-        next_state = gait.advance(self.state, command[0], self.frequency)
+        next_state = gait.advance(self.state, vx, self.frequency)
         depth, stamp, fresh = self._frame(time_s, depth_m, depth_time_s)
         mean, memory, _ = self.policy.act(
             torch.as_tensor(x[None], device=self.device),

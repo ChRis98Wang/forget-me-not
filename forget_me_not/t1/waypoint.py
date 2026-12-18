@@ -1,0 +1,114 @@
+"""Five ordered targets per leg, shared by native MuJoCo, MJX and the controller."""
+import numpy as np
+
+from . import challenges, gait
+
+COUNT = 5
+MAX_DISTANCE = 5.
+RADIUS = .14
+KEYS = ("waypoint_hit", "waypoint_switch", "waypoint_error_m")
+
+
+def generator(seed):
+    # Keep route sampling independent of terrain, spawn and sensor draws.
+    return np.random.default_rng([seed, 0x5750])
+
+
+def make_path(terrain, turn, boxes, rng):
+    """Home plus five body goals in world XY. Derive stair goals from actual edges."""
+    points = np.zeros((COUNT + 1, 2), np.float32)
+    points[:, 0] = np.linspace(0., turn, COUNT + 1)
+    if terrain in challenges.STAIRS:
+        left = boxes[:, 0] - boxes[:, 2]
+        right = boxes[:, 0] + boxes[:, 2]
+        points[1, 0] = left[0] - .20
+        if terrain == "stairs":
+            points[2:5, 0] = (boxes[0, 0], boxes[2, 0], left[3] + .22)
+        else:
+            points[2:5, 0] = (left[3] + .14, right[3] - .14, right[-1] + .18)
+    elif terrain == "toys":
+        # A narrower fan than the wide toy field. Stay inside the 0.42 m exit
+        # boundary with room for tracking error. Finish on a straight segment.
+        points[1:5, 1] = rng.uniform(-.20, .20, 4)
+        points[5, 1] = points[4, 1]
+    return points
+
+
+def _point(xp, path, index):
+    return xp.take_along_axis(path, xp.asarray(index)[..., None, None], axis=-2)[..., 0, :]
+
+
+def segment(xp, path, index, stage):
+    """Point the nose uphill / towards +X even when traversing in reverse."""
+    goal = _point(xp, path, index)
+    sign = xp.where(stage == 2, -1, 1)
+    delta = sign[..., None] * (goal - _point(xp, path, index - sign))
+    return goal, delta / xp.linalg.norm(delta, axis=-1, keepdims=True)
+
+
+def encode(xp, xy, yaw, goal, goal_yaw, remaining):
+    """Toy task convention: heading-relative XY, heading error pair, seconds."""
+    delta = goal - xy
+    gain = xp.minimum(1., MAX_DISTANCE / xp.sqrt((delta**2).sum(axis=-1) + 1e-8))
+    c, s = xp.cos(yaw), xp.sin(yaw)
+    dx, dy = delta[..., 0], delta[..., 1]
+    return xp.stack(((dx*c + dy*s)*gain, (dy*c - dx*s)*gain, xp.sin(goal_yaw-yaw),
+                     xp.cos(goal_yaw-yaw), xp.maximum(0., remaining)), axis=-1).astype(xp.float32)
+
+
+def command(xp, path, index, stage, xy, yaw, remaining):
+    goal, forward = segment(xp, path, index, stage)
+    return encode(xp, xy, yaw, goal, xp.arctan2(forward[..., 1], forward[..., 0]), remaining)
+
+
+def _approach(xp, along, speed):
+    return xp.where(xp.abs(along) > .045, speed*xp.clip(along/.12, -1., 1.), 0.)
+
+
+def gait_speed(xp, cmd, speed):
+    # Use exactly the five policy inputs, including on hardware. A target
+    # behind the robot with unchanged desired heading requests reverse gait.
+    along = cmd[..., 0]*cmd[..., 3] + cmd[..., 1]*cmd[..., 2]
+    return xp.where(cmd[..., 4] > 0., _approach(xp, along, speed), 0.)
+
+
+def advance(xp, path, index, stage, waited, required, xy, velocity, heading_cos):
+    """Consume at most one goal. A missed intermediate point cannot be skipped."""
+    index, stage = xp.asarray(index), xp.asarray(stage)
+    delta = _point(xp, path, index) - xy
+    error = xp.linalg.norm(delta, axis=-1)
+    near = error <= RADIUS
+    at_end = (index == COUNT) | (index == 0)
+    aligned = (xp.abs(delta[..., 0]) <= .08) & (heading_cos > .85)
+    hit = (stage != 1) & near & (~at_end | aligned)
+    turn = hit & (index == COUNT)
+    home = hit & (index == 0)
+    waiting = stage == 1
+    waited = challenges.dwell(xp, waited, waiting, required, velocity)
+    waited = xp.where(waiting & ~near, 0, waited)
+    leave = (waiting & near & (waited >= required)) | (turn & (required == 0))
+    stage = xp.where(leave, 2, xp.where(turn, 1, stage))
+    index = xp.where(leave, COUNT-1, xp.where(hit & ~at_end, index + xp.where(stage == 2, -1, 1), index))
+    return stage, index, waited, home, hit, error
+
+
+def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed):
+    """Measure both endpoints of this step against the SAME pre-switch goal."""
+    goal, f = segment(xp, path, index, stage)
+    direction = 1 - stage
+    distance_gain = xp.linalg.norm(goal-before, axis=-1) - xp.linalg.norm(goal-xy, axis=-1)
+    progress = .8*distance_gain + .2*direction*(xy[..., 0]-before[..., 0])
+    ratio = xp.where(stage == 1, 0., progress/(speed*gait.DT))
+    delta = xy-goal
+    cross = f[..., 0]*delta[..., 1] - f[..., 1]*delta[..., 0]
+    heading = (rotation[..., :2, 0]*f).sum(axis=-1)
+    along_v = (velocity[..., :2]*f).sum(axis=-1)
+    across_v = f[..., 0]*velocity[..., 1] - f[..., 1]*velocity[..., 0]
+    # If a lateral miss takes us past a goal, reward recovery towards that
+    # same goal instead of continuing to drive away at the nominal leg speed.
+    reference = xp.where(stage == 1, 0., _approach(xp, ((goal-before)*f).sum(axis=-1), speed))
+    motion = xp.exp(-((along_v-reference)/.2)**2 - (across_v/.22)**2)
+    correction = xp.clip(-1.2*cross, -.14, .14)
+    shaping = (.45*xp.clip(ratio, -1., 1.) - 6.*cross**2 - 1.8*(1.-heading)
+               - .35*(1.-xp.exp(-((across_v-correction)/.12)**2)))
+    return motion, cross, heading, shaping

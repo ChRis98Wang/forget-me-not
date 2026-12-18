@@ -54,11 +54,14 @@ class _Group:
                 old = env
                 env = self.envs[i] = T1Env(seed=self.seed + i, **cfg)
                 env.rng = old.rng
+                if old.wp_rng is not None and env.wp_rng is not None:
+                    env.wp_rng = old.wp_rng
                 # Dynamics and depth each have a separate per-lane random stream.
                 if cfg.get("dr_preset", "off") == self.configs[i].get("dr_preset", "off"):
                     env.dr = old.dr
                 if cfg.get("vision_dr", "off") == self.configs[i].get("vision_dr", "off"):
                     env.visual = old.visual
+                    env.vision_steps = old.vision_steps
                 self.configs[i] = cfg
             obs = env.reset()
             self._store(i, obs)

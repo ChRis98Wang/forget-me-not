@@ -5,7 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import challenges, depth, gait, route, vision_dr
+from . import challenges, depth, gait, route, vision_dr, waypoint
 from .env import _BASE_TURN, _CAMERA_STEPS, _GRID, _PIT, _RADII
 
 
@@ -35,10 +35,13 @@ def ground(xy, layout, stones, challenge=None):
     return jnp.where(stones[:, None], height, 0.)
 
 
-def camera(xyz, rotation, layout, stones, mount, rays, challenge=None, pitch_delta=None):
+def camera(xyz, rotation, layout, stones, mount, rays, challenge=None, pitch_delta=None, optical_rotation=None):
     """First ray hit on plane or any box, in optical Z metres (unnormalized rays)."""
     origin = xyz + jnp.einsum("bij,bj->bi", rotation, jnp.broadcast_to(mount, xyz.shape))
-    if pitch_delta is not None:
+    if optical_rotation is not None:
+        # Rotate the optical axes after locating the mount in BASELINK.
+        rotation = rotation @ optical_rotation
+    elif pitch_delta is not None:
         # Rotate the optical axes about body Y without rotating the mount.
         a = jnp.deg2rad(pitch_delta)[:, None]
         c, s = jnp.cos(a), jnp.sin(a)
@@ -115,8 +118,10 @@ class Task:
         if self.challenge:
             self.limits[:] = spec.max_steps
         self.stable = spec.stable
+        self.waypoint = spec.command_mode == "waypoint"
         self.mount, self.pitch = spec.mount, spec.pitch_deg
-        rays, lengths = depth._rays(spec.pitch_deg)
+        self.v25 = cfg.get("vision_dr") == "v25"
+        rays, lengths = depth._rays(0. if self.v25 else self.pitch, camera=spec.camera)
         self.rays = rays * lengths[:, None]
         joints = m.actuator_trnid[:, 0]
         self.q, self.qd = m.jnt_qposadr[joints].copy(), m.jnt_dofadr[joints].copy()
@@ -141,25 +146,36 @@ class Task:
         fresh = task["steps"] % _CAMERA_STEPS == 0
         def expose(old):
             mount, pitch, origin, rotation = _f32(self.mount), None, xyz, r
+            optical_rotation = None
             if visual is not None:
                 # Reconstruct only at the 10 Hz exposure. All T1 obstacles are static.
                 pose = task["camera_poses"][jnp.arange(xyz.shape[0]), visual["latency"]]
                 origin, rotation = pose[:, :3], pose[:, 3:].reshape(-1, 3, 3)
                 mount = mount + visual["mount"]
-                pitch = jnp.clip(self.pitch + visual["pitch"], -90., 90.) - self.pitch
-            image = camera(origin, rotation, layout, stones, mount, _f32(self.rays), self.challenge, pitch)
+                total_pitch = jnp.clip(self.pitch + visual["pitch"], -90., 90.)
+                if self.v25:
+                    optical_rotation = depth.rotation(jnp, visual["roll"], total_pitch, visual["yaw"])
+                else:
+                    pitch = total_pitch - self.pitch
+            image = camera(origin, rotation, layout, stones, mount, _f32(self.rays),
+                           self.challenge, pitch, optical_rotation)
             if visual is not None:
                 image = vision_dr.corrupt(jnp, visual, task["steps"], image, old)
             return jnp.where(fresh[:, None, None], image, old)
         image = jax.lax.cond(fresh.any(), expose, lambda old: old, task["image"])
-        cmd = jnp.zeros_like(xyz).at[:, 0].set(self.command(task["stage"]))
-        if self.stable:
-            cmd = route.command(jnp, cmd[:, 0], xyz[:, 1], yaw)
+        if self.waypoint:
+            limit = jnp.where(stones, self.limits[1], self.limits[0])
+            cmd = waypoint.command(jnp, task["path"], task["wp_index"], task["stage"],
+                                   xyz[:, :2], yaw, (limit-task["steps"])*gait.DT)
+        else:
+            cmd = jnp.zeros_like(xyz).at[:, 0].set(self.command(task["stage"]))
+            if self.stable:
+                cmd = route.command(jnp, cmd[:, 0], xyz[:, 1], yaw)
         return dict(proprio=p, command=cmd, depth=image, fresh=fresh, height=height,
                     velocity=jnp.einsum("bji,bj->bi", r, v[:, :3]),
                     pose=jnp.concatenate((xyz, yaw[:, None]), -1))
 
-    def finish(self, data, task, action, phase, speed, stance, lift, contacts, pit):
+    def finish(self, data, task, action, phase, speed, stance, lift, contacts, pit, before=None):
         x, y, z = data.qpos[:, :3].T
         r = data.xmat[:, self.base].reshape(-1, 3, 3)
         stones, stage = task["stones"], task["stage"]
@@ -170,14 +186,30 @@ class Task:
         fall = (z < .205) | (r[:, 2, 2] < .62) | (stones & pit)
         exits = route.exits(jnp, x, y, r[:, 0, 0], turn, stage)
         outside = exits["outside"]
-        vx = self.command(stage)
-        waited = task["waited"] + (stage == 1)
-        if self.challenge:
-            waited = challenges.dwell(jnp, task["waited"], stage == 1, self.wait, data.qvel)
-        stage = jnp.where((stage == 0) & (x >= turn), 1 if self.wait else 2,
-                          jnp.where((stage == 1) & (waited >= self.wait), 2, stage))
-        success = ((stage == 2) & (jnp.abs(x) <= .08) & (jnp.abs(y) < .22) &
-                   (r[:, 0, 0] > .85) & ~(fall | outside))
+        extra = {}
+        if self.waypoint:
+            path, index = task["path"], task["wp_index"]
+            motion, cross, heading, shaping = waypoint.tracking(
+                jnp, path, index, stage, before, data.qpos[:, :2], r, data.qvel, self.speed)
+            stage, next_index, waited, home, hit, distance = waypoint.advance(
+                jnp, path, index, stage, task["waited"], self.wait, data.qpos[:, :2], data.qvel, r[:, 0, 0])
+            task = dict(task, wp_index=next_index)
+            extra.update(waypoint_hit=hit & ~(fall | outside), waypoint_switch=next_index != index,
+                         waypoint_error_m=distance)
+        else:
+            vx = self.command(stage)
+            waited = task["waited"] + (stage == 1)
+            if self.challenge:
+                waited = challenges.dwell(jnp, task["waited"], stage == 1, self.wait, data.qvel)
+            stage = jnp.where((stage == 0) & (x >= turn), 1 if self.wait else 2,
+                              jnp.where((stage == 1) & (waited >= self.wait), 2, stage))
+            home = (stage == 2) & (jnp.abs(x) <= .08) & (jnp.abs(y) < .22) & (r[:, 0, 0] > .85)
+            cross, heading = y, r[:, 0, 0]
+            v = data.qvel[:, :3] if self.stable else jnp.einsum("bji,bj->bi", r, data.qvel[:, :3])
+            motion = jnp.exp(-((v[:, 0] - vx)/.2)**2 - (v[:, 1]/.22)**2)
+            if self.stable:
+                shaping = route.shaping(jnp, vx, y, r[:, 0, 0], data.qvel[:, :3])
+        success = home & ~(fall | outside)
         term = fall | outside | success
         steps = task["steps"] + 1
         timeout = (steps >= jnp.where(stones, self.limits[1], self.limits[0])) & ~term
@@ -188,20 +220,15 @@ class Task:
         error = soles[..., 2] - _f32(_RADII) - jnp.maximum(floor, -.02) - lift
         if self.challenge:
             error = jnp.where(stance, error, jnp.minimum(error, 0.))
-        v = jnp.einsum("bji,bj->bi", r, data.qvel[:, :3])
-        if self.stable:
-            v = data.qvel[:, :3]
-        motion = jnp.exp(-((v[:, 0] - vx)/.2)**2 - (v[:, 1]/.22)**2)
         reward = (1.4*motion + .9*sync - 7.*jnp.abs(error).mean(-1)
                   - 2.5*(1-r[:, 2, 2]) - 15*(z-.37)**2
                   - .035*(data.qvel[:, 3:6]**2).sum(-1) - .1*(action**2).mean(-1)
-                  - .08*((action-task["prev"])**2).mean(-1) - 1.5*y**2 + .35*r[:, 0, 0]
+                  - .08*((action-task["prev"])**2).mean(-1) - 1.5*cross**2 + .35*heading
                   - 8.*(fall | outside) + (2.65*.99/.01 + 10.)*success)
         if self.stable:
-            reward += route.shaping(jnp, vx, y, r[:, 0, 0], data.qvel[:, :3]) + .45*99*success
+            reward += shaping + .45*99*success
         progress = jnp.where(stage == 2, 1 + jnp.maximum(0., turn-x)/(turn-.08),
                              jnp.where(stage == 1, 1., x/turn))
-        extra = {}
         if self.challenge == "toys":
             events, peak = task["events"], task["peak"]
             total = task["total"] + events
@@ -210,7 +237,7 @@ class Task:
             success = arrived & (total == 0)
             reward -= challenges.toy_cost(jnp, soles, task["layout"], events, peak)
             reward += 20.*success
-            extra = dict(arrived=arrived, gentle=arrived & (total <= 2) & (worst <= 60.),
+            extra.update(arrived=arrived, gentle=arrived & (total <= 2) & (worst <= 60.),
                          toy_events=events, toy_back_events=events*(task["stage"] == 2), toy_peak_n=peak)
             task = dict(task, total=total, worst=worst)
         metrics = dict(**extra, reward=reward, timeout=timeout, done=term | timeout,
