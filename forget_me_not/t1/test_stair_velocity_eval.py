@@ -88,8 +88,11 @@ class VelocityEvalTests(unittest.TestCase):
             self.assertAlmostEqual(fixed["summary"]["mean_abs_cmd_vx"], .17)
             self.assertEqual(fixed["summary"]["mean_abs_cmd_vy"], 0.)
             self.assertEqual(fixed["summary"]["mean_abs_cmd_wz"], 0.)
-            for bad in (("--speed", "nan"), ("--speed", ".09"), ("--speed", ".36"),
-                        ("--terrain", "toys"), ("--difficulty", "1.9")):
+            toy = report(*args, "--terrain", "toys", "--difficulty", "0", "--speed", ".50")
+            self.assertAlmostEqual(toy["summary"]["mean_abs_cmd_vx"], .50)
+            self.assertEqual(toy["env"]["terrain"], "toys")
+            for bad in (("--speed", "nan"), ("--speed", ".09"), ("--speed", ".51"),
+                        ("--terrain", "stones"), ("--difficulty", "1.9")):
                 with self.subTest(bad=bad), self.assertRaises(SystemExit), redirect_stderr(StringIO()):
                     report(*args, *bad)
             checkpoint["env"].pop("stair_velocity")

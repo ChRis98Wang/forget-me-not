@@ -112,7 +112,8 @@ class WarpEnv:
                 self.wp_rng = [waypoint.generator(seed+i) for i in range(count)]
                 self.paths = np.zeros((count, waypoint.COUNT+1, 2), np.float32)
                 self.state.update(path=jnp.zeros_like(jnp.asarray(self.paths)), wp_index=jnp.ones(count, jnp.int32),
-                                  wp_command=jnp.zeros((count, 5), jnp.float32))
+                                  wp_command=jnp.zeros((count, 5), jnp.float32),
+                                  wp_cruise=jnp.full(count, self.task.speed, dtype=jnp.float32))
             if self.visual:
                 self.state["camera_poses"] = jnp.zeros((count, vision_dr.max_latency(visual) + 1, 12), jnp.float32)
             if self.dr:
@@ -155,7 +156,11 @@ class WarpEnv:
             obs["depth"] = jnp.where(reset_mask[:, None, None], obs["depth"], state["image"])
         if self.task.waypoint:
             state = dict(state, wp_command=obs["command"])
+            if self.task.adaptive_speed:
+                state["wp_cruise"] = waypoint.cruise(jnp, obs["command"], self.task.speed, -obs["proprio"][:, 5])
         if self.task.stair_velocity:
+            if self.task.adaptive_speed and params is not None:
+                obs["command"] = self.task.direct_command(state, -obs["proprio"][:, 5])
             state = dict(state, velocity_cmd=obs["command"])
         return dict(state, image=obs["depth"]), obs
 
@@ -168,7 +173,8 @@ class WarpEnv:
         if self.task.stair_velocity:
             state.update(program=programs)
         if self.task.waypoint:
-            state.update(path=paths, wp_index=replace(state["wp_index"], 1))
+            state.update(path=paths, wp_index=replace(state["wp_index"], 1),
+                         wp_cruise=replace(state["wp_cruise"], self.task.speed))
         pos, half = mjx_task.terrain_boxes(layout, stones, self.challenge)
         # Explicitly introduce the world axis, including when nworld == ngeom.
         fields = {}
@@ -198,6 +204,9 @@ class WarpEnv:
         second = jnp.asarray(self.world)[b]
         foot = jnp.asarray(self.feet)[jnp.where(first, b, a)]
         keep = valid & (first ^ second) & (foot >= 0)
+        if self.toys:
+            # Match native support scoring. Toy impacts are still counted below.
+            keep &= (a == self.floor) | (b == self.floor)
         fz = jnp.where(first, forces[:, 2], -forces[:, 2])
         # Drop inactive buffer slots instead of accumulating their zeroes on world 0.
         index = jnp.where(keep, world * 4 + foot, self.count * 4)
@@ -221,11 +230,11 @@ class WarpEnv:
         spec = self.task
         bad_action = _bad(action)
         action = jnp.where(bad_action[:, None], 0., action)
-        before = data.qpos[:, :2] if spec.waypoint else None
+        before = data.qpos[:, :2] if spec.waypoint or spec.stair_velocity else None
         if spec.stair_velocity:
             vx = state["velocity_cmd"][:, 0]
         elif spec.waypoint:
-            vx = waypoint.gait_speed(jnp, state["wp_command"], spec.speed)
+            vx = waypoint.gait_speed(jnp, state["wp_command"], state["wp_cruise"])
         else:
             vx = spec.command(state["stage"])
         recovery = waypoint.recovery(jnp, state["wp_command"]) if spec.waypoint else False

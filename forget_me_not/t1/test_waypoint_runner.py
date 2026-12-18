@@ -10,7 +10,6 @@ from unittest.mock import patch
 import torch
 
 from . import runner
-from .curriculum import CHALLENGES
 
 
 class WaypointRunnerTests(unittest.TestCase):
@@ -38,7 +37,7 @@ class WaypointRunnerTests(unittest.TestCase):
 
     def test_shortcut_directories(self):
         with TemporaryDirectory() as root, chdir(root), patch.object(runner, "run") as run:
-            for terrain in CHALLENGES:
+            for terrain in runner.TRAIN_CHALLENGES:
                 runner.main([terrain])
                 self.assertEqual(run.call_args.args[0].out, Path(f"runs/t1_{terrain}_1024"))
                 for flags in (["--waypoint"], ["--command-mode", "waypoint"]):
@@ -68,15 +67,15 @@ class WaypointRunnerTests(unittest.TestCase):
             torch.save(legacy, source)
             flags = ["--device", "cpu", "--workers", "0", "--no-tensorboard", "--iterations", "1",
                      "--steps", "6", "--epochs", "1", "--num-envs", "2", "--minibatches", "1"]
-            out = Path("runs/t1_stairs_waypoint_1024")
+            out = Path("runs/t1_bridge_waypoint_1024")
             for iteration in (1, 2):
-                runner.main(["stairs", "--waypoint", *flags])
+                runner.main(["bridge", "--waypoint", *flags])
                 state = torch.load(out/"latest.pt", weights_only=True)
                 config = json.loads((out/f"config_{iteration-1}.json").read_text())
                 self.assertEqual(config["env"]["command_mode"], "waypoint")
                 self.assertEqual(state["env"]["command_mode"], "waypoint")
                 self.assertEqual(state["env"]["frequency"], 1.7)
-                self.assertEqual(state["curriculum"]["challenge"], "stairs")
+                self.assertEqual(state["curriculum"]["challenge"], "bridge")
                 self.assertEqual((state["iteration"], state["total_samples"]), (iteration, 12*iteration))
                 self.assertEqual(state["optimizer"]["state"][0]["step"].item(), iteration)
                 torch.testing.assert_close(state["model"]["log_std"], legacy["model"]["log_std"],

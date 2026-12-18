@@ -12,12 +12,29 @@ import time
 import torch
 
 from . import depth, domain, vision_dr
-from .challenges import MAX_STAIR_DIFFICULTY, MAX_STAIR_LEVEL, STAIRS
-from .curriculum import CHALLENGES, Curriculum
+from .challenges import MAX_STAIR_DIFFICULTY, MAX_STAIR_LEVEL
+from .curriculum import Curriculum
 from .doctor import resolve_device
 from .env import T1Env
 from .policy import T1Policy
 from .train import Stream, collect, make_optimizer, update
+
+
+# Keep legacy stairs layouts and checkpoints available for evaluation and transfer.
+TRAIN_CHALLENGES = ("bridge", "toys")
+DIRECT_SHORTCUTS = {"stairs-velocity": "bridge", "toys-velocity": "toys"}
+
+
+def stairs_migration(source=None, direct=False):
+    task = "stairs-velocity" if direct else "bridge"
+    return (f"Standalone stairs training has been retired. Transfer to bridge with "
+            f"./t1.sh {task} --init-from {source or '<old-checkpoint>'} --out <new-directory>")
+
+
+def training_terrain(name):
+    if name == "stairs":
+        raise argparse.ArgumentTypeError(stairs_migration())
+    return name
 
 
 def parser(server):
@@ -31,8 +48,8 @@ def parser(server):
                       help="Policy input. Inherits the checkpoint mode, otherwise velocity")
     mode.add_argument("--waypoint", dest="command_mode", action="store_const", const="waypoint",
                       help="Use five-point route commands and stable training")
-    p.add_argument("--stair-velocity", action="store_true",
-                   help="Direct velocity commands on --challenge bridge or stairs (no waypoints)")
+    p.add_argument("--direct-velocity", "--stair-velocity", dest="stair_velocity", action="store_true",
+                   help="Direct velocity commands on --challenge bridge or toys (no waypoints)")
     p.add_argument("--device", default="cuda" if server else "cpu", help="cuda, cuda:N, cpu or auto")
     p.add_argument("--replay", choices=("packed", "serial"),
                    help="Batched causal camera-frame replay or the original tick-by-tick update")
@@ -44,7 +61,7 @@ def parser(server):
     count = p.add_mutually_exclusive_group()
     count.add_argument("--iterations", type=int, help="Additional updates (train default 10)")
     count.add_argument("--until", type=int,
-                       help="Total updates (server default 50000 for direct stair velocity, 10000 otherwise)")
+                       help="Total updates (server default 50000 for direct velocity, 10000 otherwise)")
     p.add_argument("--epochs", type=int)
     p.add_argument("--minibatches", type=int, help="Optimizer steps per epoch, must divide num-envs (default 1)")
     p.add_argument("--stable", action="store_true", help="Random starts, route feedback and stable curriculum")
@@ -53,20 +70,27 @@ def parser(server):
     p.add_argument("--lr", type=float)
     p.add_argument("--seed", type=int)
     course = p.add_mutually_exclusive_group()
-    course.add_argument("--challenge", choices=CHALLENGES, help="Stable curriculum on one terrain")
-    course.add_argument("--terrain", choices=("flat", "stones", *CHALLENGES), help="Fixed terrain, disables curriculum")
+    course.add_argument("--challenge", type=training_terrain, choices=TRAIN_CHALLENGES, help="Stable curriculum on one terrain")
+    course.add_argument("--terrain", type=training_terrain, choices=("flat", "stones", *TRAIN_CHALLENGES), help="Fixed terrain, disables curriculum")
     p.add_argument("--difficulty", type=float,
-                   help=f"Fixed terrain difficulty 0..{MAX_STAIR_DIFFICULTY} for stairs/bridge, 0..1 otherwise")
+                   help=f"Fixed terrain difficulty 0..{MAX_STAIR_DIFFICULTY} for bridge, 0..1 otherwise")
     p.add_argument("--curriculum", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--start-level", type=int,
-                   help=f"Initial curriculum level 0..{MAX_STAIR_LEVEL} for stairs/bridge, 0..10 otherwise")
+                   help=f"Initial curriculum level 0..{MAX_STAIR_LEVEL} for bridge, 0..10 otherwise")
     p.add_argument("--window", type=int, help="Minimum completed episodes per curriculum decision")
     p.add_argument("--approach-m", type=float, help="Extra runway before stones")
     p.add_argument("--wait-s", type=float)
     p.add_argument("--frequency", type=float)
     p.add_argument("--duty", type=float)
     p.add_argument("--speed", type=float,
-                   help="Nominal forward speed in m/s (direct stairs 0.10..0.35, default 0.20)")
+                   help="Nominal forward speed in m/s (direct velocity 0.10..0.35, default 0.20)")
+    p.add_argument("--adaptive-speed", action=argparse.BooleanOptionalAction, default=None,
+                   help="Adapt the nominal speed for direct velocity or waypoint training on bridge and toys. "
+                        "Enabled by default on these tasks unless disabled in the checkpoint")
+    p.add_argument("--forward-cap", type=float,
+                   help="Direct velocity forward limit in m/s (0.10..0.50, default 0.40)")
+    p.add_argument("--reverse-cap", type=float,
+                   help="Direct velocity reverse magnitude limit in m/s (0.10..0.50, default 0.30)")
     p.add_argument("--dr-preset", choices=domain.PRESETS,
                    help="Physics and feedback randomization. Defaults to the checkpoint preset or off")
     p.add_argument("--vision-dr", choices=vision_dr.PRESETS,
@@ -91,12 +115,14 @@ def configure(args, ckpt, server):
     saved_env = ckpt.get("env", {})
     if ckpt and args.init_from is None:
         direct = saved_env.get("stair_velocity", False)
+        if (saved or {}).get("challenge") == "stairs" or saved_env.get("terrain") == "stairs":
+            raise ValueError(stairs_migration(args.resume, direct))
         if args.stair_velocity and not direct:
-            raise ValueError("Use --init-from to transfer a velocity checkpoint into a new stair-velocity run")
+            raise ValueError("Use --init-from to transfer a velocity checkpoint into a new direct velocity run")
         args.stair_velocity = direct
     if args.stair_velocity:
         if args.command_mode == "waypoint" or saved_env.get("command_mode") == "waypoint":
-            raise ValueError("Direct stair velocity requires a velocity policy, not a waypoint policy")
+            raise ValueError("Direct velocity requires a velocity policy, not a waypoint policy")
         args.command_mode = "velocity"
         if not ckpt or args.init_from is not None:
             args.dr_preset = args.dr_preset or "deploy"
@@ -126,10 +152,10 @@ def configure(args, ckpt, server):
                 raise ValueError("Use --init-from to switch a challenge checkpoint to fixed terrain")
             args.challenge = previous_challenge
         elif args.terrain and args.terrain != previous_terrain and (
-                args.terrain in CHALLENGES or previous_terrain in CHALLENGES):
+                args.terrain in TRAIN_CHALLENGES or previous_terrain in TRAIN_CHALLENGES):
             raise ValueError("Terrain mismatch. Use --init-from with a new output directory")
-    if args.stair_velocity and args.challenge not in STAIRS:
-        raise ValueError("--stair-velocity requires --challenge bridge or stairs")
+    if args.stair_velocity and args.challenge not in TRAIN_CHALLENGES:
+        raise ValueError("--direct-velocity requires --challenge bridge or toys")
     if args.challenge:
         if args.curriculum is False or args.difficulty is not None:
             raise ValueError("Use --terrain for fixed difficulty, or --challenge for a curriculum")
@@ -183,9 +209,23 @@ def configure(args, ckpt, server):
     if args.init_from is not None:
         # Transfer model weights, not a source task's control mode or stone geometry.
         env.pop("stair_velocity", None)
+        env.pop("adaptive_speed", None)
         env.pop("precision_level", None)
     if args.stair_velocity:
         env["stair_velocity"] = True
+    for key, default in (("forward_cap", .40), ("reverse_cap", .30)):
+        requested = getattr(args, key)
+        option = "--" + key.replace("_", "-")
+        previous = env.pop(key, default)
+        if not args.stair_velocity:
+            if requested is not None:
+                raise ValueError(f"{option} requires direct velocity")
+            continue
+        value = requested if requested is not None else (default if args.init_from else previous)
+        if not .10 <= value <= .50:
+            raise ValueError(f"{option} must be in [0.10, 0.50] m/s")
+        env[key] = value
+        setattr(args, key, value)
     # Count elapsed control ticks per robot, independent of PPO batch size,
     # curriculum resets and changes to --steps or --num-envs on resume.
     if args.vision_dr == "v25":
@@ -228,6 +268,18 @@ def configure(args, ckpt, server):
         course.apply(env)
     elif args.start_level is not None or args.window is not None:
         raise ValueError("--start-level and --window require a curriculum")
+    if env["terrain"] == "stairs":  # A fixed-terrain transfer must also select an active target.
+        raise ValueError(stairs_migration(args.init_from, args.stair_velocity))
+    # Resolve against the actual terrain, including fixed-terrain runs and restored courses.
+    supports_adaptive = args.stair_velocity or (args.command_mode == "waypoint" and env["terrain"] in TRAIN_CHALLENGES)
+    if args.adaptive_speed is None:
+        args.adaptive_speed = supports_adaptive and env.get("adaptive_speed", True)
+    if supports_adaptive:
+        env["adaptive_speed"] = args.adaptive_speed
+    elif args.adaptive_speed:
+        raise ValueError("--adaptive-speed requires direct velocity or waypoint commands on bridge or toys")
+    else:
+        env.pop("adaptive_speed", None)
     T1Env(**env)  # Validate before spawning workers.
     return start, end, env, course
 
@@ -393,30 +445,30 @@ def run(args, server=False):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    shortcut = argv[0] if argv and argv[0] in (*CHALLENGES, "stairs-velocity") else None
+    if argv[:1] == ["stairs"]:
+        parser(True).error(stairs_migration())
+    shortcut = argv[0] if argv and argv[0] in (*TRAIN_CHALLENGES, *DIRECT_SHORTCUTS) else None
+    direct = DIRECT_SHORTCUTS.get(shortcut)
     server = shortcut is not None or argv[:1] == ["server"]
     if server or argv[:1] == ["train"]:
         argv.pop(0)
     p = parser(server)
     if shortcut:
         p.set_defaults(out=None)
-    if shortcut == "stairs-velocity":
-        p.prog = "./t1.sh stairs-velocity"
-        p.description = "Direct velocity training. Defaults to bridge, paper, 1024 environments, deploy and V25, 50000 updates."
+    if direct:
+        p.prog = f"./t1.sh {shortcut}"
+        p.description = (f"Direct velocity training on {direct}. Defaults to paper, 1024 environments, "
+                         "deploy and V25, 50000 updates.")
     args = p.parse_args(argv)
-    if shortcut == "stairs-velocity":
-        if args.terrain or (args.challenge and args.challenge not in STAIRS) or args.command_mode == "waypoint":
-            p.error("Use stairs-velocity with --challenge bridge or stairs and velocity commands")
-        if args.challenge is None and args.resume and args.resume.is_file() and args.out is None:
-            saved = torch.load(args.resume, map_location="meta", weights_only=True)
-            args.challenge = (saved.get("curriculum") or {}).get("challenge")
-            if args.challenge not in STAIRS:
-                p.error("Use --init-from for a source from another course")
+    if direct:
+        if args.terrain or args.challenge not in (None, direct) or args.command_mode == "waypoint":
+            p.error(f"Use {shortcut} only with --challenge {direct} and velocity commands")
+        args.challenge = direct
         args.stair_velocity, args.command_mode = True, "velocity"
-        args.out = args.out or Path(f"runs/t1_{args.challenge or 'bridge'}_velocity_1024")
+        args.out = args.out or Path(f"runs/t1_{direct}_velocity_1024")
     elif shortcut:
         if args.stair_velocity:
-            p.error("Use stairs-velocity or server --stair-velocity instead")
+            p.error("Use stairs-velocity, toys-velocity or server --direct-velocity instead")
         if args.terrain or args.challenge or args.fresh:
             p.error("Use server for --fresh, --terrain or explicit --challenge")
         args.challenge = shortcut
@@ -432,10 +484,9 @@ def main(argv=None):
             if shortcut and not args.resume and not (args.out/"latest.pt").exists():
                 # Legacy shortcuts transfer from stones. Direct velocity starts from
                 # scratch unless a checkpoint was requested explicitly.
-                if shortcut != "stairs-velocity":
+                if not direct:
                     args.init_from = args.init_from or Path("runs/t1_stable_1024/latest.pt")
                 else:
-                    args.challenge = args.challenge or "bridge"
                     if not args.init_from:
                         args.profile = args.profile or "paper"
                     if args.minibatches is None and args.num_envs is not None:

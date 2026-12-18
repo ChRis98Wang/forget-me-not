@@ -83,7 +83,7 @@ class ChallengeTests(unittest.TestCase):
                     env=dict(terrain="stones", stable=True, camera="tof_main", frequency=1.77),
                     curriculum=Curriculum(level=10, stable=True).state(),
                     training=dict(lr=.001, num_envs=1024, minibatches=8, seed=4321))
-        for terrain in CHALLENGES:
+        for terrain in runner.TRAIN_CHALLENGES:
             args = runner.parser(True).parse_args(["--device", "cpu", "--init-from", "src.pt",
                                                    "--challenge", terrain])
             start, end, env, course = runner.configure(args, ckpt, True)
@@ -103,15 +103,15 @@ class ChallengeTests(unittest.TestCase):
             runner.main(base + ["--out", str(src), "--stable", "--start-level", "10", "--seed", "87"])
             old = src/"latest.pt"
             with self.assertRaises(SystemExit):
-                runner.main(base + ["--out", str(src), "--challenge", "stairs"])
-            new = base + ["--out", str(dst), "--challenge", "stairs"]
+                runner.main(base + ["--out", str(src), "--challenge", "bridge"])
+            new = base + ["--out", str(dst), "--challenge", "bridge"]
             with self.assertRaises(SystemExit):
                 runner.main(new + ["--resume", str(old)])
             runner.main(new + ["--init-from", str(old)])
             latest = dst/"latest.pt"
             first = torch.load(latest, weights_only=True)
             self.assertEqual((first["iteration"], first["total_samples"]), (1, 12))
-            self.assertEqual((first["curriculum"]["level"], first["curriculum"]["challenge"]), (0, "stairs"))
+            self.assertEqual((first["curriculum"]["level"], first["curriculum"]["challenge"]), (0, "bridge"))
             self.assertEqual(first["training"]["seed"], 42)
             self.assertEqual(first["optimizer"]["state"][0]["step"].item(), 1)
             with self.assertRaises(SystemExit):
@@ -140,3 +140,47 @@ class ChallengeTests(unittest.TestCase):
                 args, _ = run.call_args.args
                 self.assertIsNone(args.init_from)
                 self.assertIsNone(args.num_envs)
+
+
+class RetiredStairsTests(unittest.TestCase):
+    def test_standalone_training_is_not_an_option(self):
+        self.assertEqual(runner.TRAIN_CHALLENGES, ("bridge", "toys"))
+        for argv in (["stairs"], ["stairs-velocity", "--challenge", "stairs"],
+                     ["server", "--challenge", "stairs"], ["train", "--terrain", "stairs"],
+                     ["toys-velocity", "--challenge", "bridge"]):
+            with self.subTest(argv=argv), redirect_stderr(StringIO()) as log, self.assertRaises(SystemExit):
+                runner.main(argv)
+            self.assertIn("bridge" if argv[0] != "toys-velocity" else "toys", log.getvalue())
+
+    def test_explicit_and_implicit_resume_fail_before_writing_metrics(self):
+        with TemporaryDirectory() as folder:
+            old = Path(folder) / "latest.pt"
+            for state in (dict(env=dict(terrain="stairs")),
+                          dict(env=dict(terrain="stairs", stair_velocity=True), curriculum=dict(challenge="stairs")),
+                          dict(env=dict(command_mode="waypoint"), curriculum=dict(challenge="stairs"))):
+                torch.save(state, old)
+                for flags in ([], ["--resume", str(old)]):
+                    with self.subTest(flags=flags), redirect_stderr(StringIO()) as log, self.assertRaises(SystemExit):
+                        runner.main(["server", "--device", "cpu", "--out", folder, *flags])
+                    self.assertIn("bridge", log.getvalue())
+                    self.assertIn(f"--init-from {old} --out", log.getvalue())
+                    self.assertEqual(torch.load(old, weights_only=True), state)
+                    self.assertFalse((old.parent / "metrics.jsonl").exists())
+
+    def test_old_stair_weights_can_initialize_new_bridge_runs(self):
+        with TemporaryDirectory() as root, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            for command, mode in (("stairs-velocity", "velocity"), ("bridge", "waypoint")):
+                src = Path(root) / f"{mode}.pt"
+                out = Path(root) / command
+                env = dict(terrain="stairs", command_mode=mode, stable=True, stair_velocity=mode == "velocity")
+                source = dict(profile="small", iteration=999, env=env, curriculum=dict(challenge="stairs", level=9),
+                              model=runner.T1Policy(command_mode=mode).state_dict())
+                torch.save(source, src)
+                runner.main([command, "--init-from", str(src), "--out", str(out), "--device", "cpu",
+                             "--workers", "0", "--no-tensorboard", "--iterations", "1", "--num-envs", "2",
+                             "--epochs", "1", "--steps", "6", "--minibatches", "1"])
+                state = torch.load(out / "latest.pt", weights_only=True)
+                self.assertEqual((state["iteration"], state["curriculum"]["level"]), (1, 0))
+                self.assertEqual((state["env"]["terrain"], state["env"]["command_mode"]), ("bridge", mode))
+                self.assertEqual(state["env"].get("stair_velocity", False), mode == "velocity")
+                self.assertEqual(torch.load(src, weights_only=True)["iteration"], 999)

@@ -14,8 +14,8 @@ from . import runner
 class StairVelocityRunnerTests(unittest.TestCase):
     def test_scratch_defaults_and_directories(self):
         with TemporaryDirectory() as tmp, chdir(tmp), patch.object(runner, "run") as run:
-            for terrain, flags in (("bridge", []), ("stairs", ["--challenge", "stairs"])):
-                runner.main(["stairs-velocity", "--device", "cpu", *flags])
+            for terrain, shortcut in (("bridge", "stairs-velocity"), ("toys", "toys-velocity")):
+                runner.main([shortcut, "--device", "cpu"])
                 args, server = run.call_args.args
                 start, end, env, course = runner.configure(args, {}, server)
                 self.assertEqual(end, 50000)
@@ -28,15 +28,18 @@ class StairVelocityRunnerTests(unittest.TestCase):
                 self.assertEqual((start, course.challenge, course.level, course.window), (0, terrain, 0, 2048))
                 self.assertTrue(env["stair_velocity"] and env["stable"])
                 self.assertEqual((env["command_mode"], env["terrain"]), ("velocity", terrain))
+                self.assertEqual((env["forward_cap"], env["reverse_cap"], env["adaptive_speed"]), (.4, .3, True))
                 self.assertEqual((env["dr_preset"], env["vision_dr"], env["camera"]), ("deploy", "v25", "tof_v25"))
 
     def test_explicit_server_or_train(self):
         for server in (False, True):
-            args = runner.parser(server).parse_args(["--device", "cpu", "--challenge", "stairs",
-                                                     "--stair-velocity", "--speed", ".16", "--start-level", "18"])
-            _, _, env, course = runner.configure(args, {}, server)
-            self.assertTrue(env["stair_velocity"] and course.stable)
-            self.assertEqual((env["speed"], env["difficulty"], course.level), (.16, 1.8, 18))
+            for task, level in (("bridge", 18), ("toys", 10)):
+                for alias in ("--direct-velocity", "--stair-velocity"):
+                    args = runner.parser(server).parse_args(["--device", "cpu", "--challenge", task, alias,
+                                                             "--speed", ".16", "--start-level", str(level)])
+                    _, _, env, course = runner.configure(args, {}, server)
+                    self.assertTrue(env["stair_velocity"] and course.stable)
+                    self.assertEqual((env["speed"], env["difficulty"], course.level), (.16, level/10, level))
 
     def test_server_target_inherits_mode_and_honors_count_flags(self):
         def configure(ckpt, *flags):
@@ -61,7 +64,7 @@ class StairVelocityRunnerTests(unittest.TestCase):
             for flags, source in [
                 (["--resume", "a.pt"], legacy),
                 (["--init-from", "a.pt"], dict(legacy, env=dict(command_mode="waypoint"))),
-                (["--challenge", "toys"], {}),
+                (["--terrain", "toys"], {}),
                 ([], {}),
             ]:
                 args = runner.parser(True).parse_args(["--stair-velocity", "--device", "cpu", *flags])
@@ -89,14 +92,15 @@ class StairVelocityRunnerTests(unittest.TestCase):
             self.assertEqual((ckpt["training"]["lr"], ckpt["profile"]), (3.e-5, "small"))
             self.assertTrue(ckpt["env"]["stair_velocity"])
             with self.assertRaises(SystemExit):
-                runner.main([*cmd, "--challenge", "stairs", "--resume", str(latest)])
+                runner.main(["toys-velocity", *cmd[1:], "--resume", str(latest)])
 
             legacy = dict(profile="small", env=dict(terrain="stones", camera="tof_main", stable=True),
                           model=runner.T1Policy().state_dict(), iteration=10000)
             legacy["model"]["log_std"].fill_(-3.)
             torch.save(legacy, src)
-            runner.main([*cmd, "--init-from", str(src), "--challenge", "stairs", *small])
-            transfer = Path("runs/t1_stairs_velocity_1024/latest.pt")
+            cmd[0] = "toys-velocity"
+            runner.main([*cmd, "--init-from", str(src), *small])
+            transfer = Path("runs/t1_toys_velocity_1024/latest.pt")
             ckpt = torch.load(transfer, weights_only=True)
             self.assertEqual((ckpt["iteration"], ckpt["curriculum"]["level"]), (1, 0))
             self.assertEqual((ckpt["training"]["lr"], ckpt["env"]["vision_steps"]), (2.e-5, 6))
@@ -104,3 +108,5 @@ class StairVelocityRunnerTests(unittest.TestCase):
             runner.main([*cmd, "--resume", str(transfer)])
             self.assertEqual(torch.load(transfer, weights_only=True)["iteration"], 2)
             self.assertEqual(torch.load(src, weights_only=True)["iteration"], 10000)
+            self.assertEqual(torch.load(latest, weights_only=True)["env"]["terrain"], "bridge")
+            self.assertEqual(ckpt["env"]["terrain"], "toys")

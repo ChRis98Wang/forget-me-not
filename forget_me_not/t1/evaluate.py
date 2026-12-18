@@ -237,7 +237,7 @@ def main(argv=None):
     parser.add_argument("--difficulty", type=float,
                         help="Override difficulty, stairs/bridge 0..1.8 (2..20 cm), stones/toys 0..1")
     parser.add_argument("--speed", type=float,
-                        help="Stair velocity checkpoints only. Test straight +V/0/-V at 0.10..0.35 m/s")
+                        help="Direct velocity checkpoints only. Test straight +V/0/-V at 0.10..0.50 m/s")
     parser.add_argument("--wait-s", type=float, help="default: checkpoint setting or 1 s")
     parser.add_argument("--dr-preset", choices=domain.PRESETS,
                         help="Override checkpoint physics and feedback randomization (default off for reference)")
@@ -289,12 +289,12 @@ def main(argv=None):
     if args.terrain is not None:
         config["terrain"] = args.terrain
     if config.get("stair_velocity"):
-        if config["terrain"] not in challenges.STAIRS:
-            parser.error("Stair velocity policies require --terrain stairs or bridge")
+        if config["terrain"] not in challenges.TASKS:
+            parser.error("Direct velocity policies require bridge, toys or legacy stairs")
         if args.speed is not None:
-            config.update(speed=args.speed, fixed_speed=True)
+            config.update(speed=args.speed, fixed_speed=True, adaptive_speed=False)
     elif args.speed is not None:
-        parser.error("--speed requires a stair velocity checkpoint")
+        parser.error("--speed requires a direct velocity checkpoint")
     if args.difficulty is not None:
         if args.terrain == "flat":
             parser.error("Use --difficulty with non-flat terrain")

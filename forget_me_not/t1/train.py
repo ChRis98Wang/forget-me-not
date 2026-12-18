@@ -57,7 +57,7 @@ def _local_step(old, new):
 
 
 def advantages(reward, value, bootstrap, done, gamma=.99, lam=.95):
-    """Bootstrap a timeout once, then stop GAE across either kind of reset."""
+    """Use the chosen continuation value once and stop GAE at every reset."""
     delta = reward + gamma * bootstrap - value
     gae = torch.zeros_like(reward)
     carry = 0.
@@ -151,6 +151,11 @@ def collect(model, stream, steps, *, compact=False):
     """In compact mode return depth_frames [frames, env, H, W] instead of dense depth."""
     initial = stream.state.detach()
     data, time_limits = [], []
+    cfg = stream.tracker.config
+    # Missing a route deadline is a task failure. An artificial cutoff in
+    # the other tasks still bootstraps once from the final observation.
+    deadline = cfg.get("terrain") in challenges.TASKS and (
+        cfg.get("command_mode") == "waypoint" or cfg.get("stair_velocity", False))
     device = initial.device
     if compact:
         camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride)
@@ -169,7 +174,7 @@ def collect(model, stream, steps, *, compact=False):
             rows, info, done, timeouts, fresh = stream.envs.step_torch(
                 torch.where(torch.isfinite(raw), action, raw), stream.tracker)
             mask = info["done"]
-            if timeouts.any():
+            if not deadline and timeouts.any():
                 ids = np.flatnonzero(timeouts)
                 time_limits.append((tick, ids, _value(model, rows)[ids]))
             if done.any():
@@ -179,7 +184,7 @@ def collect(model, stream, steps, *, compact=False):
             rows, rewards, terms, timeouts, infos = stream.envs.step(action.cpu().numpy())
             done = terms | timeouts
             stream.tracker.step(rewards, done, infos)
-            if timeouts.any():
+            if not deadline and timeouts.any():
                 terminal = {k: rows[k][timeouts] for k in ("proprio", "command", "velocity", "height")}
                 time_limits.append((tick, np.flatnonzero(timeouts), _value(model, _device_obs(terminal, device))))
             if done.any():
@@ -189,6 +194,8 @@ def collect(model, stream, steps, *, compact=False):
             mask = torch.from_numpy(done).to(device, non_blocking=True)
             info = dict(reward=rewards, timeout=timeouts, done=mask,
                         **{k: [i[k] for i in infos] for k in ("fall", "success", "gait_match", *route.KEYS)})
+            if deadline:
+                info.update({k: [i[k] for i in infos] for k in challenges.ROUTE_KEYS})
             if stream.tracker.config.get("stair_velocity"):
                 info.update({k: [i[k] for i in infos] for k in stair_speed.KEYS})
             if stream.tracker.config.get("command_mode") == "waypoint":
@@ -351,6 +358,11 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
     for key in (*route.KEYS, "numeric_reset"):
         if key in batch and key != "outside":
             stats[key] = batch[key].mean() if key == "abs_y" else batch[key].sum()
+    if "gate_reward" in batch:
+        stats.update(mean_abs_target_vx=batch["target_vx_abs"].float().mean(),
+                     mean_abs_measured_vx=batch["measured_vx_abs"].float().mean(),
+                     peak_target_vx=batch["target_vx_abs"].max(),
+                     gates_paid=(batch["gate_reward"] > 0).sum())
     if "vx_mae" in batch:
         stats.update({k: batch[k].float().mean() for k in stair_speed.KEYS})
         for i, name in enumerate(("vx", "vy", "wz")):
@@ -362,7 +374,8 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
                      mean_waypoint_hit_error_m=(batch["waypoint_error_m"] * batch["waypoint_hit"]).sum()
                      / hits.clamp_min(1))
     if "toy_events" in batch:
-        stats.update(toy_events=batch["toy_events"].sum(), toy_back_events=batch["toy_back_events"].sum(),
+        stats.update(toy_first_hits=batch["toy_first_hit"].sum(),
+                     toy_events=batch["toy_events"].sum(), toy_back_events=batch["toy_back_events"].sum(),
                      toy_out_wait_events=(batch["toy_events"] - batch["toy_back_events"]).sum(),
                      toy_peak_n=batch["toy_peak_n"].max(), arrivals=batch["arrived"].sum(),
                      gentle_arrivals=batch["gentle"].sum())

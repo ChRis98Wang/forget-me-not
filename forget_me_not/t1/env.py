@@ -77,15 +77,22 @@ class T1Env:
     def __init__(self, terrain="flat", seed=0, wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2,
                  difficulty=1.0, approach_m=.30, camera=None, mount=None, pitch_deg=None, stable=False,
                  dr_preset="off", vision_dr="off", command_mode="velocity", vision_steps=0,
-                 stair_velocity=False, fixed_speed=False):
+                 stair_velocity=False, fixed_speed=False, adaptive_speed=False, forward_cap=.40, reverse_cap=.30):
         if command_mode not in ("velocity", "waypoint"):
             raise ValueError("Expected velocity or waypoint command_mode")
-        if stair_velocity and (terrain not in challenges.STAIRS or command_mode != "velocity"):
-            raise ValueError("Direct stair velocity commands require stairs or bridge and velocity mode")
-        if stair_velocity and not .10 <= speed <= .35:
-            raise ValueError("Expected stair speed in [0.10, 0.35] m/s")
+        if stair_velocity and (terrain not in challenges.TASKS or command_mode != "velocity"):
+            raise ValueError("Direct velocity commands require a challenge terrain and velocity mode")
+        speed_limit = .50 if fixed_speed else .35
+        if stair_velocity and not .10 <= speed <= speed_limit:
+            raise ValueError(f"Expected direct speed in [0.10, {speed_limit:.2f}] m/s")
         if fixed_speed and not stair_velocity:
             raise ValueError("fixed_speed requires stair_velocity")
+        if adaptive_speed and not (stair_velocity or (command_mode == "waypoint" and terrain in challenges.TASKS)):
+            raise ValueError("Adaptive speed requires a waypoint challenge or direct stair velocity")
+        if not (.10 <= forward_cap <= .50 and .10 <= reverse_cap <= .50):
+            raise ValueError("Direct velocity caps must be in [0.10, 0.50] m/s")
+        self.adaptive_speed = adaptive_speed and not fixed_speed
+        self.forward_cap, self.reverse_cap = forward_cap, reverse_cap
         self.stair_velocity, self.fixed_speed = stair_velocity, fixed_speed
         self.speed_rng = stair_speed.generator(seed) if stair_velocity else None
         self.command_mode = command_mode
@@ -184,7 +191,9 @@ class T1Env:
                                 self.data.qpos[:2], yaw, (self.max_steps-self.steps)*gait.DT)
 
     def _stair_command(self):
-        return stair_speed.command(np, self.program, _STAGES.index(self.stage), self.stage_tick)
+        return stair_speed.command(np, self.program, _STAGES.index(self.stage), self.stage_tick,
+                                   adaptive=self.adaptive_speed, upright=self._upright,
+                                   forward_cap=self.forward_cap, reverse_cap=self.reverse_cap)
 
     def _gait_request(self):
         if self.stair_velocity:
@@ -192,7 +201,7 @@ class T1Env:
         if self.command_mode == "waypoint":
             r = self.data.xmat[self._base].reshape(3, 3)
             cmd = self._waypoint_command(math.atan2(r[1, 0], r[0, 0]))
-            return float(waypoint.gait_speed(np, cmd, self.speed)), bool(waypoint.recovery(np, cmd))
+            return float(waypoint.gait_speed(np, cmd, self._cruise)), bool(waypoint.recovery(np, cmd))
         return {"out": self.speed, "wait": 0.0, "back": -self.speed}[self.stage], False
 
     @property
@@ -240,10 +249,14 @@ class T1Env:
             noisy, self._previous_sensor = domain.feedback(
                 np, self.dr_state, np.array([self.steps], np.int32), proprio[None], self._previous_sensor)
             proprio = noisy[0]
+        self._upright = -proprio[5]  # Use the same delivered IMU sample as the controller.
+        if self.command_mode == "waypoint":
+            cmd = self._waypoint_command(yaw)
+            self._cruise = waypoint.cruise(np, cmd, self.speed, self._upright) if self.adaptive_speed else self.speed
         return dict(
             proprio=proprio,
             command=(self._stair_command() if self.stair_velocity else
-                     self._waypoint_command(yaw) if self.command_mode == "waypoint" else
+                     cmd if self.command_mode == "waypoint" else
                      route.command(np, self.vx, d.qpos[1], yaw).astype(np.float32)
                      if self.stable else np.array([self.vx, 0, 0], dtype=np.float32)),
             depth=self._depth.copy(),
@@ -310,10 +323,12 @@ class T1Env:
         a = gait.clipped_action(action)
         d = self.data
         wp = self.command_mode == "waypoint"
+        if wp or self.stair_velocity:
+            before, stage = d.qpos[:2].copy(), _STAGES.index(self.stage)
         if wp:
-            before, index, stage = d.qpos[:2].copy(), self.wp_index, _STAGES.index(self.stage)
+            index = self.wp_index
         if self.stair_velocity:
-            prev_stage, cmd = self.stage, self._stair_command()
+            cmd = self._stair_command()
             vx, recovery = float(cmd[0]), False
         else:
             vx, recovery = self._gait_request()
@@ -345,7 +360,7 @@ class T1Env:
             if self.waited >= self.wait_steps:
                 self.stage = "back"
         if self.stair_velocity:
-            self.stage_tick = self.stage_tick + 1 if prev_stage == self.stage else 0
+            self.stage_tick = self.stage_tick + 1 if stage == _STAGES.index(self.stage) else 0
         if not wp:
             home = self.stage == "back" and abs(x) <= 0.08 and abs(y) < 0.22 and R[0, 0] > 0.85
         success = bool(home and not (fall or outside))
@@ -363,10 +378,12 @@ class T1Env:
             error = np.where(stance, error, np.minimum(error, 0.))
         if wp:
             motion, cross, heading, shaping = waypoint.tracking(
-                np, self.path, index, stage, before, d.qpos[:2], R, d.qvel, self.speed)
+                np, self.path, index, stage, before, d.qpos[:2], R, d.qvel, self._cruise,
+                challenge=bool(self.challenge))
         elif self.stair_velocity:
             cross, heading = y, R[0, 0]
-            motion, shaping, tracking = stair_speed.tracking(np, cmd, R, d.qvel)
+            motion, shaping, tracking = stair_speed.tracking(
+                np, cmd, R, d.qvel, travel_vx=(x-before[0])/gait.DT)
         else:
             cross, heading = y, R[0, 0]
             velocity = d.qvel[:3] if self.stable else R.T @ d.qvel[:3]
@@ -385,9 +402,16 @@ class T1Env:
         if self.stable:
             # Offset the additional maximum per-step progress when finishing.
             reward += shaping + .45*99*success
+        route_metrics = {}
+        if self.challenge and (wp or self.stair_velocity):
+            route_metrics = challenges.route_events(np, stage, _STAGES.index(self.stage),
+                                                    hit if wp else False, home, fall or outside,
+                                                    truncated, vx, d.qvel, R)
+            reward += route_metrics["gate_reward"]
         arrived = success
+        first_hit = self.tick_events > 0 and self.tick_events == self.toy_count
         if self._toys:
-            reward -= challenges.toy_cost(np, soles, self.boxes, self.tick_events, self.tick_peak)
+            reward -= challenges.toy_cost(np, soles, self.boxes, self.tick_events, self.tick_peak, first_hit)
             success = arrived and self.toy_count == 0
             reward += 20.*success
         self.prev = a
@@ -398,6 +422,7 @@ class T1Env:
         info = dict(success=success, fall=fall, outside=outside, progress=float(np.clip(progress / 2, 0, 1)),
                     gait_match=sync, stage=self.stage, contacts=contacts, stance=stance)
         info.update(exits)
+        info.update(route_metrics)
         if self.stair_velocity:
             info.update(tracking)
         if wp:
@@ -406,5 +431,5 @@ class T1Env:
             info.update(waypoint.timeouts(truncated, stage, index, cross))
         info.update(arrived=arrived, gentle=arrived and self.toy_count <= 2 and self.toy_peak <= 60.,
                     toy_events=self.tick_events, toy_back_events=self.tick_events if was_back else 0,
-                    toy_peak_n=self.tick_peak)
+                    toy_peak_n=self.tick_peak, toy_first_hit=bool(first_hit))
         return self._observe(), float(reward), terminated, truncated, info

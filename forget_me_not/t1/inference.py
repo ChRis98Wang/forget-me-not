@@ -26,12 +26,14 @@ class T1Controller:
     """
 
     def __init__(self, policy, *, device="cpu", frequency=1.65, duty=0.60,
-                 max_age_s=0.15, timeout_s=0.50, stable=False, speed=0.2, stair_velocity=False):
+                 max_age_s=0.15, timeout_s=0.50, stable=False, speed=0.2, stair_velocity=False,
+                 adaptive_speed=False):
         self.stable = stable
         self.command_mode = policy.command_mode
         if stair_velocity and self.command_mode != "velocity":
             raise ValueError("Expected a velocity policy for direct stair control")
         self.stair_velocity = stair_velocity
+        self.adaptive_speed = adaptive_speed
         self.speed = speed
         if policy.camera not in CAMERAS:
             raise ValueError(f"Unknown camera {policy.camera!r}")
@@ -60,7 +62,8 @@ class T1Controller:
         model.load_state_dict(ckpt["model"], strict=True)
         return cls(model, device=device, frequency=env["frequency"], duty=env["duty"],
                    stable=env.get("stable", False), speed=env.get("speed", .2),
-                   stair_velocity=env.get("stair_velocity", False), **timing)
+                   stair_velocity=env.get("stair_velocity", False),
+                   adaptive_speed=env.get("adaptive_speed", False), **timing)
 
     @torch.inference_mode()
     def reset(self):
@@ -100,7 +103,7 @@ class T1Controller:
         relative to the current heading, in metres (5 m radius). Supply the
         desired heading minus the current heading, including while reversing.
         The caller updates this local target each tick.
-        Direct stair policies take [vx, vy, gyro_z] in heading-frame m/s and
+        Direct velocity policies take [vx, vy, gyro_z] in heading-frame m/s and
         body rad/s, without route_pose. Use all-zero command to stop.
         Legacy velocity policies take [vx, 0, 0] in m/s. Stable legacy policies
         additionally need route_pose=(lateral error in m, heading error in rad)
@@ -127,14 +130,16 @@ class T1Controller:
             if not 0. <= command[4] <= np.finfo(np.float32).max:
                 raise ValueError("Expected nonnegative waypoint time in seconds representable in float32")
             command = command.astype(np.float32)
-            vx = waypoint.gait_speed(np, command, self.speed)
+            cruise = (waypoint.cruise(np, command, self.speed, -np.float32(gravity[2]))
+                      if self.adaptive_speed else self.speed)
+            vx = waypoint.gait_speed(np, command, cruise)
         elif self.stair_velocity:
             if route_pose is not None:
                 raise ValueError("Direct velocity commands do not use route_pose")
             command = _vector(command, 3, "command")
             vx, vy, wz = command
             if abs(vy) > stair_speed.MAX_VY + 1e-7 or abs(wz) > stair_speed.MAX_WZ + 1e-7:
-                raise ValueError("Stair commands require |vy| <= .06 m/s and |gyro_z| <= .20 rad/s")
+                raise ValueError("Direct commands require |vy| <= .06 m/s and |gyro_z| <= .20 rad/s")
             if vx == 0. and (vy != 0. or wz != 0.):
                 raise ValueError("Use [0,0,0] to stop. No in-place turning or pure lateral gait")
             if abs(vx) > .5:

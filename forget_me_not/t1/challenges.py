@@ -6,8 +6,31 @@ MAX_STAIR_LEVEL = 18
 MAX_STAIR_DIFFICULTY = MAX_STAIR_LEVEL / 10.
 TASKS = (*STAIRS, "toys")
 COUNTS = (4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 96)
-TOY_KEYS = ("toy_events", "toy_back_events", "toy_peak_n", "arrived", "gentle")
+TOY_KEYS = ("toy_events", "toy_back_events", "toy_peak_n", "arrived", "gentle", "toy_first_hit")
 TOY_THRESHOLD = .5
+ROUTE_KEYS = ("gate_reward", "target_vx_abs", "measured_vx_abs")
+
+
+def progress_reward(xp, ratio, hold, velocity):
+    """Pay for closing the active goal, keeping the old +0.45 per-tick maximum."""
+    progress = xp.clip(ratio, -1.5, 1.)
+    slow = xp.clip(1. - progress/.4, 0., 1.)
+    # Nominal travel is worth +.45. At zero progress subtract 1.25 from
+    # the otherwise-positive balance and gait terms. Backtracking costs more.
+    moving = .45*progress - .70*(1.-progress) - .55*slow
+    quiet = (velocity[..., :2]**2).sum(axis=-1) < .15**2
+    return xp.where(hold, xp.where(quiet, 0., -.75), moving)
+
+
+def route_events(xp, stage, next_stage, hit, home, failed, timeout, vx, velocity, rotation):
+    """A gate can pay once. A final arrival already receives the finish credit."""
+    far = (stage == 0) & (next_stage != 0)
+    released = (stage == 1) & (next_stage == 2)
+    gate = xp.where(far, 8., xp.where(released, 6., xp.where(hit, 4., 0.)))
+    gate = xp.where(timeout, -8., xp.where(failed | home, 0., gate))
+    yaw = xp.arctan2(rotation[..., 1, 0], rotation[..., 0, 0])
+    measured = velocity[..., 0]*xp.cos(yaw) + velocity[..., 1]*xp.sin(yaw)
+    return dict(gate_reward=gate, target_vx_abs=xp.abs(vx), measured_vx_abs=xp.abs(measured))
 
 
 def entrance(approach):
@@ -62,7 +85,7 @@ def contact_events(xp, cooldown, forces, substeps):
     return xp.where(active, substeps, xp.maximum(0, cooldown-1)), events
 
 
-def toy_cost(xp, soles, boxes, events, peak):
+def toy_cost(xp, soles, boxes, events, peak, first_hit=False):
     """Discourage low feet near toys, impacts, and pushing through an obstacle."""
     # Expand by sole footprint (rear wheels are narrow in Y). Only close
     # passes with the bottom of the foot near the toy's top incur a cost.
@@ -71,9 +94,13 @@ def toy_cost(xp, soles, boxes, events, peak):
     dx = xp.abs(soles[..., 0, None] - boxes[..., None, :, 0]) - boxes[..., None, :, 2] - rx[:, None]
     dy = xp.abs(soles[..., 1, None] - boxes[..., None, :, 1]) - boxes[..., None, :, 3] - ry[:, None]
     dz = soles[..., 2, None] - rx[:, None] - boxes[..., None, :, 4]
-    gap = xp.maximum(xp.maximum(dx, dy), dz)
-    near = xp.clip(1. - gap.min(axis=-1)/.035, 0., 1.).sum(axis=-1)
-    return .16*near + 2.*events + .5*(peak > TOY_THRESHOLD) + .6*xp.minimum(peak/60., 2.)
+    # Warn earlier about low landings, but stop charging a foot that
+    # already clears the toy top by 12 mm. Hidden boxes have negative tops.
+    gap = xp.maximum(xp.maximum(dx, dy)/.045, dz/.012)
+    gap = xp.where(boxes[..., None, :, 4] > 0., gap, 1.)
+    near = xp.clip(1. - gap.min(axis=-1), 0., 1.).sum(axis=-1)
+    return (.16*near + 2.*events + 6.*first_hit + .5*(peak > TOY_THRESHOLD)
+            + .6*xp.minimum(peak/60., 2.))
 
 
 def dwell(xp, waited, waiting, required, world_v):

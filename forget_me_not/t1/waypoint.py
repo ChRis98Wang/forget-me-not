@@ -1,7 +1,7 @@
 """Five ordered targets per leg, shared by native MuJoCo, MJX and the controller."""
 import numpy as np
 
-from . import challenges, gait
+from . import challenges, gait, stair_speed
 
 COUNT = 5
 MAX_DISTANCE = 5.
@@ -77,6 +77,18 @@ def _approach(xp, along, speed):
     return xp.where(xp.abs(along) > STOP_DISTANCE, speed*xp.clip(along/APPROACH_DISTANCE, -1., 1.), 0.)
 
 
+def cruise(xp, cmd, speed, upright):
+    """Increase cruise speed only on clear approaches, using deployable inputs."""
+    along = cmd[..., 0]*cmd[..., 3] + cmd[..., 1]*cmd[..., 2]
+    cross = cmd[..., 1]*cmd[..., 3] - cmd[..., 0]*cmd[..., 2]
+    room = xp.clip((xp.abs(along)-.18)/.32, 0., 1.)
+    centered = xp.clip((.12-xp.abs(cross))/.09, 0., 1.)
+    aligned = xp.clip((cmd[..., 3]-.98)/.018, 0., 1.)
+    gain = room * centered * aligned * stair_speed.upright_gain(xp, upright)
+    ceiling = xp.where(along >= 0., .28, .24)
+    return speed + xp.maximum(0., ceiling-speed)*gain
+
+
 def gait_speed(xp, cmd, speed):
     # Use exactly the five policy inputs, including on hardware. A target
     # behind the robot with unchanged desired heading requests reverse gait.
@@ -117,7 +129,7 @@ def advance(xp, path, index, stage, waited, required, xy, velocity, heading_cos)
     return stage, index, waited, home, hit, error
 
 
-def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed):
+def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed, *, challenge=False):
     """Measure both endpoints of this step against the SAME pre-switch goal."""
     goal, f = segment(xp, path, index, stage)
     direction = 1 - stage
@@ -149,6 +161,12 @@ def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed):
     taper = xp.clip((APPROACH_DISTANCE-xp.abs(along))/(APPROACH_DISTANCE-STOP_DISTANCE), 0., 1.)
     slow = 1.-xp.clip(distance_gain/(.5*speed*gait.DT), 0., 1.)
     stall = xp.where(distance > RADIUS, taper*slow, 0.)
-    shaping = (.45*xp.clip(ratio, -1., 1.) - .45*stall - 6.*cross**2 - 1.8*(1.-heading)
+    if challenge:
+        # Do not collect dwell credit by drifting back out of the gate.
+        valid_hold = hold & (xp.linalg.norm(delta, axis=-1) <= RADIUS)
+        travel = challenges.progress_reward(xp, ratio, valid_hold, velocity)
+    else:
+        travel = .45*xp.clip(ratio, -1., 1.)
+    shaping = (travel - .45*stall - 6.*cross**2 - 1.8*(1.-heading)
                - .35*(1.-xp.exp(-(lateral_error/.12)**2)))
     return motion, cross, heading, shaping

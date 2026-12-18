@@ -122,6 +122,8 @@ class Task:
         self.stable = spec.stable
         self.stair_velocity, self.fixed_speed = spec.stair_velocity, spec.fixed_speed
         self.waypoint = spec.command_mode == "waypoint"
+        self.adaptive_speed = spec.adaptive_speed
+        self.forward_cap, self.reverse_cap = spec.forward_cap, spec.reverse_cap
         self.mount, self.pitch = spec.mount, spec.pitch_deg
         self.v25 = cfg.get("vision_dr") == "v25"
         rays, lengths = depth._rays(0. if self.v25 else self.pitch, camera=spec.camera)
@@ -133,6 +135,11 @@ class Task:
 
     def command(self, stage):
         return (1 - stage).astype(jnp.float32) * self.speed  # 0 out, 1 wait, 2 return
+
+    def direct_command(self, task, upright):
+        return stair_speed.command(jnp, task["program"], task["stage"], task["stage_tick"],
+                                   adaptive=self.adaptive_speed, upright=upright,
+                                   forward_cap=self.forward_cap, reverse_cap=self.reverse_cap)
 
     def observe(self, data, task, visual=None):
         r = data.xmat[:, self.base].reshape(-1, 3, 3)
@@ -171,7 +178,7 @@ class Task:
             cmd = waypoint.command(jnp, task["path"], task["wp_index"], task["stage"],
                                    xyz[:, :2], yaw, (limit-task["steps"])*gait.DT)
         elif self.stair_velocity:
-            cmd = stair_speed.command(jnp, task["program"], task["stage"], task["stage_tick"])
+            cmd = self.direct_command(task, r[:, 2, 2])
         else:
             cmd = jnp.zeros_like(xyz).at[:, 0].set(self.command(task["stage"]))
             if self.stable:
@@ -195,7 +202,8 @@ class Task:
         if self.waypoint:
             path, index = task["path"], task["wp_index"]
             motion, cross, heading, shaping = waypoint.tracking(
-                jnp, path, index, stage, before, data.qpos[:, :2], r, data.qvel, self.speed)
+                jnp, path, index, stage, before, data.qpos[:, :2], r, data.qvel, task["wp_cruise"],
+                challenge=bool(self.challenge))
             stage, next_index, waited, home, hit, distance = waypoint.advance(
                 jnp, path, index, stage, task["waited"], self.wait, data.qpos[:, :2], data.qvel, r[:, 0, 0])
             task = dict(task, wp_index=next_index)
@@ -210,7 +218,8 @@ class Task:
             home = (stage == 2) & (jnp.abs(x) <= .08) & (jnp.abs(y) < .22) & (r[:, 0, 0] > .85)
             cross, heading = y, r[:, 0, 0]
             if self.stair_velocity:
-                motion, shaping, tracking = stair_speed.tracking(jnp, task["velocity_cmd"], r, data.qvel)
+                motion, shaping, tracking = stair_speed.tracking(
+                    jnp, task["velocity_cmd"], r, data.qvel, travel_vx=(x-before[:, 0])/gait.DT)
                 extra.update(tracking)
                 task = dict(task, stage_tick=jnp.where(stage == task["stage"], task["stage_tick"]+1, 0))
             else:
@@ -239,6 +248,12 @@ class Task:
                   - 8.*(fall | outside) + (2.65*.99/.01 + 10.)*success)
         if self.stable:
             reward += shaping + .45*99*success
+        if self.challenge and (self.waypoint or self.stair_velocity):
+            vx = (waypoint.gait_speed(jnp, task["wp_command"], task["wp_cruise"]) if self.waypoint
+                  else task["velocity_cmd"][:, 0])
+            extra.update(challenges.route_events(jnp, task["stage"], stage, hit if self.waypoint else False,
+                                                 home, fall | outside, timeout, vx, data.qvel, r))
+            reward += extra["gate_reward"]
         progress = jnp.where(stage == 2, 1 + jnp.maximum(0., turn-x)/(turn-.08),
                              jnp.where(stage == 1, 1., x/turn))
         if self.challenge == "toys":
@@ -247,7 +262,9 @@ class Task:
             worst = jnp.maximum(task["worst"], peak)
             arrived = success
             success = arrived & (total == 0)
-            reward -= challenges.toy_cost(jnp, soles, task["layout"], events, peak)
+            first_hit = (events > 0) & (task["total"] == 0)
+            reward -= challenges.toy_cost(jnp, soles, task["layout"], events, peak, first_hit)
+            extra["toy_first_hit"] = first_hit
             reward += 20.*success
             extra.update(arrived=arrived, gentle=arrived & (total <= 2) & (worst <= 60.),
                          toy_events=events, toy_back_events=events*(task["stage"] == 2), toy_peak_n=peak)

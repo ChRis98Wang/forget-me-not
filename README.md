@@ -11,7 +11,7 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 [T1 运行说明、训练与评测](T1.md) · [上游演示](https://github.com/amazon-far/forget-me-not/blob/b67573abc67d362c0c9d98946bd89760e75906ff/assets/teaser.gif)
 
-`t1-stairs-velocity` 分支新增速度指令上下楼梯。`./t1.sh stairs-velocity` 从零训练双向楼梯，默认累计 **50,000 轮**。加 `--challenge stairs` 可训练登顶、停稳、倒退下楼。两条命令分别保存，再次执行从各自的 `latest.pt` 续训。策略接收 `[vx, vy, gyro_z]`，无需路线位姿。保留 50 Hz 控制、1.65 Hz 对角步态、10 Hz 前向 ToF，默认启用 `deploy` 物理与 V25 视觉随机化。
+`t1-stairs-velocity` 分支训练双向楼梯和玩具往返。每个地形分别提供五点航点和三维直接速度两种训练方式，共四个独立策略。控制频率 50 Hz，前向 ToF 10 Hz，对角步态 1.65 Hz。
 
 ```bash
 git clone --branch t1-stairs-velocity https://github.com/ChRis98Wang/forget-me-not.git
@@ -20,12 +20,22 @@ unset T1_PYTHON
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=7
 ./t1.sh install mjx
 ./t1.sh doctor --device cuda --engine mjx-warp
-./t1.sh stairs-velocity
 ```
 
-楼梯从第 0 级的 2 cm 升至第 18 级的 20 cm。楼梯与玩具均要求连续两个完整窗口成功率 ≥65% 才升级，玩具还需全程零碰撞才算成功。详见[速度指令、迁移与评测](T1.md#速度指令上下楼梯)和[三路五点任务续训](T1.md#三路五点任务续训至-50000-轮)。
+单卡选一条命令。目标轮数包含已完成的训练，重复执行会从各自目录的 `latest.pt` 恢复。
 
-原有的[五点往返与 V25 前向 ToF](T1.md#五点往返与-v25-前向-tof)、[路线纠偏与玩具任务](T1.md#楼梯和玩具往返)、[物理与视觉随机化](T1.md#t1-物理与视觉随机化)及 `./t1.sh stable` 踏石入口均保留。下方为上游 G1 说明。
+| 任务 | 训练到 50,000 轮 |
+| --- | --- |
+| 双向楼梯 · 五点 | `./t1.sh bridge --waypoint --until 50000` |
+| 玩具往返 · 五点 | `./t1.sh toys --waypoint --until 50000` |
+| 双向楼梯 · 直接速度 | `./t1.sh stairs-velocity --until 50000` |
+| 玩具往返 · 直接速度 | `./t1.sh toys-velocity --until 50000` |
+
+速度入口从零开始，也可用 `--init-from` 迁移三维速度踏石权重。五点快捷入口首次默认从 `runs/t1_stable_1024/latest.pt` 迁移。详见[四路训练与断点](T1.md#四路训练与断点)和[五点从零训练](T1.md#五点往返与-v25-前向-tof)。旧单坡楼梯仅保留评测与权重迁移。
+
+四个任务默认开启[自适应速度](T1.md#自适应速度)。标称速度为 0.20 m/s。直接速度训练在直行且机身稳定时，前进和倒退指令幅值可分别提高到 0.40 和 0.30 m/s。五点任务在目标较远、方向对齐且机身稳定时，可分别提高到 0.28 和 0.24 m/s。以上为默认指令值，实际速度需评测。旧断点缺少此设置时续训也默认开，追加 `--no-adaptive-speed` 可关闭。
+
+楼梯从第 0 级的 2 cm 升至第 18 级的 20 cm。楼梯与玩具均要求连续两个完整窗口成功率 ≥65% 才升级，玩具还需全程零碰撞才算成功。详见[课程与评测](T1.md#楼梯与玩具课程)、[物理与视觉随机化](T1.md#t1-物理与视觉随机化)。原 `./t1.sh stable` 踏石入口保留。下方为上游 G1 说明。
 
 ## Overview
 
