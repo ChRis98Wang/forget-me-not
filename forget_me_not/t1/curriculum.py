@@ -3,9 +3,11 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
+from .precision import MAX_LEVEL
 
 # Level 0 is flat. Level 1 uses two broad lanes, level 10 the full course.
 DIFFICULTIES = (None, 0., .10, .20, .30, .40, .55, .70, .80, .90, 1.)
+BASE_MAX = len(DIFFICULTIES) - 1
 
 
 @dataclass
@@ -18,15 +20,25 @@ class Curriculum:
     last_rate: float | None = None
     stable: bool = False
     streak: int = 0
+    precision_stones: bool = False
+
+    @property
+    def max_level(self):
+        return MAX_LEVEL if self.precision_stones else BASE_MAX
 
     def __post_init__(self):
-        if not 0 <= self.level < len(DIFFICULTIES) or self.window < 1:
+        if not 0 <= self.level <= self.max_level or self.window < 1:
             raise ValueError("Expected a valid starting level and positive episode window")
+        if self.precision_stones and not self.stable:
+            raise ValueError("Precision stones require a stable curriculum")
 
     def apply(self, config):
-        difficulty = DIFFICULTIES[self.level]
+        difficulty = DIFFICULTIES[min(self.level, BASE_MAX)]
         config.update(terrain="flat" if difficulty is None else "stones",
                       difficulty=difficulty or 0.)
+        if self.precision_stones:
+            # Keep the same MJX topology across every promotion and demotion.
+            config["precision_level"] = max(BASE_MAX, self.level)
 
     def record(self, completed, wins):
         self.wins += int(wins)
@@ -43,14 +55,18 @@ class Curriculum:
             change = direction if abs(self.streak) >= 2 else 0
             if change:
                 self.streak = 0
-        target = max(0, min(len(DIFFICULTIES) - 1, self.level + change))
+        target = max(0, min(self.max_level, self.level + change))
         if target != self.level:
             self.generation += 1
             self.level = target
         self.wins = self.attempts = 0
 
     def state(self):
-        return asdict(self)
+        state = asdict(self)
+        if not self.precision_stones:
+            # Ordinary checkpoints stay loadable on the original t1-stable branch.
+            state.pop("precision_stones")
+        return state
 
 
 class EpisodeTracker:

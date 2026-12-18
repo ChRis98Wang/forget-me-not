@@ -7,7 +7,7 @@ from torch.nn import functional as F
 from torch.distributions import Normal
 
 from .curriculum import EpisodeTracker
-from . import route
+from . import precision, route
 from .vector import VectorEnv
 from .packed import integrated_steps, packed_replay
 
@@ -189,6 +189,8 @@ def collect(model, stream, steps, *, compact=False):
             mask = torch.from_numpy(done).to(device, non_blocking=True)
             info = dict(reward=rewards, timeout=timeouts, done=mask,
                         **{k: [i[k] for i in infos] for k in ("fall", "success", "gait_match", *route.KEYS)})
+            if "support_cost" in infos[0]:
+                info.update({key: [i[key] for i in infos] for key in precision.KEYS})
             fresh = np.flatnonzero(rows["fresh"])
             if compact:
                 images = rows.pop("depth")
@@ -345,11 +347,19 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
     for key in (*route.KEYS, "numeric_reset"):
         if key in batch and key != "outside":
             stats[key] = batch[key].mean() if key == "abs_y" else batch[key].sum()
+    if "support_cost" in batch:
+        for key in precision.KEYS:
+            stats[key] = batch[key].float().mean() if key == "support_cost" else batch[key].sum()
     stats.update(reward=batch["reward"].mean(), gait_match=batch["gait_match"].float().mean(),
                  episodes=batch["done"].sum(), successes=batch["success"].sum(), falls=batch["fall"].sum(),
                  outside=batch["outside"].sum(), timeouts=batch["timeout"].sum(),
                  camera_frames=batch["fresh"].sum())
-    return dict(zip(stats, torch.stack([v.float() for v in stats.values()]).cpu().tolist()))
+    result = dict(zip(stats, torch.stack([v.float() for v in stats.values()]).cpu().tolist()))
+    for end in ("front", "rear"):
+        count = result.get(end + "_landings", 0.)
+        if count:
+            result[end + "_fit_rate"] = result[end + "_fits"] / count
+    return result
 
 
 def make_optimizer(model, lr):

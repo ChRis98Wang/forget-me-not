@@ -5,7 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import depth, gait, route
+from . import depth, gait, precision, route
 from .env import _BASE_TURN, _CAMERA_STEPS, _GRID, _PIT, _RADII
 
 
@@ -164,5 +164,11 @@ class Task:
                              jnp.where(stage == 1, 1., x/turn))
         metrics = dict(reward=reward, timeout=timeout, done=term | timeout,
                        success=success, fall=fall, gait_match=sync, **exits)
+        if "level" in task:
+            scores = precision.score(jnp, task["layout"], soles, stance, contacts,
+                                     task["last_contacts"], task["level"], stones)
+            metrics["reward"] -= scores["support_cost"]
+            metrics.update(scores)
+            task = dict(task, last_contacts=contacts)
         task = dict(task, stage=stage, waited=waited, steps=steps, prev=action, speed=speed, phase=phase)
         return task, metrics, jnp.clip(progress / 2., 0., 1.)

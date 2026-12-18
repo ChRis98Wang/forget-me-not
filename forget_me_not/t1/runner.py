@@ -15,6 +15,7 @@ from .curriculum import Curriculum
 from .doctor import resolve_device
 from .env import T1Env
 from .policy import T1Policy
+from .precision import MAX_LEVEL
 from .train import Stream, collect, make_optimizer, update
 
 
@@ -34,10 +35,12 @@ def parser(server):
     p.add_argument("--steps", type=int, help="Control ticks per rollout")
     count = p.add_mutually_exclusive_group()
     count.add_argument("--iterations", type=int, help="Additional updates (train default 10)")
-    count.add_argument("--until", type=int, help="Stop at this total update count (server default 10000)")
+    count.add_argument("--until", type=int, help="Server target update (default 10000, precision stones 20000)")
     p.add_argument("--epochs", type=int)
     p.add_argument("--minibatches", type=int, help="Optimizer steps per epoch, must divide num-envs (default 1)")
     p.add_argument("--stable", action="store_true", help="Random starts, route feedback and stable curriculum")
+    p.add_argument("--precision-stones", action="store_true",
+                   help=f"Extend stable stones to level {MAX_LEVEL}. Resume into a new directory or set --start-level")
     p.add_argument("--fresh", action="store_true", help="Require an unused output directory and no checkpoint")
     p.add_argument("--target-kl", type=float, help="Reject minibatch above this approximate KL and stop PPO (0 disables)")
     p.add_argument("--lr", type=float)
@@ -45,7 +48,7 @@ def parser(server):
     p.add_argument("--terrain", choices=["flat", "stones"], help="Fixed course, disables curriculum")
     p.add_argument("--difficulty", type=float, help="Fixed stone difficulty 0..1")
     p.add_argument("--curriculum", action=argparse.BooleanOptionalAction, default=None)
-    p.add_argument("--start-level", type=int, help="New curriculum level 0 (flat) to 10 (full stones)")
+    p.add_argument("--start-level", type=int, help=f"New curriculum level 0..10 (0..{MAX_LEVEL} with --precision-stones)")
     p.add_argument("--window", type=int, help="Minimum completed episodes per curriculum decision")
     p.add_argument("--approach-m", type=float, help="Extra runway before stones")
     p.add_argument("--wait-s", type=float)
@@ -65,6 +68,23 @@ def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
     start = ckpt.get("iteration", 0)
     stored = ckpt.get("training", {})
+    saved = ckpt.get("curriculum")
+    args.precision_stones = args.precision_stones or (saved or {}).get("precision_stones", False)
+    if args.precision_stones:
+        if args.curriculum is False or args.terrain is not None or args.difficulty is not None:
+            raise ValueError("--precision-stones requires a curriculum, without fixed terrain or difficulty")
+        if ckpt:
+            # The challenges branch also writes a different curriculum schema
+            # for its ordinary velocity runs (challenge=None).
+            if (not saved or not saved.get("stable") or "challenge" in saved or
+                    ckpt.get("env", {}).get("terrain") not in ("flat", "stones") or
+                    ckpt["env"].get("command_mode", "velocity") != "velocity"):
+                raise ValueError("--precision-stones requires a t1-stable stone curriculum checkpoint")
+            if args.start_level is not None:
+                raise ValueError("Resume uses the saved level. Omit --start-level")
+        elif args.start_level is None:
+            raise ValueError("No precision checkpoint. Use --resume or explicitly set --start-level for a new run")
+        args.stable = args.curriculum = True
     if args.stable and ckpt and not ckpt["env"].get("stable"):
         raise ValueError("Start --stable with a new training run")
     args.stable = args.stable or ckpt.get("env", {}).get("stable", False)
@@ -93,7 +113,7 @@ def configure(args, ckpt, server):
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         args.workers = min(max(cpu_count - 1, 0), 8, args.num_envs) if server else 0
     if args.iterations is None and args.until is None:
-        args.until = 10000 if server else start + 10
+        args.until = (20000 if args.precision_stones else 10000) if server else start + 10
     end = start + args.iterations if args.iterations is not None else args.until
     if min(args.num_envs, args.epochs, args.threads, args.batch_envs, args.save_every, end) < 1 or args.steps < 5:
         raise ValueError("Use positive counts and at least 5 steps per rollout")
@@ -123,7 +143,6 @@ def configure(args, ckpt, server):
         if args.terrain == "flat":
             raise ValueError("Use --difficulty with stones")
         env["terrain"] = "stones"
-    saved = ckpt.get("curriculum")
     if args.curriculum is None:
         args.curriculum = not fixed and (args.start_level is not None or saved is not None or (server and not ckpt))
     course = None
@@ -131,13 +150,13 @@ def configure(args, ckpt, server):
         if fixed:
             raise ValueError("Choose a curriculum or fixed terrain/difficulty")
         if saved is not None:
-            course = Curriculum(**saved)
+            course = Curriculum(**dict(saved, precision_stones=args.precision_stones))
             if args.window is not None and args.window != course.window:
                 raise ValueError("Use a new run to change the saved episode window")
         else:
             course = Curriculum(level=args.start_level if args.start_level is not None else 0,
                                 window=args.window if args.window is not None else (2048 if args.stable else 64),
-                                stable=args.stable)
+                                stable=args.stable, precision_stones=args.precision_stones)
         course.apply(env)
     elif args.start_level is not None or args.window is not None:
         raise ValueError("--start-level and --window require a curriculum")
@@ -215,6 +234,9 @@ def run(args, server=False):
     if args.resume and not args.resume.is_file():
         raise ValueError(f"Missing checkpoint {args.resume}")
     ckpt = torch.load(args.resume, weights_only=True, map_location="cpu") if args.resume else {}
+    if (args.precision_stones and args.resume and not (ckpt.get("curriculum") or {}).get("precision_stones")
+            and args.resume.resolve().parent == args.out.resolve()):
+        raise ValueError("Preserve the baseline checkpoint. Use a new --out directory for precision stones")
     start, end, env, course = configure(args, ckpt, server)
     if start >= end:
         print(f"Already at update {start}, target {end}. Use --until or --iterations to extend.")

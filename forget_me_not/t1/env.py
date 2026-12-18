@@ -10,7 +10,7 @@ from xml.etree import ElementTree as ET
 import mujoco
 import numpy as np
 
-from . import depth, gait, route
+from . import depth, gait, precision, route
 
 _CAMERA_STEPS = 5
 _PIT = -0.24
@@ -21,9 +21,13 @@ _GRID = np.stack(np.meshgrid(_AXIS, _AXIS, indexing="ij"), axis=-1).reshape(-1, 
 _RADII = np.array([0.022, 0.022, 0.07, 0.07])
 
 
-def _layout(rng, difficulty=1., approach_m=.30):
+def _layout(rng, difficulty=1., approach_m=.30, precision_level=None):
     """Two pads and independent left/right footholds (x, y, half sizes, top)."""
     boxes = [(_START_EDGE - 0.75, 0, 0.75, 0.60, 0), (_END_EDGE + 0.75, 0, 0.75, 0.60, 0)]
+    if precision_level is not None and precision_level > 10:
+        result = precision.layout(rng, boxes, precision_level)
+        result[:, 0] += approach_m
+        return result
     for x in np.linspace(_START_EDGE + 0.11, _END_EDGE - 0.11, 5):
         for side in (-1, 1):
             boxes.append((x + rng.uniform(-0.008, 0.008), side * rng.uniform(0.14, 0.18),
@@ -67,8 +71,15 @@ class T1Env:
     """
 
     def __init__(self, terrain="flat", seed=0, wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2,
-                 difficulty=1.0, approach_m=.30, camera="legacy", mount=None, pitch_deg=None, stable=False):
+                 difficulty=1.0, approach_m=.30, camera="legacy", mount=None, pitch_deg=None, stable=False,
+                 precision_level=None):
         self.stable = stable
+        if precision_level is not None:
+            if not isinstance(precision_level, int) or not 10 <= precision_level <= precision.MAX_LEVEL:
+                raise ValueError(f"Expected precision_level in [10,{precision.MAX_LEVEL}]")
+            if precision_level > 10 and (terrain != "stones" or difficulty != 1.):
+                raise ValueError("Precision levels above 10 require stones and difficulty=1")
+        self.precision_level = precision_level
         if terrain not in ("flat", "stones"):
             raise ValueError("Expected flat or stones")
         if not math.isfinite(wait_s) or wait_s < 0 or not 0 < speed <= 0.5:
@@ -92,7 +103,8 @@ class T1Env:
         self._done = True
 
     def _build(self):
-        self.boxes = _layout(self.rng, self.difficulty, self.approach_m) if self.terrain == "stones" else np.empty((0, 5))
+        self.boxes = (_layout(self.rng, self.difficulty, self.approach_m, self.precision_level)
+                      if self.terrain == "stones" else np.empty((0, 5)))
         self.model = model = _scene(self.boxes)
         self.data = mujoco.MjData(model)
         self.substeps = round(gait.DT / model.opt.timestep)
@@ -118,6 +130,7 @@ class T1Env:
         self.state = gait.GaitState()
         self.prev = np.zeros(12, dtype=np.float32)
         self.steps = self.waited = 0
+        self._last_contacts = np.zeros(4, dtype=bool)
         self.stage = "out"
         self._done = False
         return self._observe()
@@ -234,4 +247,11 @@ class T1Env:
         info = dict(success=success, fall=fall, outside=outside, progress=float(np.clip(progress / 2, 0, 1)),
                     gait_match=sync, stage=self.stage, contacts=contacts, stance=stance)
         info.update(exits)
+        if self.precision_level is not None:
+            scores = (precision.score(np, self.boxes, soles, stance, contacts, self._last_contacts,
+                                      self.precision_level, True)
+                      if self.terrain == "stones" else dict.fromkeys(precision.KEYS, 0.))
+            self._last_contacts = contacts.copy()
+            reward -= scores["support_cost"]
+            info.update(scores)
         return self._observe(), float(reward), terminated, truncated, info

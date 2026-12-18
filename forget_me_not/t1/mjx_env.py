@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from forget_me_not.environments.jax import foot_force, terrain
-from . import depth, gait, mjx_task
+from . import depth, gait, mjx_task, precision
 from .env import _layout, _scene, _PIT
 
 
@@ -53,7 +53,9 @@ class WarpEnv:
         self.count, self.cfg = count, dict(cfg)
         self.rng = [np.random.default_rng(seed + i) for i in range(count)]
         # Keep one topology even when the curriculum mixes old and new levels.
-        self.layouts = np.broadcast_to(_layout(np.random.default_rng(0)), (count, 12, 5)).astype(np.float32)
+        self.precision = cfg.get("precision_level") is not None
+        base = _layout(np.random.default_rng(0), precision_level=precision.MAX_LEVEL if self.precision else None)
+        self.layouts = np.broadcast_to(base, (count, *base.shape)).astype(np.float32)
         self.stones = np.zeros(count, bool)
         m = _scene(self.layouts[0])
         m.opt.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
@@ -64,7 +66,7 @@ class WarpEnv:
         self.substeps = round(gait.DT / m.opt.timestep)
         if not np.isclose(gait.DT, self.substeps * m.opt.timestep):
             raise ValueError("The simulation step must divide the policy period")
-        self.tiles = np.array([m.geom(f"tile_{i}").id for i in range(12)])
+        self.tiles = np.array([m.geom(f"tile_{i}").id for i in range(len(base))])
         self.floor = m.geom("floor").id
         self.world = m.geom_bodyid == 0
         self.feet = np.full(m.ngeom, -1, np.int32)
@@ -84,7 +86,9 @@ class WarpEnv:
                               prev=jnp.zeros((count, 12), jnp.float32), steps=jnp.zeros(count, jnp.int32),
                               waited=jnp.zeros(count, jnp.int32), stage=jnp.zeros(count, jnp.int32),
                               image=jnp.zeros((count, depth.HEIGHT, depth.WIDTH), jnp.float32),
-                              stones=jnp.zeros(count, bool), layout=jnp.zeros((count, 12, 5), jnp.float32))
+                              stones=jnp.zeros(count, bool), layout=jnp.zeros(self.layouts.shape, jnp.float32))
+            if self.precision:
+                self.state.update(last_contacts=jnp.zeros((count, 4), bool), level=jnp.zeros(count, jnp.int32))
         self.fault_log = None
         self.iteration = self.tick = self.faults = 0
         self._reset = jax.jit(self._reset_batch)
@@ -95,11 +99,13 @@ class WarpEnv:
                             model, self.base)
         return jax.vmap(fn, in_axes=(axes, 0))(model, data)
 
-    def _reset_batch(self, data, state, mask, layout, stones, starts):
+    def _reset_batch(self, data, state, mask, layout, stones, starts, level):
         def replace(x, value=0):
-            return jnp.where(mask.reshape((-1,) + (1,) * (x.ndim-1)), value, x)
+            return jnp.where(mask.reshape((-1,) + (1,) * (x.ndim-1)), jnp.asarray(value, x.dtype), x)
 
         state = dict(jax.tree.map(replace, state), layout=layout, stones=stones)
+        if self.precision:
+            state["level"] = replace(state["level"], level)
         pos, half = mjx_task.terrain_boxes(layout, stones)
         # Explicitly introduce the world axis, including when nworld == ngeom.
         fields = {}
@@ -188,9 +194,13 @@ class WarpEnv:
 
     def reset_done(self, done, cfg):
         # Match the CPU random stream of each robot. Only draw layouts for new episodes.
+        level = cfg.get("precision_level")
+        if (level is not None) != self.precision:
+            raise ValueError("Cannot change precision topology during a run")
         self.stones[done] = cfg["terrain"] == "stones"
         for i in np.flatnonzero(done & self.stones):
-            self.layouts[i] = _layout(self.rng[i], cfg.get("difficulty", 1.), self.task.approach)
+            boxes = _layout(self.rng[i], cfg.get("difficulty", 1.), self.task.approach, level)
+            self.layouts[i] = precision.padded(boxes) if self.precision else boxes
         starts = np.broadcast_to(self.home, (self.count, self.home.size)).copy()
         if self.task.stable:
             for i in np.flatnonzero(done):
@@ -199,7 +209,8 @@ class WarpEnv:
                 starts[i, 3:7] = (np.cos(yaw/2), 0., 0., np.sin(yaw/2))
         with jax.default_device(self.device):
             self.model, self.data, self.state, obs = self._reset(
-                self.data, self.state, jnp.asarray(done), jnp.array(self.layouts), jnp.array(self.stones), jnp.asarray(starts))
+                self.data, self.state, jnp.asarray(done), jnp.array(self.layouts), jnp.array(self.stones),
+                jnp.asarray(starts), jnp.asarray(level or 0, dtype=jnp.int32))
         return _torch(obs)
 
     def step_torch(self, action, tracker):
