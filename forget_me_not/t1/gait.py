@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 import numpy as np
 
 DT = 0.02
+RECOVERY_LIFT = 0.45  # Fraction of nominal clearance while stepping in place.
 MJCF = Path(__file__).parent / "assets" / "t1.xml"
 LEGS = ("FL", "FR", "RL", "RR")
 MOTORS = tuple(f"{leg}_{part}" for leg in LEGS for part in ("HIP_ROLL", "HIP_PITCH", "KNEE"))
@@ -33,17 +34,20 @@ SCALE = np.tile([0.20, 0.28, 0.32], 4)
 class GaitState:
     phase: float = 0.0
     speed: float = 0.0
+    recovery: bool = False
 
 
-def advance(state, vx, frequency=1.65):
-    """Ramp the signed command at 1 m/s². Hold phase at rest."""
+def advance(state, vx, frequency=1.65, *, recovery=False):
+    """Ramp the signed command at 1 m/s². Allow in-place steps without longitudinal drive."""
     vx = float(np.float32(vx))
     if not 0.5 <= frequency <= 4 or not -0.5 <= vx <= 0.5:
         raise ValueError("Expected frequency [0.5,4] Hz and vx in [-0.5,0.5] m/s")
     speed = state.speed + float(np.clip(vx - state.speed, -DT, DT))
     if abs(speed) < 1e-8:
-        return GaitState(state.phase, 0.0)
-    return GaitState((state.phase + frequency * DT) % 1.0, speed)
+        speed = 0.0
+        if not recovery:
+            return GaitState(state.phase, speed)
+    return GaitState((state.phase + frequency * DT) % 1.0, speed, bool(recovery))
 
 
 def clock(state, duty=0.60):
@@ -54,14 +58,15 @@ def clock(state, duty=0.60):
     t = np.clip(u / (1.0 - duty), 0.0, 1.0)
     stance = u >= 1.0 - duty
     progress = np.where(stance, (1.0 - u) / duty, t * t * (3.0 - 2.0 * t))
-    lift = 0.079 * min(abs(state.speed) / 0.2, 1.0)
+    scale = min(abs(state.speed) / 0.2, 1.0)
+    lift = 0.079 * max(scale, RECOVERY_LIFT if state.recovery else 0.)
     clearance = np.where(stance, 0.0, lift * np.sin(np.pi * t) ** 2)
-    return stance | (state.speed == 0.0), clearance, progress
+    return stance | (state.speed == 0.0 and not state.recovery), clearance, progress
 
 
 def reference(state, frequency=1.65, duty=0.60):
     """Sagittal IK. Reverse stride for negative vx, preserving the support bias."""
-    if state.speed == 0.0:
+    if state.speed == 0.0 and not state.recovery:
         return HOME.copy()
     _, clearance, progress = clock(state, duty)
     # With passive rear wheels, mirroring the fore-aft bias tips the body

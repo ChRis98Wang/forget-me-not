@@ -5,7 +5,7 @@ import math
 import numpy as np
 import torch
 
-from . import gait, route, waypoint
+from . import gait, route, stair_speed, waypoint
 from .depth import CAMERAS, FAR, HEIGHT, NEAR, WIDTH, preprocess_tof
 
 
@@ -26,9 +26,12 @@ class T1Controller:
     """
 
     def __init__(self, policy, *, device="cpu", frequency=1.65, duty=0.60,
-                 max_age_s=0.15, timeout_s=0.50, stable=False, speed=0.2):
+                 max_age_s=0.15, timeout_s=0.50, stable=False, speed=0.2, stair_velocity=False):
         self.stable = stable
         self.command_mode = policy.command_mode
+        if stair_velocity and self.command_mode != "velocity":
+            raise ValueError("Expected a velocity policy for direct stair control")
+        self.stair_velocity = stair_velocity
         self.speed = speed
         if policy.camera not in CAMERAS:
             raise ValueError(f"Unknown camera {policy.camera!r}")
@@ -56,7 +59,8 @@ class T1Controller:
                          camera=env.get("camera", "legacy"))
         model.load_state_dict(ckpt["model"], strict=True)
         return cls(model, device=device, frequency=env["frequency"], duty=env["duty"],
-                   stable=env.get("stable", False), speed=env.get("speed", .2), **timing)
+                   stable=env.get("stable", False), speed=env.get("speed", .2),
+                   stair_velocity=env.get("stair_velocity", False), **timing)
 
     @torch.inference_mode()
     def reset(self):
@@ -96,7 +100,9 @@ class T1Controller:
         relative to the current heading, in metres (5 m radius). Supply the
         desired heading minus the current heading, including while reversing.
         The caller updates this local target each tick.
-        Velocity policies take [vx, 0, 0] in m/s. Stable velocity policies
+        Direct stair policies take [vx, vy, gyro_z] in heading-frame m/s and
+        body rad/s, without route_pose. Use all-zero command to stop.
+        Legacy velocity policies take [vx, 0, 0] in m/s. Stable legacy policies
         additionally need route_pose=(lateral error in m, heading error in rad)
         relative to the original outbound path even during return.
         """
@@ -122,6 +128,17 @@ class T1Controller:
                 raise ValueError("Expected nonnegative waypoint time in seconds representable in float32")
             command = command.astype(np.float32)
             vx = waypoint.gait_speed(np, command, self.speed)
+        elif self.stair_velocity:
+            if route_pose is not None:
+                raise ValueError("Direct velocity commands do not use route_pose")
+            command = _vector(command, 3, "command")
+            vx, vy, wz = command
+            if abs(vy) > stair_speed.MAX_VY + 1e-7 or abs(wz) > stair_speed.MAX_WZ + 1e-7:
+                raise ValueError("Stair commands require |vy| <= .06 m/s and |gyro_z| <= .20 rad/s")
+            if vx == 0. and (vy != 0. or wz != 0.):
+                raise ValueError("Use [0,0,0] to stop. No in-place turning or pure lateral gait")
+            if abs(vx) > .5:
+                raise ValueError("Expected |vx| <= .5 m/s")
         else:
             command = _vector(command, 3, "command")
             if np.any(command[1:] != 0):
@@ -131,7 +148,8 @@ class T1Controller:
                 y, yaw = _vector(route_pose, 2, "route_pose")
                 command = route.command(np, vx, y, yaw)
         x = gait.proprio(omega, gravity, q, qd, self.prev, self.state)
-        next_state = gait.advance(self.state, vx, self.frequency)
+        recover = self.command_mode == "waypoint" and waypoint.recovery(np, command)
+        next_state = gait.advance(self.state, vx, self.frequency, recovery=recover)
         depth, stamp, fresh = self._frame(time_s, depth_m, depth_time_s)
         mean, memory, _ = self.policy.act(
             torch.as_tensor(x[None], device=self.device),

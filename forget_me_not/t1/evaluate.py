@@ -3,6 +3,7 @@
     python -m forget_me_not.t1.evaluate --reference --terrain flat --episodes 1
     python -m forget_me_not.t1.evaluate --checkpoint runs/latest.pt --terrain stones --output eval.json
     python -m forget_me_not.t1.evaluate --checkpoint runs/latest.pt --terrain stairs --difficulty .5
+    python -m forget_me_not.t1.evaluate --checkpoint runs/t1_bridge_velocity_1024/latest.pt --speed .20
     python -m forget_me_not.t1.evaluate --checkpoint runs/latest.pt --terrain toys --occlude-return
     python -m forget_me_not.t1.evaluate --reference --command-mode waypoint --terrain toys --viewer
 
@@ -19,9 +20,12 @@ import time
 import numpy as np
 import torch
 
-from . import challenges, depth, domain, vision_dr
+from . import challenges, depth, domain, stair_speed, vision_dr
 from .env import T1Env
 from .gait import DT
+
+
+_COMMAND = ("mean_abs_cmd_vx", "mean_abs_cmd_vy", "mean_abs_cmd_wz")
 
 
 def _waypoint_markers(scene, env):
@@ -67,6 +71,9 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
     state = model.initial(1) if model is not None else None
     first_reverse = None
     waypoint = getattr(env, "command_mode", "velocity") == "waypoint"
+    direct = getattr(env, "stair_velocity", False)
+    if direct:
+        abs_commands, abs_errors = np.zeros(3), np.zeros(3)
     events = []
     peak_x = float(obs["pose"][0])
     start_z = peak_z = float(obs["pose"][2])
@@ -81,6 +88,8 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
             if window is not None and not window.is_running():
                 raise SystemExit("Viewer closed before evaluation finished")
             command = obs["command"]
+            if direct:
+                abs_commands += np.abs(command)
             # During dwell the far waypoint can be behind the robot. Only the
             # actual stage transition starts a return ablation.
             if waypoint:
@@ -117,8 +126,15 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
             toy_back_events += int(info["toy_back_events"])
             toy_peak_n = max(toy_peak_n, float(info["toy_peak_n"]))
             gait_match += info["gait_match"]
-            # For waypoints this measures gait speed tracking, not distance to the goal.
-            error += float(np.linalg.norm(obs["velocity"][:2] - velocity_command))
+            if direct:
+                # The environment compares the pre-action command with the
+                # post-action velocity in the horizontal heading frame. The
+                # body velocity in obs would include roll and pitch on stairs.
+                abs_errors += [info[key] for key in stair_speed.KEYS]
+                error += float(np.hypot(info["vx_mae"], info["vy_mae"]))
+            else:
+                # For waypoints this measures gait speed tracking, not distance to the goal.
+                error += float(np.linalg.norm(obs["velocity"][:2] - velocity_command))
             if window is not None:
                 with window.lock():
                     if waypoint:
@@ -160,6 +176,9 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
     }
     if waypoint:
         result.update(waypoint_path_xy_m=env.path.tolist(), waypoint_events=events, **_waypoint_metrics(events))
+    if direct:
+        result.update(zip(stair_speed.KEYS, (abs_errors / steps).tolist()))
+        result.update(zip(_COMMAND, (abs_commands / steps).tolist()))
     return result
 
 
@@ -178,6 +197,11 @@ def summarize(rows):
              for key in ("mean_gait_match", "mean_xy_velocity_error_m_s")}
     if "waypoint_events" in rows[0]:
         means.update(_waypoint_metrics([event for row in rows for event in row["waypoint_events"]]))
+    if "vx_mae" in rows[0]:
+        # A short fall and a complete crossing contribute their actual tick counts.
+        steps = sum(row["steps"] for row in rows)
+        for key in (*stair_speed.KEYS, *_COMMAND, "mean_xy_velocity_error_m_s"):
+            means[key] = sum(row[key] * row["steps"] for row in rows) / steps
     return {
         "episodes": len(rows), **counts, "started_return": reversed_count,
         "success_rate": counts["success"] / len(rows),
@@ -210,7 +234,10 @@ def main(argv=None):
     parser.add_argument("--episodes", type=int, default=3)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--approach-m", type=float, help="Extra runway before the course in metres")
-    parser.add_argument("--difficulty", type=float, help="Override non-flat terrain difficulty 0..1")
+    parser.add_argument("--difficulty", type=float,
+                        help="Override difficulty, stairs/bridge 0..1.8 (2..20 cm), stones/toys 0..1")
+    parser.add_argument("--speed", type=float,
+                        help="Stair velocity checkpoints only. Test straight +V/0/-V at 0.10..0.35 m/s")
     parser.add_argument("--wait-s", type=float, help="default: checkpoint setting or 1 s")
     parser.add_argument("--dr-preset", choices=domain.PRESETS,
                         help="Override checkpoint physics and feedback randomization (default off for reference)")
@@ -261,6 +288,13 @@ def main(argv=None):
         config.pop("vision_steps", None)
     if args.terrain is not None:
         config["terrain"] = args.terrain
+    if config.get("stair_velocity"):
+        if config["terrain"] not in challenges.STAIRS:
+            parser.error("Stair velocity policies require --terrain stairs or bridge")
+        if args.speed is not None:
+            config.update(speed=args.speed, fixed_speed=True)
+    elif args.speed is not None:
+        parser.error("--speed requires a stair velocity checkpoint")
     if args.difficulty is not None:
         if args.terrain == "flat":
             parser.error("Use --difficulty with non-flat terrain")

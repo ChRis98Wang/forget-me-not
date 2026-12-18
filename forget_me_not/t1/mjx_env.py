@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from forget_me_not.environments.jax import foot_force, terrain
-from . import challenges, depth, domain, gait, mjx_task, vision_dr, waypoint
+from . import challenges, depth, domain, gait, mjx_task, stair_speed, vision_dr, waypoint
 from .env import _BASE_TURN, _layout, _scene, _PIT
 
 
@@ -102,6 +102,12 @@ class WarpEnv:
                               waited=jnp.zeros(count, jnp.int32), stage=jnp.zeros(count, jnp.int32),
                               image=jnp.zeros((count, depth.HEIGHT, depth.WIDTH), jnp.float32),
                               stones=jnp.zeros(count, bool), layout=jnp.zeros_like(jnp.asarray(self.layouts)))
+            if self.task.stair_velocity:
+                self.speed_rng = [stair_speed.generator(seed+i) for i in range(count)]
+                self.programs = np.zeros((count, 2*stair_speed.BLOCKS, 3), np.float32)
+                self.state.update(program=jnp.zeros_like(jnp.asarray(self.programs)),
+                                  stage_tick=jnp.zeros(count, jnp.int32),
+                                  velocity_cmd=jnp.zeros((count, 3), jnp.float32))
             if self.task.waypoint:
                 self.wp_rng = [waypoint.generator(seed+i) for i in range(count)]
                 self.paths = np.zeros((count, waypoint.COUNT+1, 2), np.float32)
@@ -149,13 +155,18 @@ class WarpEnv:
             obs["depth"] = jnp.where(reset_mask[:, None, None], obs["depth"], state["image"])
         if self.task.waypoint:
             state = dict(state, wp_command=obs["command"])
+        if self.task.stair_velocity:
+            state = dict(state, velocity_cmd=obs["command"])
         return dict(state, image=obs["depth"]), obs
 
-    def _reset_batch(self, data, state, mask, layout, stones, starts, velocities, params, visual, constants, paths=None):
+    def _reset_batch(self, data, state, mask, layout, stones, starts, velocities, params, visual, constants,
+                     paths=None, programs=None):
         def replace(x, value=0):
             return jnp.where(mask.reshape((-1,) + (1,) * (x.ndim-1)), value, x)
 
         state = dict(jax.tree.map(replace, state), layout=layout, stones=stones)
+        if self.task.stair_velocity:
+            state.update(program=programs)
         if self.task.waypoint:
             state.update(path=paths, wp_index=replace(state["wp_index"], 1))
         pos, half = mjx_task.terrain_boxes(layout, stones, self.challenge)
@@ -211,10 +222,15 @@ class WarpEnv:
         bad_action = _bad(action)
         action = jnp.where(bad_action[:, None], 0., action)
         before = data.qpos[:, :2] if spec.waypoint else None
-        vx = (waypoint.gait_speed(jnp, state["wp_command"], spec.speed) if spec.waypoint
-              else spec.command(state["stage"]))
+        if spec.stair_velocity:
+            vx = state["velocity_cmd"][:, 0]
+        elif spec.waypoint:
+            vx = waypoint.gait_speed(jnp, state["wp_command"], spec.speed)
+        else:
+            vx = spec.command(state["stage"])
+        recovery = waypoint.recovery(jnp, state["wp_command"]) if spec.waypoint else False
         ctrl, phase, speed, stance, lift = mjx_task.targets(
-            state["phase"], state["speed"], vx, action, spec.frequency, spec.duty)
+            state["phase"], state["speed"], vx, action, spec.frequency, spec.duty, recovery=recovery)
 
         def substep(i, carry):
             d, load, pit, overflow, flags, first, toy = carry
@@ -292,6 +308,9 @@ class WarpEnv:
                 y, yaw = mjx_task.route.spawn(self.rng[i])
                 starts[i, 1] = y
                 starts[i, 3:7] = (np.cos(yaw/2), 0., 0., np.sin(yaw/2))
+        if self.task.stair_velocity:
+            for i in np.flatnonzero(done):
+                self.programs[i] = stair_speed.sample(self.speed_rng[i], self.task.speed, self.task.fixed_speed)
         if self.task.waypoint:
             turn = (self.task.turn if self.challenge else
                     _BASE_TURN + (self.task.approach if cfg["terrain"] == "stones" else 0.))
@@ -307,7 +326,8 @@ class WarpEnv:
             self.model, self.data, self.state, obs = self._reset(
                 self.data, self.state, jnp.asarray(done), jnp.array(self.layouts), jnp.array(self.stones),
                 jnp.asarray(starts), jnp.asarray(velocities), self.params, self.optics, jax.tree.map(jnp.array, constants),
-                jnp.array(self.paths) if self.task.waypoint else None)
+                jnp.array(self.paths) if self.task.waypoint else None,
+                jnp.array(self.programs) if self.task.stair_velocity else None)
         return _torch(obs)
 
     def step_torch(self, action, tracker):

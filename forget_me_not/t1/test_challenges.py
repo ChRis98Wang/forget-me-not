@@ -12,7 +12,7 @@ from .env import T1Env
 class ChallengeGeometry(unittest.TestCase):
     def test_bounds_and_layout(self):
         for name in challenges.TASKS:
-            for level in range(11):
+            for level in range(11 if name == "toys" else 19):
                 boxes = challenges.layout(name, np.random.default_rng(7), level/10, .5)
                 boxes = boxes[boxes[:, 4] > 0]
                 self.assertGreaterEqual((boxes[:, 0] - boxes[:, 2]).min(), .89)
@@ -26,11 +26,27 @@ class ChallengeGeometry(unittest.TestCase):
                     left, right = boxes[:, 0]-boxes[:, 2], boxes[:, 0]+boxes[:, 2]
                     np.testing.assert_allclose(left[1:], right[:-1])
                     self.assertAlmostEqual(boxes[3, 4], 4*(.02+.01*level))
+                    self.assertGreaterEqual(2 * boxes[0, 2], .27)
+                    if level > 10:
+                        legacy = challenges.layout(name, np.random.default_rng(7), 1., .5)
+                        np.testing.assert_array_equal(boxes[:, :4], legacy[:, :4])
                     self.assertGreater(turn - left[3], .5)
                     if name == "stairs":
                         self.assertGreater(right[3] - turn, .8)
                         continue
                 self.assertGreater(turn - (boxes[:, 0] + boxes[:, 2]).max(), .5)
+
+    def test_highest_stairs(self):
+        for name in challenges.STAIRS:
+            env = T1Env(terrain=name, difficulty=1.8, seed=11)
+            env.reset()
+            expected = [.2, .4, .6, .8] + ([.6, .4, .2] if name == "bridge" else [])
+            np.testing.assert_allclose(env.height_at(env.boxes[:, :2]), expected)
+            with self.assertRaises(ValueError):
+                T1Env(terrain=name, difficulty=1.81)
+        for name in ("toys", "stones"):
+            with self.assertRaises(ValueError):
+                T1Env(terrain=name, difficulty=1.1)
 
     def test_contact_debounce_per_toy(self):
         cooldown = np.zeros(2, np.int32)
@@ -69,7 +85,8 @@ class ChallengeWarp(unittest.TestCase):
         from .curriculum import EpisodeTracker
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         for name in challenges.TASKS:
-            cfg = dict(terrain=name, difficulty=1., camera="tof_main", approach_m=.5, stable=True)
+            cfg = dict(terrain=name, difficulty=1.8 if name in challenges.STAIRS else 1.,
+                       camera="tof_main", approach_m=.5, stable=True)
             tracker = EpisodeTracker(2, cfg)
             env = WarpEnv(2, cfg, 24, device)
             self.addCleanup(env.close)

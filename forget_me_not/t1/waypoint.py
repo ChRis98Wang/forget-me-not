@@ -6,7 +6,19 @@ from . import challenges, gait
 COUNT = 5
 MAX_DISTANCE = 5.
 RADIUS = .14
+STOP_DISTANCE = .045
+APPROACH_DISTANCE = .12
+TIMEOUT_KEYS = ("timeout_out", "timeout_wait", "timeout_back", "timeout_cross", "timeout_home")
 KEYS = ("waypoint_hit", "waypoint_switch", "waypoint_error_m")
+
+
+def timeouts(timeout, stage, index, cross):
+    """Pre-switch stage is exclusive. Cross-track and home tags can overlap."""
+    return dict(timeout_out=timeout & (stage == 0),
+                timeout_wait=timeout & (stage == 1),
+                timeout_back=timeout & (stage == 2),
+                timeout_cross=timeout & (abs(cross) > RADIUS),
+                timeout_home=timeout & (stage == 2) & (index == 0))
 
 
 def generator(seed):
@@ -62,7 +74,7 @@ def command(xp, path, index, stage, xy, yaw, remaining):
 
 
 def _approach(xp, along, speed):
-    return xp.where(xp.abs(along) > .045, speed*xp.clip(along/.12, -1., 1.), 0.)
+    return xp.where(xp.abs(along) > STOP_DISTANCE, speed*xp.clip(along/APPROACH_DISTANCE, -1., 1.), 0.)
 
 
 def gait_speed(xp, cmd, speed):
@@ -70,6 +82,19 @@ def gait_speed(xp, cmd, speed):
     # behind the robot with unchanged desired heading requests reverse gait.
     along = cmd[..., 0]*cmd[..., 3] + cmd[..., 1]*cmd[..., 2]
     return xp.where(cmd[..., 4] > 0., _approach(xp, along, speed), 0.)
+
+
+def recovery(xp, cmd):
+    """Allow in-place lift when a longitudinal stop would strand the robot.
+
+    Only the deployable local command is available here. Recover heading as
+    well, since being close in XY alone does not satisfy the endpoint gate.
+    A lateral or yaw request never injects artificial forward/reverse drive.
+    """
+    along = cmd[..., 0]*cmd[..., 3] + cmd[..., 1]*cmd[..., 2]
+    outside = cmd[..., 0]**2 + cmd[..., 1]**2 > RADIUS**2
+    return ((cmd[..., 4] > 0.) & (xp.abs(along) <= STOP_DISTANCE)
+            & (outside | (cmd[..., 3] < .96)))
 
 
 def advance(xp, path, index, stage, waited, required, xy, velocity, heading_cos):
@@ -96,9 +121,13 @@ def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed):
     """Measure both endpoints of this step against the SAME pre-switch goal."""
     goal, f = segment(xp, path, index, stage)
     direction = 1 - stage
-    distance_gain = xp.linalg.norm(goal-before, axis=-1) - xp.linalg.norm(goal-xy, axis=-1)
+    distance = xp.linalg.norm(goal-before, axis=-1)
+    distance_gain = distance - xp.linalg.norm(goal-xy, axis=-1)
+    # Losing the dwell radius resets the wait counter. Until back inside,
+    # reward moving toward the platform goal again instead of standing still.
+    hold = (stage == 1) & (distance <= RADIUS)
     progress = .8*distance_gain + .2*direction*(xy[..., 0]-before[..., 0])
-    ratio = xp.where(stage == 1, 0., progress/(speed*gait.DT))
+    ratio = xp.where(hold, 0., progress/(speed*gait.DT))
     delta = xy-goal
     cross = f[..., 0]*delta[..., 1] - f[..., 1]*delta[..., 0]
     heading = (rotation[..., :2, 0]*f).sum(axis=-1)
@@ -106,9 +135,20 @@ def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed):
     across_v = f[..., 0]*velocity[..., 1] - f[..., 1]*velocity[..., 0]
     # If a lateral miss takes us past a goal, reward recovery towards that
     # same goal instead of continuing to drive away at the nominal leg speed.
-    reference = xp.where(stage == 1, 0., _approach(xp, ((goal-before)*f).sum(axis=-1), speed))
-    motion = xp.exp(-((along_v-reference)/.2)**2 - (across_v/.22)**2)
-    correction = xp.clip(-1.2*cross, -.14, .14)
-    shaping = (.45*xp.clip(ratio, -1., 1.) - 6.*cross**2 - 1.8*(1.-heading)
-               - .35*(1.-xp.exp(-((across_v-correction)/.12)**2)))
+    along = ((goal-before)*f).sum(axis=-1)
+    reference = xp.where(hold, 0., _approach(xp, along, speed))
+    # Both velocity terms use the same pre-action cross-track correction.
+    prior = before-goal
+    offset = f[..., 0]*prior[..., 1] - f[..., 1]*prior[..., 0]
+    correction = xp.where(hold, 0., xp.clip(-1.2*offset, -.14, .14))
+    lateral_error = across_v-correction
+    motion = xp.exp(-((along_v-reference)/.2)**2 - (lateral_error/.22)**2)
+    # A stationary robot beside the target used to earn full speed credit.
+    # Only charge slow closure when alongside a missed goal. The cost goes
+    # to zero at half nominal speed and is disabled during a valid dwell.
+    taper = xp.clip((APPROACH_DISTANCE-xp.abs(along))/(APPROACH_DISTANCE-STOP_DISTANCE), 0., 1.)
+    slow = 1.-xp.clip(distance_gain/(.5*speed*gait.DT), 0., 1.)
+    stall = xp.where(distance > RADIUS, taper*slow, 0.)
+    shaping = (.45*xp.clip(ratio, -1., 1.) - .45*stall - 6.*cross**2 - 1.8*(1.-heading)
+               - .35*(1.-xp.exp(-(lateral_error/.12)**2)))
     return motion, cross, heading, shaping

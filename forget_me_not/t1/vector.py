@@ -54,6 +54,8 @@ class _Group:
                 old = env
                 env = self.envs[i] = T1Env(seed=self.seed + i, **cfg)
                 env.rng = old.rng
+                if old.speed_rng is not None and env.speed_rng is not None:
+                    env.speed_rng = old.speed_rng
                 if old.wp_rng is not None and env.wp_rng is not None:
                     env.wp_rng = old.wp_rng
                 # Dynamics and depth each have a separate per-lane random stream.

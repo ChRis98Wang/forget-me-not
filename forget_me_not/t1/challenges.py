@@ -2,6 +2,8 @@
 import numpy as np
 
 STAIRS = ("stairs", "bridge")
+MAX_STAIR_LEVEL = 18
+MAX_STAIR_DIFFICULTY = MAX_STAIR_LEVEL / 10.
 TASKS = (*STAIRS, "toys")
 COUNTS = (4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 96)
 TOY_KEYS = ("toy_events", "toy_back_events", "toy_peak_n", "arrived", "gentle")
@@ -23,7 +25,8 @@ def layout(name, rng, difficulty, approach):
     if name in STAIRS:
         # Randomize the edges, not the order. The top is wide enough for a dwell.
         edge = start + rng.uniform(0., .06)
-        tread = rng.uniform(.31, .35) - .04*difficulty
+        # Preserve level 0..10 layouts. Above 12 cm, raise the riser only.
+        tread = rng.uniform(.31, .35) - .04*min(difficulty, 1.)
         rise = .02 + .10*difficulty
         top_width = rng.uniform(.78, .88) if name == "bridge" else turn_distance(name, approach) + 1.2 - edge - 3*tread
         widths = [tread]*3 + [top_width]

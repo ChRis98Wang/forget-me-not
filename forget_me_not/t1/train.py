@@ -7,7 +7,7 @@ from torch.nn import functional as F
 from torch.distributions import Normal
 
 from .curriculum import EpisodeTracker
-from . import challenges, route, waypoint
+from . import challenges, route, stair_speed, waypoint
 from .vector import VectorEnv
 from .packed import integrated_steps, packed_replay
 
@@ -189,8 +189,10 @@ def collect(model, stream, steps, *, compact=False):
             mask = torch.from_numpy(done).to(device, non_blocking=True)
             info = dict(reward=rewards, timeout=timeouts, done=mask,
                         **{k: [i[k] for i in infos] for k in ("fall", "success", "gait_match", *route.KEYS)})
+            if stream.tracker.config.get("stair_velocity"):
+                info.update({k: [i[k] for i in infos] for k in stair_speed.KEYS})
             if stream.tracker.config.get("command_mode") == "waypoint":
-                info.update({k: [i[k] for i in infos] for k in waypoint.KEYS})
+                info.update({k: [i[k] for i in infos] for k in (*waypoint.KEYS, *waypoint.TIMEOUT_KEYS)})
             if stream.tracker.config.get("terrain") == "toys":
                 info.update({k: [i[k] for i in infos] for k in challenges.TOY_KEYS})
             fresh = np.flatnonzero(rows["fresh"])
@@ -349,7 +351,12 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
     for key in (*route.KEYS, "numeric_reset"):
         if key in batch and key != "outside":
             stats[key] = batch[key].mean() if key == "abs_y" else batch[key].sum()
+    if "vx_mae" in batch:
+        stats.update({k: batch[k].float().mean() for k in stair_speed.KEYS})
+        for i, name in enumerate(("vx", "vy", "wz")):
+            stats["mean_abs_cmd_" + name] = batch["command"][..., i].abs().mean()
     if "waypoint_hit" in batch:
+        stats.update({k: batch[k].sum() for k in waypoint.TIMEOUT_KEYS if k in batch})
         hits = batch["waypoint_hit"].sum()
         stats.update(waypoint_hits=hits, waypoint_switches=batch["waypoint_switch"].sum(),
                      mean_waypoint_hit_error_m=(batch["waypoint_error_m"] * batch["waypoint_hit"]).sum()

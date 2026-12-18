@@ -11,7 +11,7 @@ from xml.etree import ElementTree as ET
 import mujoco
 import numpy as np
 
-from . import challenges, depth, domain, gait, route, waypoint, vision_dr as vision
+from . import challenges, depth, domain, gait, route, stair_speed, waypoint, vision_dr as vision
 
 _CAMERA_STEPS = 5
 _PIT = -0.24
@@ -76,12 +76,21 @@ class T1Env:
 
     def __init__(self, terrain="flat", seed=0, wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2,
                  difficulty=1.0, approach_m=.30, camera=None, mount=None, pitch_deg=None, stable=False,
-                 dr_preset="off", vision_dr="off", command_mode="velocity", vision_steps=0):
+                 dr_preset="off", vision_dr="off", command_mode="velocity", vision_steps=0,
+                 stair_velocity=False, fixed_speed=False):
         if command_mode not in ("velocity", "waypoint"):
             raise ValueError("Expected velocity or waypoint command_mode")
+        if stair_velocity and (terrain not in challenges.STAIRS or command_mode != "velocity"):
+            raise ValueError("Direct stair velocity commands require stairs or bridge and velocity mode")
+        if stair_velocity and not .10 <= speed <= .35:
+            raise ValueError("Expected stair speed in [0.10, 0.35] m/s")
+        if fixed_speed and not stair_velocity:
+            raise ValueError("fixed_speed requires stair_velocity")
+        self.stair_velocity, self.fixed_speed = stair_velocity, fixed_speed
+        self.speed_rng = stair_speed.generator(seed) if stair_velocity else None
         self.command_mode = command_mode
         self.wp_rng = waypoint.generator(seed) if command_mode == "waypoint" else None
-        self.stable = stable or command_mode == "waypoint"
+        self.stable = stable or stair_velocity or command_mode == "waypoint"
         self.challenge = terrain if terrain in challenges.TASKS else None
         if terrain not in ("flat", "stones", *challenges.TASKS):
             raise ValueError("Expected flat or stones, or a challenge terrain (stairs, bridge, toys)")
@@ -89,8 +98,9 @@ class T1Env:
             raise ValueError("Expected nonnegative wait_s and speed in (0,0.5] m/s")
         if not 0.5 <= frequency <= 4 or not 0.5 <= duty < 0.85:
             raise ValueError("Expected frequency [0.5,4] Hz and duty [0.5,0.85)")
-        if not 0. <= difficulty <= 1.:
-            raise ValueError("Expected stone difficulty in [0,1]")
+        max_difficulty = challenges.MAX_STAIR_DIFFICULTY if terrain in challenges.STAIRS else 1.
+        if not 0. <= difficulty <= max_difficulty:
+            raise ValueError(f"Expected {terrain} difficulty in [0,{max_difficulty:g}]")
         if not 0. <= approach_m <= .6:
             raise ValueError("Expected approach_m in [0,0.6]")
         if camera is None:
@@ -160,6 +170,9 @@ class T1Env:
         self.toy_count = 0
         self.toy_peak = 0.
         self.stage = "out"
+        if self.stair_velocity:
+            self.program = stair_speed.sample(self.speed_rng, self.speed, self.fixed_speed)
+            self.stage_tick = 0
         if self.command_mode == "waypoint":
             self.path = waypoint.make_path(self.terrain, self.turn, self.boxes, self.wp_rng)
             self.wp_index = 1
@@ -170,12 +183,21 @@ class T1Env:
         return waypoint.command(np, self.path, self.wp_index, _STAGES.index(self.stage),
                                 self.data.qpos[:2], yaw, (self.max_steps-self.steps)*gait.DT)
 
-    @property
-    def vx(self):
+    def _stair_command(self):
+        return stair_speed.command(np, self.program, _STAGES.index(self.stage), self.stage_tick)
+
+    def _gait_request(self):
+        if self.stair_velocity:
+            return float(self._stair_command()[0]), False
         if self.command_mode == "waypoint":
             r = self.data.xmat[self._base].reshape(3, 3)
-            return float(waypoint.gait_speed(np, self._waypoint_command(math.atan2(r[1, 0], r[0, 0])), self.speed))
-        return {"out": self.speed, "wait": 0.0, "back": -self.speed}[self.stage]
+            cmd = self._waypoint_command(math.atan2(r[1, 0], r[0, 0]))
+            return float(waypoint.gait_speed(np, cmd, self.speed)), bool(waypoint.recovery(np, cmd))
+        return {"out": self.speed, "wait": 0.0, "back": -self.speed}[self.stage], False
+
+    @property
+    def vx(self):
+        return self._gait_request()[0]
 
     def height_at(self, xy):
         if len(self.boxes) == 0:
@@ -220,7 +242,8 @@ class T1Env:
             proprio = noisy[0]
         return dict(
             proprio=proprio,
-            command=(self._waypoint_command(yaw) if self.command_mode == "waypoint" else
+            command=(self._stair_command() if self.stair_velocity else
+                     self._waypoint_command(yaw) if self.command_mode == "waypoint" else
                      route.command(np, self.vx, d.qpos[1], yaw).astype(np.float32)
                      if self.stable else np.array([self.vx, 0, 0], dtype=np.float32)),
             depth=self._depth.copy(),
@@ -289,8 +312,12 @@ class T1Env:
         wp = self.command_mode == "waypoint"
         if wp:
             before, index, stage = d.qpos[:2].copy(), self.wp_index, _STAGES.index(self.stage)
-        vx = self.vx
-        self.state = gait.advance(self.state, vx, self.frequency)
+        if self.stair_velocity:
+            prev_stage, cmd = self.stage, self._stair_command()
+            vx, recovery = float(cmd[0]), False
+        else:
+            vx, recovery = self._gait_request()
+        self.state = gait.advance(self.state, vx, self.frequency, recovery=recovery)
         issued = gait.targets(self.state, a, self.frequency, self.duty)
         contacts, pit = self._physics(issued)
         self.steps += 1
@@ -317,6 +344,8 @@ class T1Env:
                 self.waited += 1
             if self.waited >= self.wait_steps:
                 self.stage = "back"
+        if self.stair_velocity:
+            self.stage_tick = self.stage_tick + 1 if prev_stage == self.stage else 0
         if not wp:
             home = self.stage == "back" and abs(x) <= 0.08 and abs(y) < 0.22 and R[0, 0] > 0.85
         success = bool(home and not (fall or outside))
@@ -335,6 +364,9 @@ class T1Env:
         if wp:
             motion, cross, heading, shaping = waypoint.tracking(
                 np, self.path, index, stage, before, d.qpos[:2], R, d.qvel, self.speed)
+        elif self.stair_velocity:
+            cross, heading = y, R[0, 0]
+            motion, shaping, tracking = stair_speed.tracking(np, cmd, R, d.qvel)
         else:
             cross, heading = y, R[0, 0]
             velocity = d.qvel[:3] if self.stable else R.T @ d.qvel[:3]
@@ -366,9 +398,12 @@ class T1Env:
         info = dict(success=success, fall=fall, outside=outside, progress=float(np.clip(progress / 2, 0, 1)),
                     gait_match=sync, stage=self.stage, contacts=contacts, stance=stance)
         info.update(exits)
+        if self.stair_velocity:
+            info.update(tracking)
         if wp:
             info.update(waypoint_hit=bool(hit and not (fall or outside)), waypoint_switch=self.wp_index != index,
                         waypoint_error_m=float(distance))
+            info.update(waypoint.timeouts(truncated, stage, index, cross))
         info.update(arrived=arrived, gentle=arrived and self.toy_count <= 2 and self.toy_peak <= 60.,
                     toy_events=self.tick_events, toy_back_events=self.tick_events if was_back else 0,
                     toy_peak_n=self.tick_peak)

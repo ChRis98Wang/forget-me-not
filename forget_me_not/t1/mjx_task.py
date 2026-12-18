@@ -5,7 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import challenges, depth, gait, route, vision_dr, waypoint
+from . import challenges, depth, gait, route, stair_speed, vision_dr, waypoint
 from .env import _BASE_TURN, _CAMERA_STEPS, _GRID, _PIT, _RADII
 
 
@@ -79,17 +79,19 @@ def camera(xyz, rotation, layout, stones, mount, rays, challenge=None, pitch_del
     return jnp.clip(z, depth.NEAR, depth.FAR).reshape(-1, depth.HEIGHT, depth.WIDTH)
 
 
-def targets(phase, speed, vx, action, frequency, duty):
+def targets(phase, speed, vx, action, frequency, duty, recovery=False):
     """Batched counterpart of gait.advance, clock, reference and targets."""
     speed = speed + jnp.clip(vx - speed, -gait.DT, gait.DT)
     speed = jnp.where(jnp.abs(speed) < 1.e-7, 0., speed)
-    phase = jnp.where(speed == 0., phase, (phase + frequency * gait.DT) % 1.)
+    moving = (speed != 0.) | recovery
+    phase = jnp.where(moving, (phase + frequency * gait.DT) % 1., phase)
     u = (phase[:, None] + _f32(gait._OFFSETS) - .5 * (duty - .5)) % 1.
     t = jnp.clip(u / (1. - duty), 0., 1.)
     stance = u >= 1. - duty
     progress = jnp.where(stance, (1. - u) / duty, t * t * (3. - 2. * t))
     scale = jnp.minimum(jnp.abs(speed) / .2, 1.)[:, None]
-    lift = jnp.where(stance, 0., .079 * scale * jnp.sin(jnp.pi * t)**2)
+    lift_scale = jnp.maximum(scale, gait.RECOVERY_LIFT * jnp.asarray(recovery)[..., None])
+    lift = jnp.where(stance, 0., .079 * lift_scale * jnp.sin(jnp.pi * t)**2)
     stride = jnp.clip(jnp.where(speed > 0., 2., 1.) * speed * duty / frequency, -.18, .18)
     dx = _f32(gait._X) - .055 * scale + (progress - .5) * stride[:, None]
     dz = _f32(gait._HEIGHT) - lift
@@ -98,9 +100,9 @@ def targets(phase, speed, vx, action, frequency, duty):
     knee = -jnp.arccos(jnp.clip(cosine, -.999, .999))
     pitch = jnp.arctan2(-dx, dz) - jnp.arctan2(shank*jnp.sin(knee), thigh + shank*jnp.cos(knee))
     reference = jnp.stack((jnp.zeros_like(pitch), pitch, knee - _f32(gait._BIAS)), -1).reshape(-1, 12)
-    ctrl = jnp.where(speed[:, None] == 0., _f32(gait.HOME), reference) + _f32(gait.SCALE) * action
+    ctrl = jnp.where(moving[:, None], reference, _f32(gait.HOME)) + _f32(gait.SCALE) * action
     ctrl = jnp.clip(ctrl, _f32(gait.LIMITS[:, 0]), _f32(gait.LIMITS[:, 1]))
-    return ctrl, phase, speed, stance | (speed[:, None] == 0.), lift
+    return ctrl, phase, speed, stance | ~moving[:, None], lift
 
 
 
@@ -118,6 +120,7 @@ class Task:
         if self.challenge:
             self.limits[:] = spec.max_steps
         self.stable = spec.stable
+        self.stair_velocity, self.fixed_speed = spec.stair_velocity, spec.fixed_speed
         self.waypoint = spec.command_mode == "waypoint"
         self.mount, self.pitch = spec.mount, spec.pitch_deg
         self.v25 = cfg.get("vision_dr") == "v25"
@@ -167,6 +170,8 @@ class Task:
             limit = jnp.where(stones, self.limits[1], self.limits[0])
             cmd = waypoint.command(jnp, task["path"], task["wp_index"], task["stage"],
                                    xyz[:, :2], yaw, (limit-task["steps"])*gait.DT)
+        elif self.stair_velocity:
+            cmd = stair_speed.command(jnp, task["program"], task["stage"], task["stage_tick"])
         else:
             cmd = jnp.zeros_like(xyz).at[:, 0].set(self.command(task["stage"]))
             if self.stable:
@@ -197,7 +202,6 @@ class Task:
             extra.update(waypoint_hit=hit & ~(fall | outside), waypoint_switch=next_index != index,
                          waypoint_error_m=distance)
         else:
-            vx = self.command(stage)
             waited = task["waited"] + (stage == 1)
             if self.challenge:
                 waited = challenges.dwell(jnp, task["waited"], stage == 1, self.wait, data.qvel)
@@ -205,14 +209,22 @@ class Task:
                               jnp.where((stage == 1) & (waited >= self.wait), 2, stage))
             home = (stage == 2) & (jnp.abs(x) <= .08) & (jnp.abs(y) < .22) & (r[:, 0, 0] > .85)
             cross, heading = y, r[:, 0, 0]
-            v = data.qvel[:, :3] if self.stable else jnp.einsum("bji,bj->bi", r, data.qvel[:, :3])
-            motion = jnp.exp(-((v[:, 0] - vx)/.2)**2 - (v[:, 1]/.22)**2)
-            if self.stable:
-                shaping = route.shaping(jnp, vx, y, r[:, 0, 0], data.qvel[:, :3])
+            if self.stair_velocity:
+                motion, shaping, tracking = stair_speed.tracking(jnp, task["velocity_cmd"], r, data.qvel)
+                extra.update(tracking)
+                task = dict(task, stage_tick=jnp.where(stage == task["stage"], task["stage_tick"]+1, 0))
+            else:
+                vx = self.command(task["stage"])
+                v = data.qvel[:, :3] if self.stable else jnp.einsum("bji,bj->bi", r, data.qvel[:, :3])
+                motion = jnp.exp(-((v[:, 0] - vx)/.2)**2 - (v[:, 1]/.22)**2)
+                if self.stable:
+                    shaping = route.shaping(jnp, vx, y, r[:, 0, 0], data.qvel[:, :3])
         success = home & ~(fall | outside)
         term = fall | outside | success
         steps = task["steps"] + 1
         timeout = (steps >= jnp.where(stones, self.limits[1], self.limits[0])) & ~term
+        if self.waypoint:
+            extra.update(waypoint.timeouts(timeout, task["stage"], index, cross))
         sync = (contacts == stance).mean(-1)
         soles = data.site_xpos[:, self.sites]
         floor = (0. if self.challenge == "toys" else

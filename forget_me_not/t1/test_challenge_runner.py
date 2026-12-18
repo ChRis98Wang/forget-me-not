@@ -15,27 +15,47 @@ from .curriculum import CHALLENGES, Curriculum, EpisodeTracker
 class ChallengeTests(unittest.TestCase):
     def test_stair_levels_and_hysteresis(self):
         for terrain in ("stairs", "bridge"):
-            course = Curriculum(challenge=terrain, window=10)
+            course = Curriculum(challenge=terrain, window=100)
             env = {}
-            for level in range(11):
+            for level in range(19):
                 course.apply(env)
                 self.assertEqual((env["terrain"], env["difficulty"]), (terrain, level/10))
-                course.record(10, 8)
+                stats = EpisodeTracker(1, env, course).metrics()
+                self.assertEqual(stats["stair_height_cm"], level + 2)
+                self.assertEqual(stats["promotion_threshold"], .65)
+                course.record(100, 65)
                 self.assertEqual(course.level, level)
                 course = Curriculum(**course.state())
-                course.record(10, 8)
-            self.assertEqual(course.level, 10)
-            course.record(10, 1)
-            self.assertEqual(course.level, 10)
-            course.record(10, 0)
-            self.assertEqual(course.level, 9)
+                course.record(100, 65)
+            self.assertEqual(course.level, 18)
+            course.record(100, 19)
+            self.assertEqual(course.level, 18)
+            course.record(100, 0)
+            self.assertEqual(course.level, 17)
+            with self.assertRaises(ValueError):
+                Curriculum(level=19, challenge=terrain)
 
-    def test_toy_promotion_is_separate_from_clean_wins(self):
+    def test_promotion_requires_consecutive_qualifying_windows(self):
+        for name in CHALLENGES:
+            c = Curriculum(challenge=name, window=100)
+            for n in (65, 64, 65):
+                c.record(100, n)
+            self.assertEqual((c.level, c.streak), (0, 1))
+            c.record(99, 64)
+            self.assertEqual(c.level, 0)
+            c.record(1, 1)
+            self.assertEqual((c.level, c.streak), (1, 0))
+        for name in (None, "toys"):
+            with self.assertRaises(ValueError):
+                Curriculum(challenge=name, level=11)
+
+    def test_toy_promotion_uses_clean_wins_and_preserves_arrival_metrics(self):
         course = Curriculum(challenge="toys", window=20)
         tracker = EpisodeTracker(20, {"terrain": "toys"}, course)
         infos = [dict(stage="back", progress=.8, success=i < 4, arrived=i < 13, gentle=i < 10)
                  for i in range(20)]
-        tracker.step(np.ones(20), np.ones(20, bool), infos)
+        for _ in range(2):
+            tracker.step(np.ones(20), np.ones(20, bool), infos)
         result = tracker.metrics()
         self.assertEqual(result["success_rate"], .20)
         self.assertEqual(result["arrival_rate"], .65)
@@ -43,12 +63,17 @@ class ChallengeTests(unittest.TestCase):
         self.assertEqual(result["last_window_rate"], .20)
         self.assertEqual(result["last_window_arrival_rate"], .65)
         self.assertEqual(result["last_window_gentle_rate"], .50)
+        self.assertEqual((course.level, result["promotion_streak"]), (0, 0))
+        # A stale positive streak saved under the former dual gate must not count.
+        course = Curriculum(**dict(course.state(), streak=1))
+        course.record(20, 13, 19, 15)
         self.assertEqual(course.level, 0)
-        tracker.step(np.ones(20), np.ones(20, bool), infos)
+        course = Curriculum(**course.state())
+        course.record(20, 13, 19, 15)
         self.assertEqual(course.level, 1)
-        course.record(20, 0, 13, 9)
-        course.record(20, 0, 13, 9)
-        self.assertEqual(course.level, 1)  # many arrivals, too few gentle trips
+        for _ in range(2):
+            course.record(20, 0, 13, 9)
+        self.assertEqual(course.level, 1)  # Low clean rate alone does not demote.
         course.record(20, 0, 3, 0)
         course.record(20, 0, 3, 0)
         self.assertEqual(course.level, 0)

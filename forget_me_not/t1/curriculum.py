@@ -3,7 +3,9 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
-from .challenges import TASKS as CHALLENGES
+from .challenges import MAX_STAIR_LEVEL, STAIRS, TASKS as CHALLENGES
+
+CHALLENGE_PROMOTION = .65
 
 # Stone curriculum only. Challenge levels use difficulty = level / 10.
 DIFFICULTIES = (None, 0., .10, .20, .30, .40, .55, .70, .80, .90, 1.)
@@ -25,13 +27,21 @@ class Curriculum:
     last_arrival_rate: float | None = None
     last_gentle_rate: float | None = None
 
+    @property
+    def max_level(self):
+        return MAX_STAIR_LEVEL if self.challenge in STAIRS else len(DIFFICULTIES) - 1
+
     def __post_init__(self):
-        if not 0 <= self.level < len(DIFFICULTIES) or self.window < 1:
+        if not 0 <= self.level <= self.max_level or self.window < 1:
             raise ValueError("Expected a valid starting level and positive episode window")
         if self.challenge is not None:
             if self.challenge not in CHALLENGES:
                 raise ValueError(f"Unknown challenge {self.challenge}")
             self.stable = True
+            # Older toy checkpoints could be promoted on arrivals alone.
+            # Only retain a qualifying strict-success window on resume.
+            if self.streak > 0 and (self.last_rate is None or self.last_rate < CHALLENGE_PROMOTION):
+                self.streak = 0
 
     def apply(self, config):
         if self.challenge:
@@ -53,21 +63,21 @@ class Curriculum:
         self.last_rate = self.wins / self.attempts
         change = int(self.last_rate >= .65) - int(self.last_rate < .20)
         if self.stable:
-            up = .90 if self.level == 0 and self.challenge is None else .80
-            direction = int(self.last_rate >= up) - int(self.last_rate < .20)
+            up = CHALLENGE_PROMOTION if self.challenge else (.90 if self.level == 0 else .80)
+            demotion_rate = self.last_rate
             if self.challenge == "toys":
-                # Clean trips remain the strict success metric. Advancement
-                # additionally credits trips with few, low-force contacts.
+                # Use zero-contact wins for promotion. Retain arrival-based
+                # demotion to distinguish blocked trips from imperfect trips.
                 self.last_arrival_rate = self.arrivals / self.attempts
                 self.last_gentle_rate = self.gentle_arrivals / self.attempts
-                promote = self.last_arrival_rate >= .65 and self.last_gentle_rate >= .50
-                direction = int(promote) - int(self.last_arrival_rate < .20)
+                demotion_rate = self.last_arrival_rate
                 self.arrivals = self.gentle_arrivals = 0
+            direction = int(self.last_rate >= up) - int(demotion_rate < .20)
             self.streak = self.streak + direction if direction*self.streak > 0 else direction
             change = direction if abs(self.streak) >= 2 else 0
             if change:
                 self.streak = 0
-        target = max(0, min(len(DIFFICULTIES) - 1, self.level + change))
+        target = max(0, min(self.max_level, self.level + change))
         if target != self.level:
             self.generation += 1
             self.level = target
@@ -129,6 +139,10 @@ class EpisodeTracker:
             result.update(level=c.level, window_episodes=c.attempts, window_wins=c.wins)
             if c.last_rate is not None:
                 result["last_window_rate"] = c.last_rate
+            if c.challenge:
+                result.update(promotion_threshold=CHALLENGE_PROMOTION, promotion_streak=max(c.streak, 0))
+            if c.challenge in STAIRS:
+                result["stair_height_cm"] = 2 + c.level
             if c.challenge == "toys":
                 result.update(window_arrivals=c.arrivals, window_gentle=c.gentle_arrivals)
                 if c.last_arrival_rate is not None:

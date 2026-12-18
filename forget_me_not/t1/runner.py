@@ -2,6 +2,7 @@
 import argparse
 from contextlib import contextmanager, ExitStack
 import json
+from math import gcd
 import os
 from pathlib import Path
 import signal
@@ -11,6 +12,7 @@ import time
 import torch
 
 from . import depth, domain, vision_dr
+from .challenges import MAX_STAIR_DIFFICULTY, MAX_STAIR_LEVEL, STAIRS
 from .curriculum import CHALLENGES, Curriculum
 from .doctor import resolve_device
 from .env import T1Env
@@ -29,6 +31,8 @@ def parser(server):
                       help="Policy input. Inherits the checkpoint mode, otherwise velocity")
     mode.add_argument("--waypoint", dest="command_mode", action="store_const", const="waypoint",
                       help="Use five-point route commands and stable training")
+    p.add_argument("--stair-velocity", action="store_true",
+                   help="Direct velocity commands on --challenge bridge or stairs (no waypoints)")
     p.add_argument("--device", default="cuda" if server else "cpu", help="cuda, cuda:N, cpu or auto")
     p.add_argument("--replay", choices=("packed", "serial"),
                    help="Batched causal camera-frame replay or the original tick-by-tick update")
@@ -39,7 +43,8 @@ def parser(server):
     p.add_argument("--steps", type=int, help="Control ticks per rollout")
     count = p.add_mutually_exclusive_group()
     count.add_argument("--iterations", type=int, help="Additional updates (train default 10)")
-    count.add_argument("--until", type=int, help="Stop at this total update count (server default 10000)")
+    count.add_argument("--until", type=int,
+                       help="Total updates (server default 50000 for direct stair velocity, 10000 otherwise)")
     p.add_argument("--epochs", type=int)
     p.add_argument("--minibatches", type=int, help="Optimizer steps per epoch, must divide num-envs (default 1)")
     p.add_argument("--stable", action="store_true", help="Random starts, route feedback and stable curriculum")
@@ -48,17 +53,20 @@ def parser(server):
     p.add_argument("--lr", type=float)
     p.add_argument("--seed", type=int)
     course = p.add_mutually_exclusive_group()
-    course.add_argument("--challenge", choices=CHALLENGES, help="Stable 11-level curriculum on one terrain")
+    course.add_argument("--challenge", choices=CHALLENGES, help="Stable curriculum on one terrain")
     course.add_argument("--terrain", choices=("flat", "stones", *CHALLENGES), help="Fixed terrain, disables curriculum")
-    p.add_argument("--difficulty", type=float, help="Fixed terrain difficulty 0..1")
+    p.add_argument("--difficulty", type=float,
+                   help=f"Fixed terrain difficulty 0..{MAX_STAIR_DIFFICULTY} for stairs/bridge, 0..1 otherwise")
     p.add_argument("--curriculum", action=argparse.BooleanOptionalAction, default=None)
-    p.add_argument("--start-level", type=int, help="New curriculum level 0 to 10")
+    p.add_argument("--start-level", type=int,
+                   help=f"Initial curriculum level 0..{MAX_STAIR_LEVEL} for stairs/bridge, 0..10 otherwise")
     p.add_argument("--window", type=int, help="Minimum completed episodes per curriculum decision")
     p.add_argument("--approach-m", type=float, help="Extra runway before stones")
     p.add_argument("--wait-s", type=float)
     p.add_argument("--frequency", type=float)
     p.add_argument("--duty", type=float)
-    p.add_argument("--speed", type=float)
+    p.add_argument("--speed", type=float,
+                   help="Nominal forward speed in m/s (direct stairs 0.10..0.35, default 0.20)")
     p.add_argument("--dr-preset", choices=domain.PRESETS,
                    help="Physics and feedback randomization. Defaults to the checkpoint preset or off")
     p.add_argument("--vision-dr", choices=vision_dr.PRESETS,
@@ -81,6 +89,18 @@ def configure(args, ckpt, server):
         ckpt = dict(profile=ckpt["profile"], env=ckpt["env"])
     saved = ckpt.get("curriculum")
     saved_env = ckpt.get("env", {})
+    if ckpt and args.init_from is None:
+        direct = saved_env.get("stair_velocity", False)
+        if args.stair_velocity and not direct:
+            raise ValueError("Use --init-from to transfer a velocity checkpoint into a new stair-velocity run")
+        args.stair_velocity = direct
+    if args.stair_velocity:
+        if args.command_mode == "waypoint" or saved_env.get("command_mode") == "waypoint":
+            raise ValueError("Direct stair velocity requires a velocity policy, not a waypoint policy")
+        args.command_mode = "velocity"
+        if not ckpt or args.init_from is not None:
+            args.dr_preset = args.dr_preset or "deploy"
+            args.vision_dr = args.vision_dr or "v25"
     # Repeating a training command must never override the saved vision preset.
     if args.vision_dr is None and (not ckpt or args.init_from is not None) and args.dr_preset is not None:
         args.vision_dr = "off" if args.dr_preset == "off" else "deploy"
@@ -108,6 +128,8 @@ def configure(args, ckpt, server):
         elif args.terrain and args.terrain != previous_terrain and (
                 args.terrain in CHALLENGES or previous_terrain in CHALLENGES):
             raise ValueError("Terrain mismatch. Use --init-from with a new output directory")
+    if args.stair_velocity and args.challenge not in STAIRS:
+        raise ValueError("--stair-velocity requires --challenge bridge or stairs")
     if args.challenge:
         if args.curriculum is False or args.difficulty is not None:
             raise ValueError("Use --terrain for fixed difficulty, or --challenge for a curriculum")
@@ -142,7 +164,7 @@ def configure(args, ckpt, server):
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         args.workers = min(max(cpu_count - 1, 0), 8, args.num_envs) if server else 0
     if args.iterations is None and args.until is None:
-        args.until = 10000 if server else start + 10
+        args.until = (50000 if args.stair_velocity else 10000) if server else start + 10
     end = start + args.iterations if args.iterations is not None else args.until
     if min(args.num_envs, args.epochs, args.threads, args.batch_envs, args.save_every, end) < 1 or args.steps < 5:
         raise ValueError("Use positive counts and at least 5 steps per rollout")
@@ -158,6 +180,12 @@ def configure(args, ckpt, server):
     env = dict(terrain="flat", wait_s=1., frequency=1.65, duty=.60, speed=.2, difficulty=1., approach_m=.30)
     fields = tuple(env)
     env.update(saved_env)
+    if args.init_from is not None:
+        # Transfer model weights, not a source task's control mode or stone geometry.
+        env.pop("stair_velocity", None)
+        env.pop("precision_level", None)
+    if args.stair_velocity:
+        env["stair_velocity"] = True
     # Count elapsed control ticks per robot, independent of PPO batch size,
     # curriculum resets and changes to --steps or --num-envs on resume.
     if args.vision_dr == "v25":
@@ -261,6 +289,8 @@ def recover_log(path, start):
 
 
 def run(args, server=False):
+    if args.stair_velocity and args.fresh and args.init_from is not None:
+        raise ValueError("Use --fresh for a random start or --init-from for weight transfer")
     if args.fresh or args.init_from is not None:
         if args.resume:
             raise ValueError("--fresh or --init-from cannot be combined with --resume")
@@ -363,15 +393,30 @@ def run(args, server=False):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    shortcut = argv[0] if argv and argv[0] in CHALLENGES else None
+    shortcut = argv[0] if argv and argv[0] in (*CHALLENGES, "stairs-velocity") else None
     server = shortcut is not None or argv[:1] == ["server"]
     if server or argv[:1] == ["train"]:
         argv.pop(0)
     p = parser(server)
     if shortcut:
         p.set_defaults(out=None)
+    if shortcut == "stairs-velocity":
+        p.prog = "./t1.sh stairs-velocity"
+        p.description = "Direct velocity training. Defaults to bridge, paper, 1024 environments, deploy and V25, 50000 updates."
     args = p.parse_args(argv)
-    if shortcut:
+    if shortcut == "stairs-velocity":
+        if args.terrain or (args.challenge and args.challenge not in STAIRS) or args.command_mode == "waypoint":
+            p.error("Use stairs-velocity with --challenge bridge or stairs and velocity commands")
+        if args.challenge is None and args.resume and args.resume.is_file() and args.out is None:
+            saved = torch.load(args.resume, map_location="meta", weights_only=True)
+            args.challenge = (saved.get("curriculum") or {}).get("challenge")
+            if args.challenge not in STAIRS:
+                p.error("Use --init-from for a source from another course")
+        args.stair_velocity, args.command_mode = True, "velocity"
+        args.out = args.out or Path(f"runs/t1_{args.challenge or 'bridge'}_velocity_1024")
+    elif shortcut:
+        if args.stair_velocity:
+            p.error("Use stairs-velocity or server --stair-velocity instead")
         if args.terrain or args.challenge or args.fresh:
             p.error("Use server for --fresh, --terrain or explicit --challenge")
         args.challenge = shortcut
@@ -385,11 +430,18 @@ def main(argv=None):
     try:
         with locked_run(args.out):
             if shortcut and not args.resume and not (args.out/"latest.pt").exists():
-                # Never silently start a challenge from random weights. On
-                # resume let configure() inherit the run's actual settings.
-                args.init_from = args.init_from or Path("runs/t1_stable_1024/latest.pt")
+                # Legacy shortcuts transfer from stones. Direct velocity starts from
+                # scratch unless a checkpoint was requested explicitly.
+                if shortcut != "stairs-velocity":
+                    args.init_from = args.init_from or Path("runs/t1_stable_1024/latest.pt")
+                else:
+                    args.challenge = args.challenge or "bridge"
+                    if not args.init_from:
+                        args.profile = args.profile or "paper"
+                    if args.minibatches is None and args.num_envs is not None:
+                        args.minibatches = gcd(8, args.num_envs)
                 for key, default in dict(num_envs=1024, steps=64, epochs=3, batch_envs=32,
-                                         minibatches=8, replay="packed", lr=2.e-5).items():
+                                         minibatches=8, replay="packed", lr=2.e-5 if args.init_from else 3.e-5).items():
                     if getattr(args, key) is None:
                         setattr(args, key, default)
             run(args, server)
