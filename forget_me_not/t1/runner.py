@@ -10,7 +10,7 @@ import time
 
 import torch
 
-from . import depth
+from . import depth, domain, vision_dr
 from .curriculum import CHALLENGES, Curriculum
 from .doctor import resolve_device
 from .env import T1Env
@@ -54,6 +54,10 @@ def parser(server):
     p.add_argument("--frequency", type=float)
     p.add_argument("--duty", type=float)
     p.add_argument("--speed", type=float)
+    p.add_argument("--dr-preset", choices=domain.PRESETS,
+                   help="Physics and feedback randomization. Defaults to the checkpoint preset or off")
+    p.add_argument("--vision-dr", choices=vision_dr.PRESETS,
+                   help="Depth randomization. A new run with --dr-preset deploy or wbc defaults to deploy")
     depth.add_camera_args(p)
     p.add_argument("--out", type=Path, default=Path("runs/t1_server" if server else "runs/t1"))
     source = p.add_mutually_exclusive_group()
@@ -71,6 +75,18 @@ def configure(args, ckpt, server):
         # Keep camera, gait and architecture, never the source course or optimizer settings.
         ckpt = dict(profile=ckpt["profile"], env=ckpt["env"])
     saved = ckpt.get("curriculum")
+    saved_env = ckpt.get("env", {})
+    # Repeating a training command must never override the saved vision preset.
+    if args.vision_dr is None and (not ckpt or args.init_from is not None) and args.dr_preset is not None:
+        args.vision_dr = "off" if args.dr_preset == "off" else "deploy"
+    for key in ("dr_preset", "vision_dr"):
+        previous = saved_env.get(key, "off")
+        requested = getattr(args, key)
+        if requested is None:
+            setattr(args, key, previous)
+        elif ckpt and args.init_from is None and requested != previous:
+            option = "--" + key.replace("_", "-")
+            raise ValueError(f"{option} differs from checkpoint ({previous}). Use --init-from in a new directory")
     if ckpt and args.init_from is None:
         previous_challenge = (saved or {}).get("challenge")
         previous_terrain = ckpt.get("env", {}).get("terrain")
@@ -132,7 +148,8 @@ def configure(args, ckpt, server):
 
     env = dict(terrain="flat", wait_s=1., frequency=1.65, duty=.60, speed=.2, difficulty=1., approach_m=.30)
     fields = tuple(env)
-    env.update(ckpt.get("env", {}))
+    env.update(saved_env)
+    env.update(dr_preset=args.dr_preset, vision_dr=args.vision_dr)
     if args.stable:
         env["stable"] = True
     if server and not ckpt:
@@ -258,7 +275,9 @@ def run(args, server=False):
     samples = ckpt.get("total_samples", 0) if args.resume else 0
     del ckpt
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
-    cfg = dict(vars(args), env=env, start=start, end=end, torch=str(torch.__version__),
+    randomization = dict(domain_randomization=domain.describe(args.dr_preset),
+                         vision_randomization=vision_dr.describe(args.vision_dr))
+    cfg = dict(vars(args), env=env, start=start, end=end, torch=str(torch.__version__), **randomization,
                course=course.state() if course else None)
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)
     (args.out / f"config_{start}.json").write_text(json.dumps(cfg, default=str, indent=2) + "\n")
@@ -305,7 +324,7 @@ def run(args, server=False):
             if archive or iteration % args.save_every == 0 or iteration == end or stopping:
                 state = dict(iteration=iteration, profile=model.profile, training=training, env=env,
                              total_samples=samples, curriculum=course.state() if course else None,
-                             model=model.state_dict(), optimizer=optimizer.state_dict())
+                             model=model.state_dict(), optimizer=optimizer.state_dict(), **randomization)
                 save(latest, state)
                 if archive:
                     save(args.out / f"update_{iteration:07d}.pt", state)

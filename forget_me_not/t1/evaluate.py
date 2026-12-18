@@ -18,7 +18,7 @@ import time
 import numpy as np
 import torch
 
-from . import challenges, depth
+from . import challenges, depth, domain, vision_dr
 from .env import T1Env
 from .gait import DT
 
@@ -150,6 +150,10 @@ def main(argv=None):
     parser.add_argument("--approach-m", type=float, help="Extra runway before the course in metres")
     parser.add_argument("--difficulty", type=float, help="Override non-flat terrain difficulty 0..1")
     parser.add_argument("--wait-s", type=float, help="default: checkpoint setting or 1 s")
+    parser.add_argument("--dr-preset", choices=domain.PRESETS,
+                        help="Override checkpoint physics and feedback randomization (default off for reference)")
+    parser.add_argument("--vision-dr", choices=vision_dr.PRESETS,
+                        help="Override checkpoint depth randomization independently of --dr-preset")
     depth.add_camera_args(parser)
     camera = parser.add_mutually_exclusive_group()
     camera.add_argument("--occlude-return", action="store_true", help="10 Hz constant far depth on return")
@@ -175,6 +179,8 @@ def main(argv=None):
         config.update(ckpt["env"])
         model = T1Policy(profile=ckpt["profile"]).eval()
         model.load_state_dict(ckpt["model"])
+    for key in ("dr_preset", "vision_dr"):
+        config[key] = getattr(args, key) or config.get(key, "off")
     if args.terrain is not None:
         config["terrain"] = args.terrain
     if args.difficulty is not None:
@@ -200,11 +206,19 @@ def main(argv=None):
                    occlude_return=args.occlude_return, viewer=args.viewer)
     rows = []
     for seed in range(args.seed, args.seed + args.episodes):
-        result = episode(T1Env(seed=seed, **config), model, **options)
+        env = T1Env(seed=seed, **config)
+        result = episode(env, model, **options)
+        # Keep the actual draws with each outcome for paired replay and diagnosis.
+        if env.dr is not None:
+            result["dr_sample"] = {k: v[0].tolist() for k, v in env.dr_state.items()}
+        if env.visual is not None:
+            result["vision_sample"] = {k: v[0].tolist() for k, v in env.visual_state.items()}
         rows.append({"seed": seed, **result})
     report = {
         "controller": str(args.checkpoint) if args.checkpoint else "reference",
-        "env": config, **options, "summary": summarize(rows), "episodes": rows,
+        "env": config, "domain_randomization": domain.describe(config["dr_preset"]),
+        "vision_randomization": vision_dr.describe(config["vision_dr"]),
+        **options, "summary": summarize(rows), "episodes": rows,
     }
     text = json.dumps(report, indent=2, allow_nan=False)
     if args.output:

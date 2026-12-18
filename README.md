@@ -13,6 +13,8 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 已有踏石权重可用 `./t1.sh toys` 训练玩具往返、`./t1.sh stairs` 训练登顶和倒退下楼、`./t1.sh bridge` 训练上下楼往返。三种任务独立保存，详见[迁移与评测](T1.md#楼梯和玩具往返)。
 
+要同时增强物理和前向 ToF，可用 `./t1.sh toys --dr-preset deploy --vision-dr strong --out runs/t1_toys_dr`。楼梯和踏石任务也支持相同参数。旧断点保留原设置。详见[随机化范围和对照评测](T1.md#t1-物理与视觉随机化)。
+
 T1 使用独立的 MJX-Warp + PyTorch 入口。Linux 单卡训练从平地开始，按往返成功率逐级增加踏石难度。默认使用前向 ToF 窗口估算外参、10 Hz 深度、50 Hz 动作和 1.65 Hz 对角步态时钟。无需子模块、数据集或预训练权重。
 
 ```bash

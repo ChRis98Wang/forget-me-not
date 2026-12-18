@@ -5,7 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from . import challenges, depth, gait, route
+from . import challenges, depth, gait, route, vision_dr
 from .env import _BASE_TURN, _CAMERA_STEPS, _GRID, _PIT, _RADII
 
 
@@ -35,9 +35,15 @@ def ground(xy, layout, stones, challenge=None):
     return jnp.where(stones[:, None], height, 0.)
 
 
-def camera(xyz, rotation, layout, stones, mount, rays, challenge=None):
+def camera(xyz, rotation, layout, stones, mount, rays, challenge=None, pitch_delta=None):
     """First ray hit on plane or any box, in optical Z metres (unnormalized rays)."""
-    origin = xyz + jnp.einsum("bij,j->bi", rotation, mount)
+    origin = xyz + jnp.einsum("bij,bj->bi", rotation, jnp.broadcast_to(mount, xyz.shape))
+    if pitch_delta is not None:
+        # Rotate the optical axes about body Y without rotating the mount.
+        a = jnp.deg2rad(pitch_delta)[:, None]
+        c, s = jnp.cos(a), jnp.sin(a)
+        x, y, z = rotation[:, :, 0], rotation[:, :, 1], rotation[:, :, 2]
+        rotation = jnp.stack((c*x - s*z, y, s*x + c*z), -1)
     direction = jnp.einsum("bij,pj->bpi", rotation, rays)
     dz = direction[..., 2]
     plane = jnp.where(stones, _PIT, 0.)
@@ -109,7 +115,7 @@ class Task:
         if self.challenge:
             self.limits[:] = spec.max_steps
         self.stable = spec.stable
-        self.mount = spec.mount
+        self.mount, self.pitch = spec.mount, spec.pitch_deg
         rays, lengths = depth._rays(spec.pitch_deg)
         self.rays = rays * lengths[:, None]
         joints = m.actuator_trnid[:, 0]
@@ -120,7 +126,7 @@ class Task:
     def command(self, stage):
         return (1 - stage).astype(jnp.float32) * self.speed  # 0 out, 1 wait, 2 return
 
-    def observe(self, data, task):
+    def observe(self, data, task, visual=None):
         r = data.xmat[:, self.base].reshape(-1, 3, 3)
         xyz, v = data.qpos[:, :3], data.qvel
         yaw = jnp.arctan2(r[:, 1, 0], r[:, 0, 0])
@@ -134,7 +140,16 @@ class Task:
                              v[:, self.qd], task["prev"], jnp.sin(phi), jnp.cos(phi)), -1)
         fresh = task["steps"] % _CAMERA_STEPS == 0
         def expose(old):
-            image = camera(xyz, r, layout, stones, _f32(self.mount), _f32(self.rays), self.challenge)
+            mount, pitch, origin, rotation = _f32(self.mount), None, xyz, r
+            if visual is not None:
+                # Reconstruct only at the 10 Hz exposure. All T1 obstacles are static.
+                pose = task["camera_poses"][jnp.arange(xyz.shape[0]), visual["latency"]]
+                origin, rotation = pose[:, :3], pose[:, 3:].reshape(-1, 3, 3)
+                mount = mount + visual["mount"]
+                pitch = jnp.clip(self.pitch + visual["pitch"], -90., 90.) - self.pitch
+            image = camera(origin, rotation, layout, stones, mount, _f32(self.rays), self.challenge, pitch)
+            if visual is not None:
+                image = vision_dr.corrupt(jnp, visual, task["steps"], image, old)
             return jnp.where(fresh[:, None, None], image, old)
         image = jax.lax.cond(fresh.any(), expose, lambda old: old, task["image"])
         cmd = jnp.zeros_like(xyz).at[:, 0].set(self.command(task["stage"]))

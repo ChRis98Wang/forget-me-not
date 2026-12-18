@@ -26,6 +26,7 @@ def _snapshot(cfg):
 
 class _Group:
     def __init__(self, count, cfg, seed, depth):
+        self.seed = seed
         self.envs = [T1Env(seed=seed + i, **cfg) for i in range(count)]
         self.configs = [_snapshot(cfg)] * count
         self.depth = depth
@@ -50,9 +51,14 @@ class _Group:
             if cfg is not None and cfg != self.configs[i]:
                 # Changing curriculum must neither reset other episodes nor
                 # replay the first random layout when returning to a level.
-                old_rng = env.rng
-                env = self.envs[i] = T1Env(**cfg)
-                env.rng = old_rng
+                old = env
+                env = self.envs[i] = T1Env(seed=self.seed + i, **cfg)
+                env.rng = old.rng
+                # Dynamics and depth each have a separate per-lane random stream.
+                if cfg.get("dr_preset", "off") == self.configs[i].get("dr_preset", "off"):
+                    env.dr = old.dr
+                if cfg.get("vision_dr", "off") == self.configs[i].get("vision_dr", "off"):
+                    env.visual = old.visual
                 self.configs[i] = cfg
             obs = env.reset()
             self._store(i, obs)

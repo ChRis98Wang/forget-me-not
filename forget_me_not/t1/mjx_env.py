@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from forget_me_not.environments.jax import foot_force, terrain
-from . import challenges, depth, gait, mjx_task
+from . import challenges, depth, domain, gait, mjx_task, vision_dr
 from .env import _layout, _scene, _PIT
 
 
@@ -59,7 +59,14 @@ class WarpEnv:
                  if self.challenge else _layout(template_rng))
         self.layouts = np.broadcast_to(boxes, (count, *boxes.shape)).astype(np.float32)
         self.stones = np.zeros(count, bool)
-        m = _scene(self.layouts[0], self.challenge)
+        preset, visual = cfg.get("dr_preset", "off"), cfg.get("vision_dr", "off")
+        self.dr = domain.Episodes(count, seed, preset) if preset != "off" else None
+        self.visual = vision_dr.Episodes(count, seed, visual) if visual != "off" else None
+        m = _scene(self.layouts[0], self.challenge, rolling=self.dr is not None)
+        if self.dr:
+            domain.validate(m)
+            # Allocate friction loss constraints before Warp compiles the topology.
+            m.dof_frictionloss[domain.DOF] = .01
         m.opt.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
         m.opt.iterations = 4
         m.opt.ls_iterations = 4
@@ -80,7 +87,8 @@ class WarpEnv:
             self.feet[m.geom("foot_" + leg).id] = k
         self.home = m.key("home").qpos.astype(np.float32)
         self.capacity = count * 96
-        self.njmax = 576
+        self.njmax = 640 if self.dr else 576
+        self.constants = domain.WarpConstants(m, count) if self.dr else None
         self.base = mjx.put_model(m, device=self.device, impl="warp")
         template = mjx.make_data(m, device=self.device, impl="warp",
                                  naconmax=self.capacity, njmax=self.njmax)
@@ -93,6 +101,12 @@ class WarpEnv:
                               waited=jnp.zeros(count, jnp.int32), stage=jnp.zeros(count, jnp.int32),
                               image=jnp.zeros((count, depth.HEIGHT, depth.WIDTH), jnp.float32),
                               stones=jnp.zeros(count, bool), layout=jnp.zeros_like(jnp.asarray(self.layouts)))
+            if self.visual:
+                self.state["camera_poses"] = jnp.zeros((count, vision_dr.MAX_LATENCY + 1, 12), jnp.float32)
+            if self.dr:
+                self.state.update(last_ctrl=jnp.zeros((count, 12), jnp.float32),
+                                  sensor=jnp.zeros((count, 30), jnp.float32),
+                                  delivered=jnp.zeros((count, 30), jnp.float32))
             if self.toys:
                 self.state.update(cooldown=jnp.zeros((count, len(boxes)), jnp.int32),
                                   events=jnp.zeros(count, jnp.int32), total=jnp.zeros(count, jnp.int32),
@@ -107,7 +121,29 @@ class WarpEnv:
                             model, self.base)
         return jax.vmap(fn, in_axes=(axes, 0))(model, data)
 
-    def _reset_batch(self, data, state, mask, layout, stones, starts):
+    def _observe(self, data, state, params, visual, reset_mask=None):
+        if visual is not None:
+            current = jnp.concatenate((data.qpos[:, :3], data.xmat[:, self.task.base].reshape(-1, 9)), -1)
+            poses = state["camera_poses"]
+            if reset_mask is None:
+                poses = jnp.concatenate((current[:, None], poses[:, :-1]), 1)
+            else:
+                poses = jnp.where(reset_mask[:, None, None], current[:, None], poses)
+            state = dict(state, camera_poses=poses)
+        obs = self.task.observe(data, state, visual)
+        if params is not None:
+            proprio, sample = domain.feedback(jnp, params, state["steps"], obs["proprio"], state["sensor"])
+            if reset_mask is not None:
+                # A neighbouring auto-reset must not advance the IMU FIFO twice.
+                sample = jnp.where(reset_mask[:, None], sample, state["sensor"])
+                proprio = proprio.at[:, :30].set(jnp.where(reset_mask[:, None], proprio[:, :30], state["delivered"]))
+            state = dict(state, sensor=sample, delivered=proprio[:, :30])
+            obs["proprio"] = proprio
+        if visual is not None and reset_mask is not None:
+            obs["depth"] = jnp.where(reset_mask[:, None, None], obs["depth"], state["image"])
+        return dict(state, image=obs["depth"]), obs
+
+    def _reset_batch(self, data, state, mask, layout, stones, starts, velocities, params, visual, constants):
         def replace(x, value=0):
             return jnp.where(mask.reshape((-1,) + (1,) * (x.ndim-1)), value, x)
 
@@ -121,15 +157,18 @@ class WarpEnv:
         model = terrain.write_box_model(self.base.replace(**fields), self.tiles, pos, half)
         floor = jnp.where(stones, _PIT, 0.)
         model = model.replace(geom_pos=model.geom_pos.at[:, self.floor, 2].set(floor))
-        data = data.replace(qpos=replace(data.qpos, starts), qvel=replace(data.qvel),
+        if params is not None:
+            model = model.replace(**domain.model_fields(jnp, self.base, params), **constants)
+            state["last_ctrl"] = replace(state["last_ctrl"], mjx_task._f32(gait.HOME))
+        data = data.replace(qpos=replace(data.qpos, starts), qvel=replace(data.qvel, velocities),
                             time=replace(data.time), ctrl=replace(data.ctrl, mjx_task._f32(gait.HOME)),
                             qacc_warmstart=replace(data.qacc_warmstart))
         # Static world positions are initialized only once in Warp.
         data = terrain.write_box_geom_xpos(data, self.tiles, pos)
         data = data.replace(geom_xpos=data.geom_xpos.at[:, self.floor, 2].set(floor))
         data = self._vmap(mjx.forward, model, data)
-        obs = self.task.observe(data, state)
-        return model, data, dict(state, image=obs["depth"]), obs
+        state, obs = self._observe(data, state, params, visual, mask)
+        return model, data, state, obs
 
     def _contact(self, data):
         geom, world, valid, _, forces = foot_force._decode(data, True, self.count)
@@ -157,7 +196,7 @@ class WarpEnv:
             per_toy = jnp.zeros(self.count*slots).at[index].max(mag, mode="drop").reshape(self.count, slots)
         return loads.reshape(self.count, 4), pit > 0, overflow, per_toy
 
-    def _step_batch(self, model, data, state, action):
+    def _step_batch(self, model, data, state, action, params, visual):
         spec = self.task
         bad_action = _bad(action)
         action = jnp.where(bad_action[:, None], 0., action)
@@ -166,6 +205,10 @@ class WarpEnv:
 
         def substep(i, carry):
             d, load, pit, overflow, flags, first, toy = carry
+            if params is not None:
+                issued = jnp.where((i < params["delay"])[:, None], state["last_ctrl"], ctrl)
+                force = domain.wrench(jnp, params, state["steps"] * self.substeps + i)
+                d = d.replace(ctrl=issued, xfrc_applied=d.xfrc_applied.at[:, spec.base].set(force))
             d = self._vmap(mjx.step, model, d)
             dz, hit, full, forces = self._contact(d)
             if self.toys:
@@ -190,12 +233,15 @@ class WarpEnv:
         if self.toys:
             state = dict(state, cooldown=toy[0], events=toy[1], peak=toy[2])
             flags |= 16*~jnp.isfinite(toy[2])
+        if params is not None:
+            state = dict(state, last_ctrl=ctrl)
+            data = data.replace(xfrc_applied=jnp.zeros_like(data.xfrc_applied))
         data = self._vmap(mjx.forward, model, data)
         flags = flags | _physics_flags(data, load)
         old_stage = state["stage"]
         state, metrics, progress = spec.finish(data, state, action, phase, speed, stance, lift,
                                                load / self.substeps > 2., pit)
-        obs = spec.observe(data, state)
+        state, obs = self._observe(data, state, params, visual)
         flags |= 64*~jnp.isfinite(metrics["reward"]) + 128*~jnp.isfinite(progress)
         for bit, key in enumerate(_FAULTS[8:], 8):
             flags |= (1 << bit)*_bad(obs[key])
@@ -212,7 +258,7 @@ class WarpEnv:
                             jnp.broadcast_to(overflow, (self.count,))), -1)
         if self.toys:
             status = jnp.concatenate((status, metrics["arrived"][:, None], metrics["gentle"][:, None]), axis=1)
-        return data, dict(state, image=obs["depth"]), obs, metrics, status
+        return data, state, obs, metrics, status
 
     def reset(self):
         return self.reset_done(np.ones(self.count, bool), self.cfg)
@@ -233,15 +279,23 @@ class WarpEnv:
                 y, yaw = mjx_task.route.spawn(self.rng[i])
                 starts[i, 1] = y
                 starts[i, 3:7] = (np.cos(yaw/2), 0., 0., np.sin(yaw/2))
+        params = self.dr.reset(done) if self.dr else None
+        visual = self.visual.reset(done) if self.visual else None
+        velocities = domain.initial(params, starts) if self.dr else 0.
+        constants = self.constants.reset(done, params) if self.dr else None
         with jax.default_device(self.device):
+            self.params = jax.tree.map(jnp.array, params)
+            self.optics = jax.tree.map(jnp.array, visual)
             self.model, self.data, self.state, obs = self._reset(
-                self.data, self.state, jnp.asarray(done), jnp.array(self.layouts), jnp.array(self.stones), jnp.asarray(starts))
+                self.data, self.state, jnp.asarray(done), jnp.array(self.layouts), jnp.array(self.stones),
+                jnp.asarray(starts), jnp.asarray(velocities), self.params, self.optics, jax.tree.map(jnp.array, constants))
         return _torch(obs)
 
     def step_torch(self, action, tracker):
         with jax.default_device(self.device):
             a = jax.dlpack.from_dlpack(action.contiguous())
-            self.data, self.state, obs, metrics, status = self._advance(self.model, self.data, self.state, a)
+            self.data, self.state, obs, metrics, status = self._advance(
+                self.model, self.data, self.state, a, self.params, self.optics)
         done, timeout, fresh, reward, reverse, progress, wins, codes, first, stage, overflow, *toy_stats = np.asarray(status).T
         if overflow.any():
             raise RuntimeError("MJX-Warp contact or constraint buffer overflow")
@@ -270,4 +324,4 @@ class WarpEnv:
         return _torch(obs), _torch(metrics), done, timeout.astype(bool), np.flatnonzero(fresh.astype(bool) | done)
 
     def close(self):
-        self.model = self.state = self.data = None
+        self.model = self.state = self.data = self.params = self.optics = self.constants = None

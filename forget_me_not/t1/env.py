@@ -5,12 +5,13 @@ and pose supervision come from MuJoCo; the deployable input is restricted to
 proprio, command, depth and fresh. No auto-reset.
 """
 import math
+from collections import deque
 from xml.etree import ElementTree as ET
 
 import mujoco
 import numpy as np
 
-from . import challenges, depth, gait, route
+from . import challenges, depth, domain, gait, route, vision_dr as vision
 
 _CAMERA_STEPS = 5
 _PIT = -0.24
@@ -41,8 +42,11 @@ def _layout(rng, difficulty=1., approach_m=.30):
     return boxes
 
 
-def _scene(boxes, challenge=None):
+def _scene(boxes, challenge=None, rolling=False):
     root = ET.parse(gait.MJCF)
+    if rolling:
+        # MuJoCo only allocates rolling friction constraints at condim=6.
+        root.find("default/geom").set("condim", "6")
     world = root.find("worldbody")
     for geom in world.iter("geom"):
         geom.set("group", "1")
@@ -70,7 +74,8 @@ class T1Env:
     """
 
     def __init__(self, terrain="flat", seed=0, wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2,
-                 difficulty=1.0, approach_m=.30, camera="legacy", mount=None, pitch_deg=None, stable=False):
+                 difficulty=1.0, approach_m=.30, camera="legacy", mount=None, pitch_deg=None, stable=False,
+                 dr_preset="off", vision_dr="off"):
         self.stable = stable
         self.challenge = terrain if terrain in challenges.TASKS else None
         if terrain not in ("flat", "stones", *challenges.TASKS):
@@ -85,6 +90,8 @@ class T1Env:
             raise ValueError("Expected approach_m in [0,0.6]")
         self.camera = camera
         self.mount, self.pitch_deg = depth.camera_pose(camera, mount, pitch_deg)
+        self.dr = None if dr_preset == "off" else domain.Episodes(1, seed, dr_preset)
+        self.visual = None if vision_dr == "off" else vision.Episodes(1, seed, vision_dr)
         self.approach_m = approach_m if terrain != "flat" else 0.
         self.turn = _BASE_TURN + self.approach_m
         if self.challenge:
@@ -101,7 +108,7 @@ class T1Env:
         self.boxes = _layout(self.rng, self.difficulty, self.approach_m) if self.terrain == "stones" else np.empty((0, 5))
         if self.challenge:
             self.boxes = challenges.layout(self.challenge, self.rng, self.difficulty, self.approach_m)
-        self.model = model = _scene(self.boxes, self.challenge)
+        self.model = model = _scene(self.boxes, self.challenge, rolling=self.dr is not None)
         self._toys = ({model.geom(f"tile_{i}").id: i for i in range(len(self.boxes))}
                       if self.terrain == "toys" else {})
         self.data = mujoco.MjData(model)
@@ -117,9 +124,18 @@ class T1Env:
         self._floor = model.geom("floor").id
 
     def reset(self):
-        if self.model is None or self.terrain != "flat":
+        # Randomized models must start from the nominal MJCF every episode.
+        if self.model is None or self.terrain != "flat" or self.dr is not None:
             self._build()
-        mujoco.mj_resetDataKeyframe(self.model, self.data, self.model.key("home").id)
+        if self.dr is None:
+            mujoco.mj_resetDataKeyframe(self.model, self.data, self.model.key("home").id)
+        else:
+            self.dr_state = self.dr.reset(np.ones(1, bool))
+            domain.apply_native(self.model, self.data, self.dr_state)
+            self._last_ctrl = gait.HOME.copy()
+            self._previous_sensor = None
+        if self.visual is not None:
+            self.visual_state = self.visual.reset(np.ones(1, bool))
         if self.stable:
             y, yaw = route.spawn(self.rng)
             self.data.qpos[1] = y
@@ -152,10 +168,33 @@ class T1Env:
         c, s = math.cos(yaw), math.sin(yaw)
         xy = _GRID @ [[c, s], [-s, c]] + d.qpos[:2]
         fresh = self.steps % _CAMERA_STEPS == 0
+        if self.visual is not None:
+            pose = (d.xpos[self._base].copy(), r.copy())
+            if self.steps == 0:
+                length = vision.MAX_LATENCY + 1
+                self._poses = deque([pose] * length, maxlen=length)
+            else:
+                self._poses.appendleft(pose)
         if fresh:
-            self._depth = depth.render(self.model, d, mount=self.mount, pitch_deg=self.pitch_deg)
+            mount, pitch = self.mount, self.pitch_deg
+            capture = None
+            if self.visual is not None:
+                mount = mount + self.visual_state["mount"][0]
+                pitch = np.clip(pitch + self.visual_state["pitch"][0], -90., 90.)
+                capture = self._poses[int(self.visual_state["latency"][0])]
+            frame = depth.render(self.model, d, mount=mount, pitch_deg=pitch, pose=capture)
+            if self.visual is not None:
+                previous = self._depth if self.steps else frame
+                frame = vision.corrupt(np, self.visual_state, np.array([self.steps], np.int32),
+                                       frame[None], previous[None])[0]
+            self._depth = frame
+        proprio = gait.proprio(d.qvel[3:6], -r[2], d.qpos[self._q], d.qvel[self._qd], self.prev, self.state)
+        if self.dr is not None:
+            noisy, self._previous_sensor = domain.feedback(
+                np, self.dr_state, np.array([self.steps], np.int32), proprio[None], self._previous_sensor)
+            proprio = noisy[0]
         return dict(
-            proprio=gait.proprio(d.qvel[3:6], -r[2], d.qpos[self._q], d.qvel[self._qd], self.prev, self.state),
+            proprio=proprio,
             command=(route.command(np, self.vx, d.qpos[1], yaw).astype(np.float32)
                      if self.stable else np.array([self.vx, 0, 0], dtype=np.float32)),
             depth=self._depth.copy(),
@@ -165,7 +204,7 @@ class T1Env:
             velocity=(r.T @ d.qvel[:3]).astype(np.float32),
         )
 
-    def _physics(self):
+    def _physics(self, issued):
         """Average solver contact loads over all physical substeps, in world Z."""
         d, m = self.data, self.model
         loads = np.zeros(4)
@@ -174,7 +213,16 @@ class T1Env:
         self.tick_events = 0
         self.tick_peak = 0.
         toy_forces = np.zeros(len(self._toys))
-        for _ in range(self.substeps):
+        if self.dr is None:
+            d.ctrl[:] = issued
+        else:
+            delay = int(self.dr_state["delay"][0])
+            ticks = self.steps * self.substeps + np.arange(self.substeps, dtype=np.int32)
+            pushes = domain.wrench(np, self.dr_state, ticks)
+        for substep in range(self.substeps):
+            if self.dr is not None:
+                d.ctrl[:] = self._last_ctrl if substep < delay else issued
+                d.xfrc_applied[self._base] = pushes[substep]
             mujoco.mj_step(m, d)
             toy_forces.fill(0.)
             for i in range(d.ncon):
@@ -199,6 +247,9 @@ class T1Env:
                 self.toy_cooldown, events = challenges.contact_events(np, self.toy_cooldown, toy_forces, self.substeps)
                 self.tick_events += int(events)
                 self.tick_peak = max(self.tick_peak, float(toy_forces.max()))
+        if self.dr is not None:
+            self._last_ctrl = issued
+            d.xfrc_applied[self._base] = 0.
         self.toy_count += self.tick_events
         self.toy_peak = max(self.toy_peak, self.tick_peak)
         mujoco.mj_forward(m, d)
@@ -211,8 +262,8 @@ class T1Env:
         d = self.data
         vx = self.vx
         self.state = gait.advance(self.state, vx, self.frequency)
-        d.ctrl[:] = gait.targets(self.state, a, self.frequency, self.duty)
-        contacts, pit = self._physics()
+        issued = gait.targets(self.state, a, self.frequency, self.duty)
+        contacts, pit = self._physics(issued)
         self.steps += 1
         x, y, z = d.qpos[:3]
         R = d.xmat[self._base].reshape(3, 3)

@@ -81,17 +81,19 @@ def _rays(pitch_deg):
     return rays / lengths[:, None], lengths
 
 
-def render(model, data, *, pitch_deg=PITCH_DEG, mount=MOUNT):
+def render(model, data, *, pitch_deg=PITCH_DEG, mount=MOUNT, pose=None):
     """Raycast visible terrain after mj_forward; robot geoms belong to group 1.
 
     The first surface hit in group 0 occludes all surfaces behind it. Keep
     the full BASELINK rotation, including pitch and roll at exposure time.
+    For delayed captures on static terrain, pose is the historical BASELINK
+    (position, rotation matrix) in world coordinates.
     """
     import mujoco  # Keep preprocessing and online inference independent of the simulator.
 
     base = data.body("BASELINK")
-    rotation = base.xmat.reshape(3, 3)
-    origin = base.xpos + rotation @ mount
+    xyz, rotation = (base.xpos, base.xmat.reshape(3, 3)) if pose is None else pose
+    origin = xyz + rotation @ mount
     directions, lengths = _rays(pitch_deg)
     n = len(directions)
     distance = np.empty(n)
