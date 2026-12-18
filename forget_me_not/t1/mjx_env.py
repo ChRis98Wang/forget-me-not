@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from forget_me_not.environments.jax import foot_force, terrain
-from . import depth, gait, mjx_task
+from . import challenges, depth, gait, mjx_task
 from .env import _layout, _scene, _PIT
 
 
@@ -53,9 +53,13 @@ class WarpEnv:
         self.count, self.cfg = count, dict(cfg)
         self.rng = [np.random.default_rng(seed + i) for i in range(count)]
         # Keep one topology even when the curriculum mixes old and new levels.
-        self.layouts = np.broadcast_to(_layout(np.random.default_rng(0)), (count, 12, 5)).astype(np.float32)
+        self.challenge = cfg["terrain"] if cfg["terrain"] in challenges.TASKS else None
+        template_rng = np.random.default_rng(0)
+        boxes = (challenges.layout(self.challenge, template_rng, 1., cfg.get("approach_m", .30))
+                 if self.challenge else _layout(template_rng))
+        self.layouts = np.broadcast_to(boxes, (count, *boxes.shape)).astype(np.float32)
         self.stones = np.zeros(count, bool)
-        m = _scene(self.layouts[0])
+        m = _scene(self.layouts[0], self.challenge)
         m.opt.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
         m.opt.iterations = 4
         m.opt.ls_iterations = 4
@@ -64,9 +68,13 @@ class WarpEnv:
         self.substeps = round(gait.DT / m.opt.timestep)
         if not np.isclose(gait.DT, self.substeps * m.opt.timestep):
             raise ValueError("The simulation step must divide the policy period")
-        self.tiles = np.array([m.geom(f"tile_{i}").id for i in range(12)])
+        self.tiles = np.array([m.geom(f"tile_{i}").id for i in range(len(boxes))])
         self.floor = m.geom("floor").id
         self.world = m.geom_bodyid == 0
+        self.toys = self.challenge == "toys"
+        if self.toys:
+            self.toy_id = np.full(m.ngeom, -1, np.int32)
+            self.toy_id[self.tiles] = np.arange(len(boxes))
         self.feet = np.full(m.ngeom, -1, np.int32)
         for k, leg in enumerate(gait.LEGS):
             self.feet[m.geom("foot_" + leg).id] = k
@@ -84,7 +92,11 @@ class WarpEnv:
                               prev=jnp.zeros((count, 12), jnp.float32), steps=jnp.zeros(count, jnp.int32),
                               waited=jnp.zeros(count, jnp.int32), stage=jnp.zeros(count, jnp.int32),
                               image=jnp.zeros((count, depth.HEIGHT, depth.WIDTH), jnp.float32),
-                              stones=jnp.zeros(count, bool), layout=jnp.zeros((count, 12, 5), jnp.float32))
+                              stones=jnp.zeros(count, bool), layout=jnp.zeros_like(jnp.asarray(self.layouts)))
+            if self.toys:
+                self.state.update(cooldown=jnp.zeros((count, len(boxes)), jnp.int32),
+                                  events=jnp.zeros(count, jnp.int32), total=jnp.zeros(count, jnp.int32),
+                                  peak=jnp.zeros(count, jnp.float32), worst=jnp.zeros(count, jnp.float32))
         self.fault_log = None
         self.iteration = self.tick = self.faults = 0
         self._reset = jax.jit(self._reset_batch)
@@ -100,7 +112,7 @@ class WarpEnv:
             return jnp.where(mask.reshape((-1,) + (1,) * (x.ndim-1)), value, x)
 
         state = dict(jax.tree.map(replace, state), layout=layout, stones=stones)
-        pos, half = mjx_task.terrain_boxes(layout, stones)
+        pos, half = mjx_task.terrain_boxes(layout, stones, self.challenge)
         # Explicitly introduce the world axis, including when nworld == ngeom.
         fields = {}
         for name in ("geom_size", "geom_pos", "geom_aabb", "geom_rbound"):
@@ -134,7 +146,16 @@ class WarpEnv:
         hit = valid & ((a == self.floor) | (b == self.floor)) & (impl.contact__dist <= 0)
         pit = jnp.zeros(self.count, jnp.int32).at[jnp.where(hit, world, self.count)].add(1, mode="drop")
         overflow = (impl.nacon.max() > self.capacity) | (impl.nefc.max() > self.njmax)
-        return loads.reshape(self.count, 4), pit > 0, overflow
+        per_toy = None
+        if self.toys:
+            # Include non-foot limbs, torso and wheel side contacts. Reduce
+            # multiple contact points on each toy by peak 3D force, not sum.
+            toy = jnp.asarray(self.toy_id)[jnp.where(first, a, b)]
+            slots = len(self.tiles)
+            index = jnp.where(valid & (first ^ second) & (toy >= 0), world*slots + toy, self.count*slots)
+            mag = jnp.sqrt(jnp.sum(forces**2, -1))
+            per_toy = jnp.zeros(self.count*slots).at[index].max(mag, mode="drop").reshape(self.count, slots)
+        return loads.reshape(self.count, 4), pit > 0, overflow, per_toy
 
     def _step_batch(self, model, data, state, action):
         spec = self.task
@@ -144,9 +165,13 @@ class WarpEnv:
             state["phase"], state["speed"], spec.command(state["stage"]), action, spec.frequency, spec.duty)
 
         def substep(i, carry):
-            d, load, pit, overflow, flags, first = carry
+            d, load, pit, overflow, flags, first, toy = carry
             d = self._vmap(mjx.step, model, d)
-            dz, hit, full = self._contact(d)
+            dz, hit, full, forces = self._contact(d)
+            if self.toys:
+                cooldown, events, peak = toy
+                cooldown, new = challenges.contact_events(jnp, cooldown, forces, self.substeps)
+                toy = (cooldown, events + new, jnp.maximum(peak, forces.max(-1)))
             code = _physics_flags(d, dz)
             first = jnp.where((flags == 0) & (code != 0), i+1, first)
             flags = flags | code
@@ -156,11 +181,15 @@ class WarpEnv:
             d = d.replace(qpos=jnp.where(failed, self.home, d.qpos),
                           qvel=jnp.where(failed, 0., d.qvel),
                           qacc_warmstart=jnp.where(failed, 0., d.qacc_warmstart))
-            return d, load + dz, pit | hit, overflow | full, flags, first
+            return d, load + dz, pit | hit, overflow | full, flags, first, toy
 
+        toy = (state["cooldown"], jnp.zeros_like(state["events"]), jnp.zeros_like(state["peak"])) if self.toys else None
         initial = (data.replace(ctrl=ctrl), jnp.zeros_like(lift), jnp.zeros(self.count, bool),
-                   jnp.array(False), bad_action.astype(jnp.int32), jnp.zeros(self.count, jnp.int32))
-        data, load, pit, overflow, flags, first = jax.lax.fori_loop(0, self.substeps, substep, initial)
+                   jnp.array(False), bad_action.astype(jnp.int32), jnp.zeros(self.count, jnp.int32), toy)
+        data, load, pit, overflow, flags, first, toy = jax.lax.fori_loop(0, self.substeps, substep, initial)
+        if self.toys:
+            state = dict(state, cooldown=toy[0], events=toy[1], peak=toy[2])
+            flags |= 16*~jnp.isfinite(toy[2])
         data = self._vmap(mjx.forward, model, data)
         flags = flags | _physics_flags(data, load)
         old_stage = state["stage"]
@@ -181,6 +210,8 @@ class WarpEnv:
                             jnp.where(failed, old_stage, state["stage"]) == 2, progress, metrics["success"],
                             flags, first, old_stage,
                             jnp.broadcast_to(overflow, (self.count,))), -1)
+        if self.toys:
+            status = jnp.concatenate((status, metrics["arrived"][:, None], metrics["gentle"][:, None]), axis=1)
         return data, dict(state, image=obs["depth"]), obs, metrics, status
 
     def reset(self):
@@ -188,6 +219,11 @@ class WarpEnv:
 
     def reset_done(self, done, cfg):
         # Match the CPU random stream of each robot. Only draw layouts for new episodes.
+        if self.challenge:
+            if cfg["terrain"] != self.challenge:
+                raise ValueError("Changing MJX terrain family requires a new stream")
+            for i in np.flatnonzero(done):
+                self.layouts[i] = challenges.layout(self.challenge, self.rng[i], cfg.get("difficulty", 1.), self.task.approach)
         self.stones[done] = cfg["terrain"] == "stones"
         for i in np.flatnonzero(done & self.stones):
             self.layouts[i] = _layout(self.rng[i], cfg.get("difficulty", 1.), self.task.approach)
@@ -206,7 +242,7 @@ class WarpEnv:
         with jax.default_device(self.device):
             a = jax.dlpack.from_dlpack(action.contiguous())
             self.data, self.state, obs, metrics, status = self._advance(self.model, self.data, self.state, a)
-        done, timeout, fresh, reward, reverse, progress, wins, codes, first, stage, overflow = np.asarray(status).T
+        done, timeout, fresh, reward, reverse, progress, wins, codes, first, stage, overflow, *toy_stats = np.asarray(status).T
         if overflow.any():
             raise RuntimeError("MJX-Warp contact or constraint buffer overflow")
         invalid = np.flatnonzero(codes)
@@ -215,7 +251,7 @@ class WarpEnv:
             for i in invalid[:8]:
                 fields = [k for bit, k in enumerate(_FAULTS) if int(codes[i]) & (1 << bit)]
                 event = dict(iteration=self.iteration, tick=self.tick, env=int(i),
-                             terrain="stones" if self.stones[i] else "flat",
+                             terrain=self.challenge or ("stones" if self.stones[i] else "flat"),
                              stage=("out", "wait", "back")[int(stage[i])], fields=fields,
                              first_substep=int(first[i]), affected=len(invalid))
                 print("MJX numeric fault", json.dumps(event), file=sys.stderr, flush=True)
@@ -227,9 +263,10 @@ class WarpEnv:
             if self.faults > max(2, self.count // 100):
                 raise FloatingPointError("Too many MJX numeric faults in one rollout")
             # Other rows may need timeout bootstrapping before reset_done.
-            obs = {k: v.at[invalid].set(0) for k, v in obs.items()}
+            obs = {k: v.at[invalid].set(jnp.zeros((), dtype=v.dtype)) for k, v in obs.items()}
         done = done.astype(bool)
-        tracker.step_arrays(reward, done, reverse.astype(bool), progress, wins.astype(bool))
+        tracker.step_arrays(reward, done, reverse.astype(bool), progress, wins.astype(bool),
+                            *(x.astype(bool) for x in toy_stats))
         return _torch(obs), _torch(metrics), done, timeout.astype(bool), np.flatnonzero(fresh.astype(bool) | done)
 
     def close(self):

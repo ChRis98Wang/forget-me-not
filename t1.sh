@@ -25,12 +25,12 @@ case "$command" in
             --num-envs 1024 --steps 64 --batch-envs 32 --minibatches 8 --epochs 3 \
             --replay packed --lr 3e-5 --target-kl 0.015 --window 2048 \
             --out runs/t1_stable_1024 "$@" ;;
-    train|server)
+    train|server|stairs|bridge|toys)
         # Spawned CPU physics workers must not re-import the torch training module.
         exec "$py" -c 'from forget_me_not.t1.runner import main; main()' "$command" "$@" ;;
     eval) exec "$py" -m forget_me_not.t1.evaluate "$@" ;;
     doctor) exec "$py" -m forget_me_not.t1.doctor "$@" ;;
     test) exec "$py" -m unittest discover -s "$root/forget_me_not/t1" -t "$root" -v "$@" ;;
     board) exec "$py" -m tensorboard.main --logdir runs "$@" ;;
-    *) echo "Usage: $0 {install mjx|install cu128|install cpu|doctor|test|stable|server|train|eval|board} [options]. See T1.md." >&2; exit 2 ;;
+    *) echo "Usage: $0 {install mjx|install cu128|install cpu|doctor|test|stable|stairs|bridge|toys|server|train|eval|board} [options]. See T1.md." >&2; exit 2 ;;
 esac

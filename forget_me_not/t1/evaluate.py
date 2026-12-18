@@ -2,6 +2,8 @@
 
     python -m forget_me_not.t1.evaluate --reference --terrain flat --episodes 1
     python -m forget_me_not.t1.evaluate --checkpoint runs/latest.pt --terrain stones --output eval.json
+    python -m forget_me_not.t1.evaluate --checkpoint runs/latest.pt --terrain stairs --difficulty .5
+    python -m forget_me_not.t1.evaluate --checkpoint runs/latest.pt --terrain toys --occlude-return
 
 Re-use the same seeds to compare a policy with and without return ablations.
 The reference controller is the gait clock plus IK with zero residuals.
@@ -16,7 +18,7 @@ import time
 import numpy as np
 import torch
 
-from . import depth
+from . import challenges, depth
 from .env import T1Env
 from .gait import DT
 
@@ -38,6 +40,10 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
     state = model.initial(1) if model is not None else None
     first_reverse = None
     peak_x = float(obs["pose"][0])
+    start_z = peak_z = float(obs["pose"][2])
+    toy_events = toy_back_events = 0
+    toy_peak_n = 0.
+    tops = env.boxes[:, 4]
     gait_match = error = 0.0
     action = np.zeros(12, dtype=np.float32)
     with _viewer(env) if viewer else nullcontext() as window:
@@ -51,7 +57,7 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
                 if clear_return:
                     state = model.initial(1)
             if model is not None:
-                # The actor gets no ground-truth velocity, pose, contacts or terrain heights.
+                # Stable route feedback uses pose to generate the command only.
                 blind = blind_return and first_reverse is not None
                 depth = np.zeros_like(obs["depth"]) if blind else obs["depth"]
                 if occlude_return and first_reverse is not None:
@@ -64,6 +70,10 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
                 action = mean[0].clamp(-1, 1).numpy()
             obs, _, terminated, truncated, info = env.step(action)
             peak_x = max(peak_x, float(obs["pose"][0]))
+            peak_z = max(peak_z, float(obs["pose"][2]))
+            toy_events += int(info["toy_events"])
+            toy_back_events += int(info["toy_back_events"])
+            toy_peak_n = max(toy_peak_n, float(info["toy_peak_n"]))
             gait_match += info["gait_match"]
             # Compare the measured post-action velocity to the command that drove this step.
             error += float(np.linalg.norm(obs["velocity"][:2] - command[:2]))
@@ -78,8 +88,19 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
             raise RuntimeError("Environment did not terminate or truncate at its time limit")
 
     steps = step + 1
+    arrived = bool(terminated and not truncated and info["arrived"])
     return {
         "success": bool(terminated and not truncated and info["success"]),
+        "arrived": arrived,
+        "clean": arrived and toy_events == 0,
+        "gentle": bool(terminated and not truncated and info["gentle"]),
+        "toy_events": toy_events,
+        "toy_out_wait_events": toy_events - toy_back_events,
+        "toy_back_events": toy_back_events,
+        "toy_peak_n": toy_peak_n,
+        "obstacle_count": int(np.count_nonzero(tops > 0)),
+        "max_top_m": float(np.max(tops, initial=0.)),
+        "max_base_height_gain_m": peak_z - start_z,
         "fall": bool(info["fall"]),
         "outside": bool(info["outside"]),
         "timeout": bool(truncated),
@@ -94,13 +115,22 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
 
 
 def summarize(rows):
-    counts = {k: sum(row[k] for row in rows) for k in ("success", "fall", "outside", "timeout")}
+    counts = {k: sum(row[k] for row in rows) for k in
+              ("success", "arrived", "clean", "gentle", "fall", "outside", "timeout",
+               "toy_events", "toy_out_wait_events", "toy_back_events")}
     reversed_count = sum(row["first_reverse_step"] is not None for row in rows)
     means = {key: float(np.mean([row[key] for row in rows]))
              for key in ("mean_gait_match", "mean_xy_velocity_error_m_s")}
     return {
         "episodes": len(rows), **counts, "started_return": reversed_count,
         "success_rate": counts["success"] / len(rows),
+        "arrival_rate": counts["arrived"] / len(rows),
+        "clean_rate": counts["clean"] / len(rows),
+        "gentle_rate": counts["gentle"] / len(rows),
+        "mean_toy_events": counts["toy_events"] / len(rows),
+        "toy_back_events_per_return": counts["toy_back_events"] / reversed_count if reversed_count else None,
+        "toy_peak_n": max(row["toy_peak_n"] for row in rows),
+        "mean_max_base_height_gain_m": float(np.mean([row["max_base_height_gain_m"] for row in rows])),
         "fall_rate": counts["fall"] / len(rows),
         "mean_max_x_m": float(np.mean([row["max_x_m"] for row in rows])),
         "mean_final_xyz_m": np.mean([row["final_xyz_m"] for row in rows], axis=0).tolist(),
@@ -108,16 +138,17 @@ def summarize(rows):
     }
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--checkpoint", type=Path)
     source.add_argument("--reference", action="store_true")
-    parser.add_argument("--terrain", choices=("flat", "stones"), help="default: checkpoint setting or flat")
+    parser.add_argument("--terrain", choices=("flat", "stones", *challenges.TASKS),
+                        help="stairs climbs and reverses down, bridge traverses both flights in each direction")
     parser.add_argument("--episodes", type=int, default=3)
     parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--approach-m", type=float, help="Extra runway before stones in metres")
-    parser.add_argument("--difficulty", type=float, help="Override stone difficulty 0..1")
+    parser.add_argument("--approach-m", type=float, help="Extra runway before the course in metres")
+    parser.add_argument("--difficulty", type=float, help="Override non-flat terrain difficulty 0..1")
     parser.add_argument("--wait-s", type=float, help="default: checkpoint setting or 1 s")
     depth.add_camera_args(parser)
     camera = parser.add_mutually_exclusive_group()
@@ -126,7 +157,7 @@ def main():
     parser.add_argument("--clear-return", action="store_true", help="reset all actor state once at reversal")
     parser.add_argument("--viewer", action="store_true", help="open the local MuJoCo viewer")
     parser.add_argument("--output", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.episodes < 1 or args.seed < 0:
         parser.error("Use a positive episode count and nonnegative seed")
     if args.reference and (args.blind_return or args.clear_return or args.occlude_return):
@@ -148,8 +179,10 @@ def main():
         config["terrain"] = args.terrain
     if args.difficulty is not None:
         if args.terrain == "flat":
-            parser.error("Use --difficulty with stones")
-        config.update(terrain="stones", difficulty=args.difficulty)
+            parser.error("Use --difficulty with non-flat terrain")
+        if config["terrain"] == "flat":
+            config["terrain"] = "stones"
+        config["difficulty"] = args.difficulty
     if args.wait_s is not None:
         config["wait_s"] = args.wait_s
     try:

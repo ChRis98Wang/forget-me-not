@@ -11,7 +11,7 @@ import time
 import torch
 
 from . import depth
-from .curriculum import Curriculum
+from .curriculum import CHALLENGES, Curriculum
 from .doctor import resolve_device
 from .env import T1Env
 from .policy import T1Policy
@@ -38,14 +38,16 @@ def parser(server):
     p.add_argument("--epochs", type=int)
     p.add_argument("--minibatches", type=int, help="Optimizer steps per epoch, must divide num-envs (default 1)")
     p.add_argument("--stable", action="store_true", help="Random starts, route feedback and stable curriculum")
-    p.add_argument("--fresh", action="store_true", help="Require an unused output directory and no checkpoint")
+    p.add_argument("--fresh", action="store_true", help="Require an unused output directory and no resume")
     p.add_argument("--target-kl", type=float, help="Reject minibatch above this approximate KL and stop PPO (0 disables)")
     p.add_argument("--lr", type=float)
     p.add_argument("--seed", type=int)
-    p.add_argument("--terrain", choices=["flat", "stones"], help="Fixed course, disables curriculum")
-    p.add_argument("--difficulty", type=float, help="Fixed stone difficulty 0..1")
+    course = p.add_mutually_exclusive_group()
+    course.add_argument("--challenge", choices=CHALLENGES, help="Stable 11-level curriculum on one terrain")
+    course.add_argument("--terrain", choices=("flat", "stones", *CHALLENGES), help="Fixed terrain, disables curriculum")
+    p.add_argument("--difficulty", type=float, help="Fixed terrain difficulty 0..1")
     p.add_argument("--curriculum", action=argparse.BooleanOptionalAction, default=None)
-    p.add_argument("--start-level", type=int, help="New curriculum level 0 (flat) to 10 (full stones)")
+    p.add_argument("--start-level", type=int, help="New curriculum level 0 to 10")
     p.add_argument("--window", type=int, help="Minimum completed episodes per curriculum decision")
     p.add_argument("--approach-m", type=float, help="Extra runway before stones")
     p.add_argument("--wait-s", type=float)
@@ -54,7 +56,9 @@ def parser(server):
     p.add_argument("--speed", type=float)
     depth.add_camera_args(p)
     p.add_argument("--out", type=Path, default=Path("runs/t1_server" if server else "runs/t1"))
-    p.add_argument("--resume", type=Path, help="Continue weights and optimizer, starting new episodes")
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--resume", type=Path, help="Continue weights and optimizer, starting new episodes")
+    source.add_argument("--init-from", type=Path, help="Copy model and environment settings into a new run")
     p.add_argument("--save-every", type=int, default=10)
     p.add_argument("--archive-every", type=int, default=250 if server else 0, help="0 disables numbered checkpoints")
     p.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=server)
@@ -63,9 +67,29 @@ def parser(server):
 
 def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
+    if args.init_from is not None:
+        # Keep camera, gait and architecture, never the source course or optimizer settings.
+        ckpt = dict(profile=ckpt["profile"], env=ckpt["env"])
+    saved = ckpt.get("curriculum")
+    if ckpt and args.init_from is None:
+        previous_challenge = (saved or {}).get("challenge")
+        previous_terrain = ckpt.get("env", {}).get("terrain")
+        if args.challenge and args.challenge != previous_challenge:
+            raise ValueError("Challenge mismatch. Use --init-from with a new output directory")
+        if previous_challenge:
+            if args.terrain or args.difficulty is not None or args.curriculum is False:
+                raise ValueError("Use --init-from to switch a challenge checkpoint to fixed terrain")
+            args.challenge = previous_challenge
+        elif args.terrain and args.terrain != previous_terrain and (
+                args.terrain in CHALLENGES or previous_terrain in CHALLENGES):
+            raise ValueError("Terrain mismatch. Use --init-from with a new output directory")
+    if args.challenge:
+        if args.curriculum is False or args.difficulty is not None:
+            raise ValueError("Use --terrain for fixed difficulty, or --challenge for a curriculum")
+        args.stable = args.curriculum = True
     start = ckpt.get("iteration", 0)
     stored = ckpt.get("training", {})
-    if args.stable and ckpt and not ckpt["env"].get("stable"):
+    if args.stable and ckpt and args.init_from is None and not ckpt["env"].get("stable"):
         raise ValueError("Start --stable with a new training run")
     args.stable = args.stable or ckpt.get("env", {}).get("stable", False)
     if args.target_kl is None:
@@ -121,11 +145,12 @@ def configure(args, ckpt, server):
     fixed = args.terrain is not None or args.difficulty is not None
     if args.difficulty is not None:
         if args.terrain == "flat":
-            raise ValueError("Use --difficulty with stones")
-        env["terrain"] = "stones"
-    saved = ckpt.get("curriculum")
+            raise ValueError("Flat terrain has no difficulty")
+        if env["terrain"] == "flat":
+            env["terrain"] = "stones"
     if args.curriculum is None:
-        args.curriculum = not fixed and (args.start_level is not None or saved is not None or (server and not ckpt))
+        args.curriculum = not fixed and (args.start_level is not None or saved is not None or
+                                         (server and (not ckpt or args.init_from is not None)))
     course = None
     if args.curriculum:
         if fixed:
@@ -137,7 +162,7 @@ def configure(args, ckpt, server):
         else:
             course = Curriculum(level=args.start_level if args.start_level is not None else 0,
                                 window=args.window if args.window is not None else (2048 if args.stable else 64),
-                                stable=args.stable)
+                                stable=args.stable, challenge=args.challenge)
         course.apply(env)
     elif args.start_level is not None or args.window is not None:
         raise ValueError("--start-level and --window require a curriculum")
@@ -202,19 +227,20 @@ def recover_log(path, start):
 
 
 def run(args, server=False):
-    if args.fresh:
+    if args.fresh or args.init_from is not None:
         if args.resume:
-            raise ValueError("--fresh cannot be combined with --resume")
+            raise ValueError("--fresh or --init-from cannot be combined with --resume")
         if any(p.name != ".training.lock" for p in args.out.iterdir()):
-            raise ValueError("--fresh requires an empty output directory")
+            raise ValueError("--fresh or --init-from requires an empty output directory")
     latest = args.out / "latest.pt"
     if server and args.resume is None and latest.exists():
         args.resume = latest
     if latest.exists() and (not args.resume or args.resume.resolve() != latest.resolve()):
         raise ValueError(f"Use --resume {latest} or a new output directory")
-    if args.resume and not args.resume.is_file():
-        raise ValueError(f"Missing checkpoint {args.resume}")
-    ckpt = torch.load(args.resume, weights_only=True, map_location="cpu") if args.resume else {}
+    source = args.init_from or args.resume
+    if source and not source.is_file():
+        raise ValueError(f"Missing checkpoint {source}")
+    ckpt = torch.load(source, weights_only=True, map_location="cpu") if source else {}
     start, end, env, course = configure(args, ckpt, server)
     if start >= end:
         print(f"Already at update {start}, target {end}. Use --until or --iterations to extend.")
@@ -225,10 +251,11 @@ def run(args, server=False):
     optimizer = make_optimizer(model, args.lr)
     if ckpt:
         model.load_state_dict(ckpt["model"])
+    if args.resume:
         optimizer.load_state_dict(ckpt["optimizer"])
         for group in optimizer.param_groups:
             group["lr"] = args.lr
-    samples = ckpt.get("total_samples", 0)
+    samples = ckpt.get("total_samples", 0) if args.resume else 0
     del ckpt
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
     cfg = dict(vars(args), env=env, start=start, end=end, torch=str(torch.__version__),
@@ -294,13 +321,28 @@ def run(args, server=False):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    server = argv[:1] == ["server"]
+    shortcut = argv[0] if argv and argv[0] in CHALLENGES else None
+    server = shortcut is not None or argv[:1] == ["server"]
     if server or argv[:1] == ["train"]:
         argv.pop(0)
     p = parser(server)
+    if shortcut:
+        p.set_defaults(out=Path(f"runs/t1_{shortcut}_1024"))
     args = p.parse_args(argv)
+    if shortcut:
+        if args.terrain or args.challenge or args.fresh:
+            p.error("Use server for --fresh, --terrain or explicit --challenge")
+        args.challenge = shortcut
     try:
         with locked_run(args.out):
+            if shortcut and not args.resume and not (args.out/"latest.pt").exists():
+                # Never silently start a challenge from random weights. On
+                # resume let configure() inherit the run's actual settings.
+                args.init_from = args.init_from or Path("runs/t1_stable_1024/latest.pt")
+                for key, default in dict(num_envs=1024, steps=64, epochs=3, batch_envs=32,
+                                         minibatches=8, replay="packed", lr=2.e-5).items():
+                    if getattr(args, key) is None:
+                        setattr(args, key, default)
             run(args, server)
     except ValueError as exc:
         p.error(str(exc))

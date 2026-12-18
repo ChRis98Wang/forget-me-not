@@ -10,7 +10,7 @@ from xml.etree import ElementTree as ET
 import mujoco
 import numpy as np
 
-from . import depth, gait, route
+from . import challenges, depth, gait, route
 
 _CAMERA_STEPS = 5
 _PIT = -0.24
@@ -41,18 +41,21 @@ def _layout(rng, difficulty=1., approach_m=.30):
     return boxes
 
 
-def _scene(boxes):
+def _scene(boxes, challenge=None):
     root = ET.parse(gait.MJCF)
     world = root.find("worldbody")
     for geom in world.iter("geom"):
         geom.set("group", "1")
-    level = _PIT if len(boxes) else 0.0
-    ET.SubElement(world, "geom", type="plane", name="floor", size="5 5 0.1",
+    level = _PIT if len(boxes) and not challenge else 0.0
+    ET.SubElement(world, "geom", type="plane", name="floor", size="12 12 0.1" if challenge else "5 5 0.1",
                   group="0", pos=f"0 0 {level}", rgba="0.32 0.37 0.4 1")
     for i, (x, y, rx, ry, z) in enumerate(boxes):
+        center, half = (z + level)/2, (z - level)/2
+        if challenge == "toys" and z < 0:
+            center, half = -2., .01
+        color = "0.94 0.38 0.12 1" if challenge == "toys" else "0.57 0.66 0.7 1"
         ET.SubElement(world, "geom", type="box", name=f"tile_{i}", group="0",
-                      pos=f"{x} {y} {(z + level) / 2}", size=f"{rx} {ry} {(z - level) / 2}",
-                      rgba="0.57 0.66 0.7 1")
+                      pos=f"{x} {y} {center}", size=f"{rx} {ry} {half}", rgba=color)
     model = mujoco.MjModel.from_xml_string(ET.tostring(root.getroot(), encoding="unicode"))
     if tuple(model.actuator(i).name for i in range(model.nu)) != gait.MOTORS:
         raise ValueError("T1 actuator names must follow FL FR RL RR, then roll pitch knee")
@@ -69,8 +72,9 @@ class T1Env:
     def __init__(self, terrain="flat", seed=0, wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2,
                  difficulty=1.0, approach_m=.30, camera="legacy", mount=None, pitch_deg=None, stable=False):
         self.stable = stable
-        if terrain not in ("flat", "stones"):
-            raise ValueError("Expected flat or stones")
+        self.challenge = terrain if terrain in challenges.TASKS else None
+        if terrain not in ("flat", "stones", *challenges.TASKS):
+            raise ValueError("Expected flat or stones, or a challenge terrain (stairs, bridge, toys)")
         if not math.isfinite(wait_s) or wait_s < 0 or not 0 < speed <= 0.5:
             raise ValueError("Expected nonnegative wait_s and speed in (0,0.5] m/s")
         if not 0.5 <= frequency <= 4 or not 0.5 <= duty < 0.85:
@@ -81,8 +85,10 @@ class T1Env:
             raise ValueError("Expected approach_m in [0,0.6]")
         self.camera = camera
         self.mount, self.pitch_deg = depth.camera_pose(camera, mount, pitch_deg)
-        self.approach_m = approach_m if terrain == "stones" else 0.
+        self.approach_m = approach_m if terrain != "flat" else 0.
         self.turn = _BASE_TURN + self.approach_m
+        if self.challenge:
+            self.turn = challenges.turn_distance(terrain, approach_m)
         self.difficulty = difficulty
         self.terrain, self.rng = terrain, np.random.default_rng(seed)
         self.frequency, self.duty, self.speed = frequency, duty, speed
@@ -93,7 +99,11 @@ class T1Env:
 
     def _build(self):
         self.boxes = _layout(self.rng, self.difficulty, self.approach_m) if self.terrain == "stones" else np.empty((0, 5))
-        self.model = model = _scene(self.boxes)
+        if self.challenge:
+            self.boxes = challenges.layout(self.challenge, self.rng, self.difficulty, self.approach_m)
+        self.model = model = _scene(self.boxes, self.challenge)
+        self._toys = ({model.geom(f"tile_{i}").id: i for i in range(len(self.boxes))}
+                      if self.terrain == "toys" else {})
         self.data = mujoco.MjData(model)
         self.substeps = round(gait.DT / model.opt.timestep)
         if not np.isclose(self.substeps * model.opt.timestep, gait.DT):
@@ -107,7 +117,7 @@ class T1Env:
         self._floor = model.geom("floor").id
 
     def reset(self):
-        if self.model is None or self.terrain == "stones":
+        if self.model is None or self.terrain != "flat":
             self._build()
         mujoco.mj_resetDataKeyframe(self.model, self.data, self.model.key("home").id)
         if self.stable:
@@ -118,6 +128,9 @@ class T1Env:
         self.state = gait.GaitState()
         self.prev = np.zeros(12, dtype=np.float32)
         self.steps = self.waited = 0
+        self.toy_cooldown = np.zeros(len(self._toys), dtype=np.int32)
+        self.toy_count = 0
+        self.toy_peak = 0.
         self.stage = "out"
         self._done = False
         return self._observe()
@@ -130,7 +143,7 @@ class T1Env:
         if len(self.boxes) == 0:
             return np.zeros(len(xy))
         inside = (np.abs(xy[:, None, :] - self.boxes[:, :2]) <= self.boxes[:, 2:4]).all(axis=-1)
-        return np.where(inside, self.boxes[:, 4], _PIT).max(axis=1)
+        return np.where(inside, self.boxes[:, 4], 0. if self.challenge else _PIT).max(axis=1)
 
     def _observe(self):
         d = self.data
@@ -158,8 +171,12 @@ class T1Env:
         loads = np.zeros(4)
         force = np.empty(6)
         pit = False
+        self.tick_events = 0
+        self.tick_peak = 0.
+        toy_forces = np.zeros(len(self._toys))
         for _ in range(self.substeps):
             mujoco.mj_step(m, d)
+            toy_forces.fill(0.)
             for i in range(d.ncon):
                 con = d.contact[i]
                 a, b = con.geom
@@ -171,9 +188,19 @@ class T1Env:
                     continue
                 if self.terrain == "stones" and terrain == self._floor and con.dist <= 0:
                     pit = True
-                if limb in self._foot:
+                if limb in self._foot or terrain in self._toys:
                     mujoco.mj_contactForce(m, d, i, force)
+                if terrain in self._toys:
+                    index = self._toys[terrain]
+                    toy_forces[index] = max(toy_forces[index], np.linalg.norm(force[:3]))
+                elif limb in self._foot:
                     loads[self._foot[limb]] += sign * (force[:3] @ con.frame[2::3])
+            if self._toys:
+                self.toy_cooldown, events = challenges.contact_events(np, self.toy_cooldown, toy_forces, self.substeps)
+                self.tick_events += int(events)
+                self.tick_peak = max(self.tick_peak, float(toy_forces.max()))
+        self.toy_count += self.tick_events
+        self.toy_peak = max(self.toy_peak, self.tick_peak)
         mujoco.mj_forward(m, d)
         return loads / self.substeps > 2.0, pit
 
@@ -189,13 +216,20 @@ class T1Env:
         self.steps += 1
         x, y, z = d.qpos[:3]
         R = d.xmat[self._base].reshape(3, 3)
+        if self.terrain in challenges.STAIRS:
+            probes = d.qpos[:2] + np.array([[-.18, 0.], [.18, 0.]])
+            z -= self.height_at(probes).mean()
+        was_back = self.stage == "back"
         fall = bool(z < 0.205 or R[2, 2] < 0.62 or pit)
         exits = route.exits(np, x, y, R[0, 0], self.turn, ("out", "wait", "back").index(self.stage))
         outside = bool(exits["outside"])
         if self.stage == "out" and x >= self.turn:
             self.stage = "wait" if self.wait_steps else "back"
         elif self.stage == "wait":
-            self.waited += 1
+            if self.challenge:
+                self.waited = int(challenges.dwell(np, self.waited, True, self.wait_steps, d.qvel))
+            else:
+                self.waited += 1
             if self.waited >= self.wait_steps:
                 self.stage = "back"
         success = bool(self.stage == "back" and abs(x) <= 0.08 and abs(y) < 0.22 and R[0, 0] > 0.85
@@ -207,9 +241,11 @@ class T1Env:
         stance, clearance, _ = gait.clock(self.state, self.duty)
         sync = float(np.mean(contacts == stance))
         soles = d.site_xpos[self._sites]
-        ground = self.height_at(soles[:, :2])
+        ground = 0. if self._toys else self.height_at(soles[:, :2])
         # Measure clearance from the nominal deck when the foot is over a gap.
         error = (soles[:, 2] - _RADII) - np.maximum(ground, -0.02) - clearance
+        if self.challenge:
+            error = np.where(stance, error, np.minimum(error, 0.))
         velocity = R.T @ d.qvel[:3]
         if self.stable:
             velocity = d.qvel[:3]
@@ -226,6 +262,11 @@ class T1Env:
         if self.stable:
             # Offset the additional maximum per-step progress when finishing.
             reward += route.shaping(np, vx, y, R[0, 0], d.qvel[:3]) + .45*99*success
+        arrived = success
+        if self._toys:
+            reward -= challenges.toy_cost(np, soles, self.boxes, self.tick_events, self.tick_peak)
+            success = arrived and self.toy_count == 0
+            reward += 20.*success
         self.prev = a
         if self.stage == "back":
             progress = 1 + max(0, self.turn - x) / (self.turn - 0.08)
@@ -234,4 +275,7 @@ class T1Env:
         info = dict(success=success, fall=fall, outside=outside, progress=float(np.clip(progress / 2, 0, 1)),
                     gait_match=sync, stage=self.stage, contacts=contacts, stance=stance)
         info.update(exits)
+        info.update(arrived=arrived, gentle=arrived and self.toy_count <= 2 and self.toy_peak <= 60.,
+                    toy_events=self.tick_events, toy_back_events=self.tick_events if was_back else 0,
+                    toy_peak_n=self.tick_peak)
         return self._observe(), float(reward), terminated, truncated, info

@@ -11,12 +11,14 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 [T1 运行说明、训练与评测](T1.md) · [上游演示](https://github.com/amazon-far/forget-me-not/blob/b67573abc67d362c0c9d98946bd89760e75906ff/assets/teaser.gif)
 
+已有踏石权重可用 `./t1.sh toys` 训练玩具往返、`./t1.sh stairs` 训练登顶和倒退下楼、`./t1.sh bridge` 训练上下楼往返。三种任务独立保存，详见[迁移与评测](T1.md#楼梯和玩具往返)。
+
 T1 使用独立的 MJX-Warp + PyTorch 入口。Linux 单卡训练从平地开始，按往返成功率逐级增加踏石难度。默认使用前向 ToF 窗口估算外参、10 Hz 深度、50 Hz 动作和 1.65 Hz 对角步态时钟。无需子模块、数据集或预训练权重。
 
 ```bash
 git clone https://github.com/ChRis98Wang/forget-me-not.git
 cd forget-me-not
-git switch t1-stable
+git switch t1-challenges
 unset T1_PYTHON
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=7
 ./t1.sh install mjx
