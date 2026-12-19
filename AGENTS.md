@@ -101,17 +101,21 @@ t1_single_gpu 7 stairs-velocity runs/t1_bridge_velocity_1024 fresh
 
 ## 5. 只读监控
 
-同机多个卡共用一个服务。先检查现有服务。通过 SSH 转发 6007，在本机打开 [训练看板](http://127.0.0.1:6007)。
+同机多个卡共用一个服务。默认看板突出活跃进程。用户要对比历史时，在“对比历史”按需勾选，服务无需重启。仅在确实需要预加载所有旧日志时使用 `--include-history`。更新看板代码后仅重启监控服务，保持训练进程运行。先检查现有服务。通过 SSH 转发 6007，在本机打开 [训练看板](http://127.0.0.1:6007)。
+
+用户指定训练进度时，点击对应任务卡片的“选择轮次导出”，输入截止轮次并查看。核对实际截止轮次、统计区间、结束回合数和课程等级，使用“复制反馈”或“下载 TXT”交付。单轮数据、近 20/100/500 轮表现和课程晋级窗口分别解释。离线快照较早的点仅有采样值，需要精确反馈时查实时看板。缺失项保持未知，不能从总奖励推断某个奖励权重。
 
 ```bash
 curl -fsS http://127.0.0.1:6007/api/summary | python3 -c 'import sys,json
 data = json.load(sys.stdin)
 print("扫描中", data.get("scanning"), "扫描异常", data.get("error"))
 for r in data["runs"]:
-    print(r["device"], r["name"], r["step"], r["status"])
+    print(r["device"], r["name"], r["step"], r["status"], r.get("running"), r.get("writer_pid"))
 for b in data.get("bindings", []):
     print(b["name"], b["plan"], b["verified"], b["issues"])'
 ```
+
+`running` 和 `writer_pid` 反映本机同用户的训练写锁，远端或不同命名空间可能无法识别。仅有 `fresh` 表示近期有新日志。超过 30 分钟无更新且未发现本机写锁的目录默认跳过，`history` 代表计划指向未加载的历史目录，不据此启动新训练。
 
 按 `bindings[].id` 关联 `runs[].id`。记录里 `verified` 仅表示完整 UUID 与计划匹配。关注 `mismatch`、`uuid_mismatch`、`shared`、`missing` 和 `ambiguous`，分别代表分配不符、UUID 不符、疑似共卡、缺少日志和同名任务。扫描中、设备未知或无计划时，不要据此宣布分配正确。若接口没有 `bindings`，检查监控版本，按需只重启监控服务。
 

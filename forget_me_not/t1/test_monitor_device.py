@@ -62,6 +62,12 @@ class BindingTests(unittest.TestCase):
                                           verified=None, issues=["missing"]))
         self.assertEqual(md.device_bindings([], plan, scanning=True)[0]["issues"], ["scanning"])
 
+    def test_confirmed_writer_participates_in_shared_device_detection_while_log_is_stale(self):
+        runs = [self.run_info("a", "GPU 4"), self.run_info("b", "GPU 4", status="stale")]
+        runs[1]["running"] = True
+        results = md.device_bindings(runs, {"b": "4"})
+        self.assertEqual([item["issues"] for item in results], [["shared"], ["stale", "shared"]])
+
     def test_numeric_plan_reports_log_health_without_false_verification(self):
         runs = [self.run_info("ok", "GPU 7"), self.run_info("cpu", logical="cpu", status="stale"),
                 self.run_info("error", status="error"), self.run_info("waiting", self.uuid, status="waiting"),
@@ -151,6 +157,10 @@ class DeviceTests(unittest.TestCase):
                     md._legacy_device.cache_clear()
                     return md.device_for_run(config, run)
 
+                self.assertEqual(inspect()["label"], "cuda:0")
+                self.assertIsNone(md.local_writer(run, object()))
+                (fds / "5").symlink_to(lock)
+                self.assertEqual(md.local_writer(run, object()), 42)
                 self.assertEqual(inspect()["label"], "cuda:0")
                 (fds / "3").symlink_to(run / "metrics.jsonl")
                 self.assertEqual(inspect(), dict(label="GPU 7", host=md.socket.gethostname(),

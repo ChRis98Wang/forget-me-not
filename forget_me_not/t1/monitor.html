@@ -8,11 +8,11 @@
 <link rel="icon" href="data:,">
 <style>
 *{box-sizing:border-box}
-:root{--ink:#142640;--dim:#60718a;--line:#dfe6f0;--blue:#2556c7;--teal:#008776;--bg:#f3f6fb;--navy:#101f37}
+:root{--ink:#142640;--dim:#60718a;--line:#dfe6f0;--blue:#2556c7;--teal:#008776;--bg:#f1f4f8;--navy:#101f37}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 Inter,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
 header{background:var(--navy);color:#fff}
 .wrap{max-width:1660px;margin:auto;padding:0 clamp(16px,3.1vw,58px)}
-.flex,.between,.controls,.status,.brand,.button,.device,.name,.linekey{display:flex;align-items:center;gap:9px}
+.flex,.between,.controls,.status,.brand,.button,.device,.name{display:flex;align-items:center;gap:9px}
 .between{justify-content:space-between}
 header .wrap{height:56px}
 .brand{font-size:17px;font-weight:680;letter-spacing:-.35px;gap:12px}
@@ -45,13 +45,6 @@ small,.muted,footer{font-size:12px;color:var(--dim);font-weight:400}
 .tabs button:hover{color:var(--blue)}
 .tabs [aria-pressed=true]{background:white;color:#234fbf;box-shadow:0 1px 4px #163e6619}
 .panel{background:white;border:1px solid var(--line);border-radius:14px;box-shadow:0 3px 7px #254d8604;overflow:hidden}
-.summary{display:grid;grid-template-columns:1fr 1.12fr 1.14fr 1.08fr;padding:16px 0;margin-bottom:17px}
-.kpi{padding:0 clamp(17px,2.1vw,34px);border-right:1px solid var(--line);display:flex;gap:15px;align-items:center}
-.kpi:last-child{border:0}
-.kpi strong{font-size:28px;line-height:1.2;display:block;letter-spacing:-.6px;font-weight:680;margin:3px 0}
-.kpi strong span{font-size:15px;color:var(--dim);font-weight:500;letter-spacing:0}
-.kpi p{font-size:13px;color:var(--dim)}
-.kpi .ico{color:var(--c);background:var(--t);width:41px;height:41px;border-radius:12px;display:grid;place-items:center;flex-shrink:0}
 .panelhead{padding:15px 20px;flex-wrap:wrap}
 .count{color:var(--dim);background:#f0f4fa;border-radius:6px;font-size:12px;padding:2px 7px}
 .search{display:flex;align-items:center;gap:6px;padding:0 9px;border:1px solid var(--line);border-radius:8px;height:36px;color:#7286a0}
@@ -68,8 +61,6 @@ td:first-child,th:first-child{padding-left:21px}
 td:last-child{width:28px;padding-left:0;color:#9bacbf}
 tbody tr{cursor:pointer;transition:background .12s}
 tbody tr:hover{background:#f5f9ff}
-tbody tr.selected{background:#f0f6ff;box-shadow:inset 3px 0 var(--rc)}
-tr.selected td:last-child{color:var(--rc)}
 td b{font-weight:650;font-size:14px}
 td small{display:block;font-size:11.5px;margin-top:3px}
 .device{font-weight:690;gap:6px;font-size:13px}
@@ -91,21 +82,9 @@ td small{display:block;font-size:11.5px;margin-top:3px}
 .status.done{color:var(--blue)}
 .tiny{font-size:11.5px;color:var(--dim)}
 .lower{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(365px,1fr);gap:17px;margin:17px 0}
-.chart{display:flex;flex-direction:column;min-height:348px}
-.chart .panelhead{padding-bottom:10px}
-.chartbox{height:225px;position:relative;margin:3px 13px 3px;cursor:crosshair}
-.chartbox svg{width:100%;height:100%;overflow:visible}
-.chartbox svg text,.spark text{font-family:inherit}
-#tooltip{pointer-events:none;position:absolute;border-radius:9px;background:#102039f5;z-index:3;padding:12px 14px;color:#fff;box-shadow:0 8px 30px #0f203931;font-size:12px;line-height:1.9;max-width:90%}
-#tooltip .between{gap:22px}
-#legend{display:flex;gap:5px 14px;flex-wrap:wrap;padding:4px 19px 14px}
-.linekey{padding:3px 0;font-size:12px;color:#50647e;gap:5px}
-.linekey i{width:16px;height:3px;display:inline-block;border-radius:5px}
-.linekey.chosen{color:var(--ink);font-weight:700}
-.linekey:hover{color:var(--blue)}
 .bars{display:flex;gap:2px;height:10px;border-radius:4px;overflow:hidden;background:#eef3fa;margin:11px 0 9px}
 .details{padding:17px 21px;min-width:0}
-.details .between{flex-wrap:wrap}.details h2,.linekey,#inspectName{overflow-wrap:anywhere}.linekey{text-align:left;min-width:0}
+.details .between{flex-wrap:wrap}.details h2,#inspectName{overflow-wrap:anywhere}
 .note{background:color-mix(in srgb,var(--rc) 6%,white);border-radius:9px;padding:11px 13px;line-height:1.7;font-size:13px;margin:11px 0 12px}
 .detailstats{display:flex;flex-wrap:wrap;gap:5px 14px;font-size:12px}
 .detailstats span{display:inline-flex;align-items:center;gap:5px;color:#526781}
@@ -129,22 +108,18 @@ code{background:#e5eef8;border-radius:4px;padding:2px 5px;font-size:12px;overflo
 #tableEmpty:empty,[hidden]{display:none!important}
 #copy{height:30px;padding:6px 10px;font-size:12px}
 #inspect{margin-bottom:17px}
-@media(max-width:1160px){.kpi .ico{display:none}.kpi{padding:0 16px}.lower{grid-template-columns:minmax(0,1.4fr) minmax(350px,1fr)}.runname{max-width:175px}th,td{padding-left:10px;padding-right:10px}.spark{display:none}}
-@media(max-width:930px){.lower{grid-template-columns:1fr}.kpi strong{font-size:24px}.brand span,#statusText{display:none}.title small{display:block;margin:2px 0}.summary{grid-template-columns:repeat(2,1fr);gap:17px 0}.kpi:nth-child(even){border:0}.kpi .ico{display:grid}.panelhead{gap:12px}.wrap{padding:0 16px}.details .fields{grid-template-columns:repeat(3,1fr)}}
-@media(max-width:670px){.wrap{padding:0 12px}.title{gap:12px;margin:17px 0 13px}header .wrap{height:54px}.brand{font-size:15px;gap:8px}.brand svg{width:25px}.kpi{padding:0 12px}.kpi .ico,#refresh span,#save span,#live{display:none}.kpi strong{font-size:22px}.controls{gap:6px}h1{font-size:21px}.kpi small{font-size:11px}.kpi strong span{font-size:12px}.panelhead,.details{padding:14px}.search input{width:100%;flex:1}.search{flex:1;min-width:105px}.filters{width:100%}.tabs button{padding:5px 10px}.summary{gap:15px 0;padding:15px 0}.device{gap:5px}header .button{height:31px;padding:5px 9px}.metrics{grid-template-columns:1fr 1fr}.chartbox{height:207px;margin:0 9px 3px}
+@media(max-width:1160px){.lower{grid-template-columns:minmax(0,1.4fr) minmax(350px,1fr)}.runname{max-width:175px}th,td{padding-left:10px;padding-right:10px}.spark{display:none}}
+@media(max-width:930px){.lower{grid-template-columns:1fr}.brand span,#statusText{display:none}.title small{display:block;margin:2px 0}.panelhead{gap:12px}.wrap{padding:0 16px}.details .fields{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:670px){.wrap{padding:0 12px}.title{gap:12px;margin:17px 0 13px}header .wrap{height:54px}.brand{font-size:15px;gap:8px}.brand svg{width:25px}.controls{gap:6px}h1{font-size:21px}.panelhead,.details{padding:14px}.search input{width:100%;flex:1}.search{flex:1;min-width:105px}.filters{width:100%}.tabs button{padding:5px 10px}.device{gap:5px}header .button{height:31px;padding:5px 9px}.metrics{grid-template-columns:1fr 1fr}
 table,tbody{display:block;width:100%}thead{display:none}tbody tr{display:grid;grid-template-columns:1.2fr 1fr 1fr;gap:10px 12px;align-items:center;border-top:1px solid var(--line);padding:13px 14px;position:relative}
 td,td:first-child{padding:0;border:0;display:block;min-width:0}td:nth-child(2){grid-column:span 2}.runname{max-width:100%}
 td:nth-child(4){grid-column:span 2;grid-row:2}td:nth-child(5){grid-column:3;grid-row:2}td:nth-child(3){grid-row:3;grid-column:1}td:nth-child(6){grid-row:3;grid-column:2}td:nth-child(7){grid-row:3;grid-column:3}td:nth-child(8){display:none}td:nth-child(5) b.rate:before{content:"成功 ";font-size:11px;color:#60718a}.track{min-width:auto}.spark{display:none}td b,td b.rate{font-size:13px}.tiny,td small,.delta{font-size:11px}.panel{border-radius:11px}.status{font-size:12px}}
-@media print{body{background:white}.wrap{padding:0}.controls,button:not(.linekey),.search,footer{display:none}header{background:white;color:#112139}.panel{break-inside:avoid}.lower{display:block}.details{margin:12px 0}.scroll{overflow:visible}th,td{padding:7px 5px}.spark{display:none}}
+@media print{body{background:white}.wrap{padding:0}.controls,button,.search,footer{display:none}header{background:white;color:#112139}.panel{break-inside:avoid}.lower{display:block}.details{margin:12px 0}.scroll{overflow:visible}th,td{padding:7px 5px}.spark{display:none}}
 
 /* Multi-GPU overview */
 header .button{height:33px}
 #save{background:#eaf4ff;border-color:#eaf4ff;color:#142e4a}
 #save:hover{background:white}
-#jobsHead{padding:0 0 12px;gap:10px}
-#count{background:#e1e9f4;color:#34496b}
-#view button{display:flex;align-items:center;gap:5px;padding:5px 9px}
-#view{gap:1px}
 #jobsHead h2,#audit summary{font-weight:670}
 #audit{padding:0;color:#475f7b;font-size:12px}
 #audit summary{cursor:pointer;display:flex;align-items:center;gap:6px;padding:5px 2px;color:#425875}
@@ -161,110 +136,355 @@ header .button{height:33px}
 .binding span{font-size:11px;color:var(--dim);margin-bottom:3px}
 .binding small{margin-top:3px;font-size:11px}
 .binding strong{align-self:center}
-#cards{display:grid;gap:15px;grid-template-columns:repeat(4,minmax(0,1fr))}
-#cards:has(.job:nth-child(3):last-child){grid-template-columns:repeat(3,minmax(0,1fr))}
-#cards:has(.job:nth-child(2):last-child),#cards:has(.job:only-child){grid-template-columns:repeat(2,minmax(0,1fr))}
-.job{display:block;text-align:left;padding:15px clamp(14px,1.2vw,21px) 14px;min-width:0;font-weight:500;position:relative;transition:box-shadow .16s,border-color .16s}
-.job:hover{box-shadow:0 4px 14px #34538014;border-color:var(--rc)}
-.job.chosen{border-color:var(--rc);box-shadow:0 0 0 1px var(--rc),0 5px 15px #304f7611}
-.job .gpu{font-size:14px;display:flex;align-items:center;gap:7px;color:var(--rc);background:color-mix(in srgb,var(--rc) 9%,white);border-radius:7px;padding:5px 9px;min-width:0}
-.gpu b,.jobname b,.jobname small{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
-.job .name{min-width:0;gap:7px}
-.jobname{margin:12px 0 10px}
-.jobname small{max-width:45%;flex-shrink:3}
-.jobname b{font-size:17px;letter-spacing:-.4px;font-weight:680}
-.jobname .tag{font-size:12px;white-space:nowrap}
-.job .status small{color:#637792;font-size:11px;margin-left:2px}
-.trend{border-top:1px solid #ebeff5;padding:12px 0}
-.trend .score{font-size:32px;font-weight:675;letter-spacing:-.85px;display:block;line-height:1.27;color:#132a48}
-.trend .mini{width:43%;max-width:230px;height:64px;flex-shrink:1}
+
+/* Active jobs */
+.wrap{max-width:1810px;padding:0 clamp(18px,2.65vw,56px)}
+#stamp{font-size:12px;color:var(--dim)}
+.heading{flex-wrap:wrap;gap:12px}
+#count{font-size:14px;line-height:22px;background:#dfe9fc;color:#275092;padding:1px 9px}
+h1{font-size:27px}
+h2{font-size:18px;font-weight:690;letter-spacing:-.35px}
+.title{margin:19px 0 13px}
+#jobsHead{padding:0 0 14px;gap:9px;flex-wrap:wrap}
+#view button{display:flex;align-items:center;gap:5px;padding:5px 10px}
+#view{gap:1px}
+#view .on{box-shadow:0 1px 5px #213c651b}
+#filter{font-size:13px}
+.search{background:white}
+.search input{width:165px}
+#jobTools{font-size:12px}
+#jobTools .notice{color:#9a4d0b;background:#ffefd8;border-radius:7px;padding:6px 10px}
+#audit[open] #arrow{transform:rotate(90deg)}
+#cards{display:grid;gap:16px;grid-template-columns:repeat(var(--columns,4),minmax(0,1fr))}
+.job{position:relative;display:flex;flex-direction:column;min-width:0;text-align:left;color:var(--ink);font-weight:500;line-height:1.4;padding:17px clamp(14px,1.25vw,22px) 0;background:linear-gradient(168deg,color-mix(in srgb,var(--rc) 6%,white),#fff 36%);border:1px solid #d6dfe9;box-shadow:0 3px 10px #14264006;transition:box-shadow .15s,border-color .15s}
+.job:before{content:"";position:absolute;top:0;left:0;height:4px;right:0;background:var(--rc)}
+button.job:hover{border-color:var(--rc);box-shadow:0 5px 18px #19325c12}
+.job .gpu{font-size:19px;display:flex;align-items:center;gap:7px;color:var(--rc);min-width:0;letter-spacing:-.5px}
+.job .gpu b,.jobname b,.job .host,.choice label span{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.job .status{gap:5px;font-size:12px;font-weight:600}
+.job .status small{font-size:11.5px;margin-left:2px}
+.job .status.fresh i{box-shadow:0 0 0 4px #0c9d7914}
+.jobname{margin:11px 0 2px;min-width:0}
+.jobname b{font-size:19px;font-weight:710;letter-spacing:-.4px}
+.jobname .tag{flex:none;font-size:12px;color:#455675;background:#edf2f9;border:0;border-radius:5px;padding:3px 7px}
+.jobname svg{margin-left:auto;color:#91a5bc}
+.job:hover .jobname svg{color:var(--rc)}
+.job .host{color:#708199;font-size:12px;min-height:17px}
+.job .host.warn{color:#a75207}
+.trend{margin:14px 0 12px;gap:6px}
 .trend>span{white-space:nowrap}
-.trend .delta+small{font-size:11px;margin-left:2px}
-.job .progress{font-size:13px}
-.job .progress>b{color:var(--rc);font-size:12px}
-.job .track{display:block;margin-top:6px;background:#e9eef5;height:6px}
-.job .meta{gap:4px;margin-top:10px;font-size:11.5px;color:#536680;flex-wrap:wrap}
-.meta>span:first-child{font-weight:650;color:var(--ink)}
-.job .status{gap:5px}
-#tableEmpty:not(:empty){background:#fff;border:1px solid var(--line);border-radius:12px}
-#details{scroll-margin-top:14px}
-#details h2{min-width:0}
+.trend .score{display:block;line-height:1.16;margin:3px 0;font-size:clamp(35px,2.9vw,50px);font-weight:720;letter-spacing:-1.55px;color:#11233e}
+.trend .mini{width:46%;height:72px;min-width:40px;flex-shrink:1}
+.trend .delta{font-size:12px}
+.trend .delta+small{font-size:11px;margin-left:3px}
+.job .progress{font-size:15px;margin-top:auto}
+.job .progress>b{color:var(--rc)}
+.job .progress small{font-size:13px}
+.job .track{display:block;margin-top:7px;background:#e8eef4;height:8px}
+.job .eta{font-size:12px;color:var(--dim);margin:7px 0 13px}
+.jobStats{display:grid;grid-template-columns:1.55fr 1fr .8fr;gap:7px;border-top:1px solid #e6ebf2;padding:12px 0 15px}
+.jobStats span{display:flex;flex-direction:column;gap:3px}
+.jobStats span:last-child{text-align:right}
+.jobStats b{white-space:nowrap;font-size:15px;line-height:1.35;letter-spacing:-.3px}
+.jobStats small{font-size:12px}
+#summary{display:flex;gap:28px;align-items:center;justify-content:center;flex-wrap:wrap;padding:15px 0 16px;border-bottom:1px solid #d9e1eb}
+#summary:empty{display:none}
+#summary span{display:flex;gap:8px;font-size:13px;color:#546984;align-items:center;white-space:nowrap}
+#summary b{font-size:15px;color:#17304e}
+#summary svg{color:#7288a2}
+#tableEmpty:not(:empty){background:white;border:1px solid var(--line);border-radius:12px}
+#tableEmpty .button{display:inline-flex;margin-top:12px}
+#cards:has(.job:only-child) .job{display:grid;gap:0 32px;align-items:center;grid-template-columns:1fr 1fr 1fr;padding:21px 23px}
+#cards:has(.job:only-child) .trend{grid-column:2;grid-row:1/5;margin:0;border-inline:1px solid var(--line);padding:0 24px}
+#cards:has(.job:only-child) .progress{grid-column:3;grid-row:1}
+#cards:has(.job:only-child) .track{grid-column:3;grid-row:2;margin:4px 0}
+#cards:has(.job:only-child) .eta{grid-column:3;grid-row:3;margin:0}
+#cards:has(.job:only-child) .jobStats{grid-column:3;grid-row:4;padding:9px 0 0;margin-top:9px}
+/* Curves */
+#curveHead{margin:16px 0 11px;flex-wrap:wrap}
+.textbtn{font-size:13px;padding:5px;color:#305a97}
+.textbtn:hover{text-decoration:underline}
+#choices,#zoomLegend{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:13px}
+.choice,.choice label,#zoomLegend span{display:flex;align-items:center;gap:7px;font-size:12.5px;min-width:0}
+.choice{background:white;gap:0;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.choice label{cursor:pointer;padding:7px 9px;color:var(--dim);font-weight:560}
+.choice[data-active=true]{border-color:color-mix(in srgb,var(--rc) 36%,white);background:color-mix(in srgb,var(--rc) 5%,white)}
+.choice[data-active=true] label{color:#213a58}
+.choice input{width:15px;height:15px;accent-color:var(--rc);margin:0;flex-shrink:0}
+.choice button{padding:0 9px;font-weight:550;white-space:nowrap;font-size:12px;color:#526781;border-left:1px solid #c4d1df;outline-offset:-2px}
+.choice button:hover{color:var(--rc)}
+.chartGroup{display:grid;gap:12px}
+.chartRow{display:grid;grid-template-columns:1fr;padding:14px 0 11px}
+.chartRow.solo:has(.runTitle){grid-template-columns:135px minmax(0,1fr)}
+.runTitle{padding:10px 9px 10px 18px;text-align:left;font-size:12.5px;display:flex;align-items:flex-start;flex-direction:column;justify-content:center;gap:6px;overflow-wrap:anywhere}
+.runTitle b{font-size:16px;color:var(--rc)}.runTitle:hover b{text-decoration:underline}
+.runTitle span{font-weight:500}
+.plotGrid{display:grid;grid-template-columns:repeat(var(--plots,4),minmax(0,1fr));gap:14px 0;min-width:0}
+.plotCell{padding:0 11px;position:relative;border-left:1px solid #e3e9f2;min-width:0;text-align:left;outline-offset:-3px}
+.plotCell:focus-visible{outline:2px solid var(--blue)}
+.plotTitle{display:flex;align-items:center;gap:7px;padding:0 6px 8px;font-size:13px;color:#475f7b}
+.plotTitle b{font-size:15px;color:var(--ink);margin-left:auto}
+.plotTitle svg{color:#98a8bc}
+.plotCell:hover .plotTitle,.plotCell:hover .plotTitle svg{color:var(--blue)}
+.plot,#zoomPlot{display:block;position:relative;height:129px;cursor:zoom-in}
+.plot>svg,#zoomPlot>svg{display:block;width:100%;height:100%;overflow:visible}
+.plot text,#zoomPlot text{fill:#70829b;font-weight:450;font-size:10.5px}
+.guide{stroke:#dce5ee}.threshold{stroke:#a87f47;opacity:.85}.cross{stroke:#839ab5;stroke-dasharray:3 3}
+.noData{display:grid;place-items:center;height:100%;font-size:13px;color:var(--dim)}
+.hoverInfo{position:absolute;background:#102039f5;z-index:2;box-shadow:0 6px 16px #112b4b1e;color:white;border-radius:8px;padding:8px 10px;font-size:12px;top:0;line-height:1.9;pointer-events:none;max-width:100%;overflow-wrap:anywhere}
+.hoverInfo span{display:flex;align-items:center;gap:6px}.hoverInfo b{margin-left:auto;padding-left:4px}
+.wide .chartRow.solo:has(.runTitle){grid-template-columns:minmax(0,1fr)}
+.wide .runTitle{flex-direction:row;align-items:center;justify-content:flex-start;gap:13px;padding:1px 16px 14px}
+.wide .plotGrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:22px 0}
+.wide .plotCell:nth-child(odd){border-left:0}
+.wide .plot{height:210px}.wide .plotTitle{font-size:15px}
+#diagnostics h2{margin:24px 0 12px}
+#reportBox{margin-top:18px}
+/* Enlarged process and chart */
+dialog{padding:0;color:var(--ink);border:0;border-radius:17px;width:min(1320px,95vw);max-width:98vw;max-height:94dvh;background:var(--bg);box-shadow:0 30px 90px #0e192f44;overscroll-behavior:contain}
+dialog::backdrop{background:#0d1b31a6}
+body:has(dialog[open]){overflow:hidden}
+.focusTop{position:sticky;top:0;z-index:4;background:#fff;padding:14px 20px;border-bottom:1px solid var(--line)}
+.focusTop h2{font-size:16px;overflow-wrap:anywhere}
+.focusTop .button{flex-shrink:0}
+#focusBody{padding:0 18px 16px}
+#focusBody .lower{grid-template-columns:minmax(300px,1fr) minmax(0,1.35fr);margin:17px 0}
+#spotlight .job{height:100%}
+#spotlight .trend .score{font-size:46px}
 #details h2 span{color:var(--rc)}
-#chartSub{display:block;margin-top:3px}
-#chartTabs{margin-left:auto}
-#legend{padding-bottom:12px}
-#chartTabs button{padding:5px 10px}
-@media(max-width:1280px){#cards{gap:11px}.job{padding:13px}.jobname b{font-size:16px}.job .meta{font-size:11px}.trend .score{font-size:30px}.job .gpu{font-size:13px}}
-@media(max-width:1110px){
- .binding{grid-template-columns:repeat(4,minmax(0,1fr))}
- #cards,#cards:has(.job:nth-child(3):last-child){grid-template-columns:repeat(2,minmax(0,1fr))}
- .job{padding:14px 17px}.job .meta{font-size:12px}.job .gpu{font-size:14px}
- .job .trend{padding:10px 0}.jobname{margin:9px 0 8px}
- .search input{width:125px}
+#inspect{margin:15px 0 0}
+#zoom{background:white;width:min(1440px,96vw)}
+#zoomLegend{margin:16px 22px}
+#zoomPlot{height:min(60dvh,700px);margin:10px 24px 22px;cursor:crosshair}
+#zoomPlot text{font-size:12px}
+@media(min-width:1600px){.plot{height:156px}.plotTitle{font-size:14px}.chartRow.solo:has(.runTitle){grid-template-columns:155px minmax(0,1fr)}}
+@media(max-width:1280px){.chartRow.solo:has(.runTitle){grid-template-columns:123px minmax(0,1fr)}.runTitle{padding:8px 10px}.jobStats b{font-size:14px}#cards{gap:11px}.plotCell{padding:0 6px}.job .status small{font-size:11px}}
+@media(max-width:1160px){
+ #cards{grid-template-columns:repeat(min(var(--columns),2),minmax(0,1fr))}
+ .chartRow.solo:has(.runTitle){grid-template-columns:1fr}
+ .runTitle{flex-direction:row;align-items:center;justify-content:flex-start;gap:13px;padding:0 15px 10px}
+ #cards:has(.job:only-child) .job{gap:0 14px}
+ #cards:has(.job:only-child) .trend{padding:0 12px}
 }
-@media(max-width:930px){
- .summary{margin-bottom:13px}
- .filters{width:100%}.filters .search{flex:1;min-width:110px}.search input{width:100%}
- #jobTools{width:100%;justify-content:space-between;gap:5px}
- #jobsHead{gap:8px}
- .binding{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media(max-width:960px){
+ .wrap{padding:0 15px}
+ .plotGrid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .plotCell:nth-child(odd){border-left:0}
+ #cards:has(.job:only-child) .job{display:flex;align-items:stretch;padding:16px 18px}
+ #cards:has(.job:only-child) .trend{border:0;margin:12px 0;padding:0}
+ #cards:has(.job:only-child) .jobStats{padding:11px 0 0}
+ .job .trend{margin:10px 0}
+ .job .mini{height:57px}
+ #focusBody .lower{grid-template-columns:1fr}
+ #summary{gap:10px 16px}
 }
 @media(max-width:670px){
- .title{margin:14px 0 12px}.title .muted{display:none}
- .summary{gap:14px 0;padding:14px 0}.kpi strong{font-size:21px}.kpi p{font-size:12px}
- #cards,#cards:has(.job:nth-child(3):last-child),#cards:has(.job:nth-child(2):last-child),#cards:has(.job:only-child){grid-template-columns:minmax(0,1fr)}
- .job{padding:12px 14px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:5px 9px}
- .job>span{grid-column:1 / -1}.job .jobname{grid-column:1;display:block;margin:0}.job .jobname small{display:block;max-width:100%;margin-top:3px}
- .job .trend{grid-column:2;grid-row:2 / span 2;padding:0;border:0;text-align:right;justify-content:flex-end;gap:8px}
- .trend .score{font-size:24px}.job .mini{display:none}
- .job .meta{margin-top:2px;font-size:11px}.job .track{margin:0}
- .job .progress{grid-column:1;justify-content:flex-start;align-items:baseline;flex-wrap:wrap;gap:5px;font-size:12px}
- .job .progress small,.job .progress>b,.job .trend small{font-size:11px}
- .job .jobname b{font-size:15px}.job .gpu{padding:4px 6px}
+ .wrap{padding:0 12px}
+ .title{margin:13px 0 11px;gap:9px}.heading{gap:6px 9px}
+ .title .muted,#axisHelp{display:none}
+ h1{font-size:22px}h2{font-size:17px}
+ #stamp{font-size:11px}
+ #jobsHead{padding-bottom:10px}.filters{flex:1 0 100%}
+ #filter,.search input{font-size:12px}.filters select{padding:5px 7px}
+ .search input{width:100%}
  #view button{padding:5px 6px}#view button span{display:none}
- .filters select{padding:6px}.filters .search{padding:0 6px}
- #chartTabs{margin:0}.binding{grid-template-columns:repeat(2,minmax(0,1fr))}
- #audit summary{font-size:11px}#audit summary svg:first-child{display:none}
- #auditBox{padding:0 12px}
- #jobsHead h2{font-size:15px}.lower{margin:13px 0;gap:13px}
+ #auditBox{padding:0 12px}#jobTools{gap:6px}
+ .binding{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #cards{grid-template-columns:1fr;gap:11px}
+ #cards .job,#cards:has(.job:only-child) .job{padding:13px 14px 0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px 7px;align-items:center}
+ #cards .jobTop,#cards .jobStats,#cards .track,#cards .eta,#cards .progress{grid-column:1/-1}
+ #cards .jobname{margin:6px 0 0;gap:5px}#cards .jobname b{font-size:16px}#cards .jobname svg{display:none}
+ #cards .job .host{font-size:11px}
+ #cards .job .gpu{font-size:17px}
+ #cards .job .trend,#cards:has(.job:only-child) .trend{grid-column:2;grid-row:2 / 4;justify-content:end;text-align:right;margin:0;border:0;padding:0}
+ #cards .trend .score{font-size:27px;letter-spacing:-.6px}
+ #cards .trend small,#cards .delta{font-size:11px}
+ #cards .mini{display:none}#cards .job .track{margin:0;height:6px}
+ #cards .job .progress{margin-top:7px}
+ #cards .job .eta{margin:1px 0 5px;font-size:11px}
+ #cards:has(.job:only-child) .job .eta{margin:2px 0 5px}
+ #cards .job .jobStats,#cards:has(.job:only-child) .job .jobStats{padding:8px 0 10px}
+ #cards .jobStats span{gap:0}
+ #cards .jobStats b{font-size:13px}
+ #cards .jobStats small{font-size:11px}
+ #cards:has(.job:only-child) .job :is(.progress,.track,.eta,.jobStats){grid-column:1/-1;grid-row:auto;margin-top:0}
+ #summary{justify-content:flex-start;padding:10px 0;gap:5px 10px}
+ #summary span{font-size:11px;gap:4px}#summary b{font-size:12px}#summary svg{display:none}
+ #curveHead{margin-top:14px;gap:8px}#curveHead .controls{gap:6px}
+ .textbtn{font-size:12px;padding:3px}
+ .choice{max-width:100%}.choice label{font-size:12px;padding:6px}
+ .plotTitle{font-size:12px;padding:0 1px 7px;gap:3px}
+ .plotTitle b{font-size:12px}.plotTitle svg{display:none}
+ .plot{height:105px}.plot text{font-size:10px}
+ .plotCell{padding:0 5px}
+ .wide .plotGrid{grid-template-columns:1fr;gap:16px 0}
+ .wide .plotCell{border:0}.wide .plotTitle{padding:4px 10px;font-size:14px}
+ .wide .plot{height:164px}
+ .focusTop{padding:11px 12px}.focusTop h2{font-size:14px}
+ #focusBody{padding:0 9px 8px}#focusBody .lower{margin:10px 0;gap:10px}
+ #spotlight .trend .score{font-size:34px}
+ #zoomPlot{margin:12px 8px}
 }
-@media print{.job{display:block!important;break-inside:avoid}.job .mini{display:none}#cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media print{button.job,button.runTitle,button.plotCell{display:block}#curveHead .controls{display:none}.chartRow{break-inside:avoid}}
+
+/* Compare archived runs without mixing them into live training statistics. */
+.button.action{background:#2258c7;border-color:#2258c7;color:white}
+.button.action:hover{background:#194ab3}
+header .button.action{background:#3770dd;border-color:#5a87dd}
+#curveHead .button{gap:6px;font-size:13px;padding:6px 10px}
+#archiveReset{font-size:12px}
+#comparison{overflow:auto;margin-bottom:14px}
+.compareRow{display:grid;grid-template-columns:minmax(206px,2fr) 1fr .65fr 1.25fr repeat(4,.85fr);align-items:center;min-width:880px;gap:14px;padding:10px 18px;font-size:13px}
+.compareRow:not(:first-child){border-top:1px solid #e5eaf1}
+.compareRow small{display:block;color:var(--dim)}
+.compareHeader{background:#f9fbfe;color:#576b86;font-weight:600}
+.comparisonName{display:flex;gap:8px;align-items:center;overflow-wrap:anywhere}
+.comparisonName i{color:var(--rc)}
+.legacyName{display:block;overflow-wrap:anywhere;word-break:break-word;font-size:11px;color:#596c84}
+#historyDialog{width:min(780px,95vw);background:white}
+.dialogContent{padding:17px 20px}
+.edit{background:#fff;border:1px solid #d0dbe9;border-radius:8px;padding:7px 11px;cursor:text;min-width:0;height:36px}
+#historySearch{width:100%}
+#historyNote,#feedbackHint{color:#526789;font-size:13px;margin:12px 0}
+#historyRows{max-height:52dvh;overflow:auto;margin:5px 0 14px}
+.entry{display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:12px;align-items:center;border-bottom:1px solid #e3eaf1;padding:13px 8px;cursor:pointer}
+.entry input{accent-color:var(--blue);width:16px;height:16px;margin:0}
+.entry:has(:checked),.entry:hover{background:#eff5ff}
+.entry b,.entry small{display:block;overflow-wrap:anywhere}
+#feedback{background:#fff;width:min(1050px,95vw)}
+#feedbackRun{flex:1;min-width:120px;max-width:100%;text-overflow:ellipsis}
+#feedbackStep{width:112px}
+#stepSlider{flex:1;min-width:90px;accent-color:var(--blue)}
+#pointControls{padding-top:13px}
+#feedbackStats{background:#eff5ff;border-radius:9px;display:grid;grid-template-columns:repeat(6,1fr);gap:9px;padding:14px 16px}
+#feedbackStats:empty{display:none}
+#feedbackStats strong{display:block;font-size:19px}
+#feedbackText{height:clamp(130px,42dvh,570px);width:100%;margin:12px 0;padding:14px 16px;resize:vertical;color:#1a314f;background:#fafcfe;border:1px solid #d6e1ed;border-radius:9px;font:13px/1.85 ui-monospace,Consolas,"Microsoft YaHei",monospace}
+#feedback .controls small{margin-right:auto}
+#zoomHint{font-size:13px;color:var(--dim);margin:0 22px 16px}
+#zoomPlot.pick{cursor:crosshair}
+#focusExport{margin-left:auto}
+#focusTitle{min-width:0}
+#focus .focusTop .button{font-size:12px}
+@media(max-width:840px){#axisHelp{display:none}.dialogContent{padding:12px}
+ #feedbackStats{grid-template-columns:repeat(3,1fr)}
+ #curveHead .controls{gap:6px}#feedbackStats strong{font-size:16px}
+ .entry{grid-template-columns:18px minmax(0,1fr);gap:4px 10px}.entry>.muted{grid-column:2}
+ #stepSlider{order:1;flex-basis:100%}
+ #curveHead .button,.textbtn{font-size:12px;padding:5px}
+ #feedback .controls{gap:6px}#feedbackRun{width:90px}
+ #focusTitle{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ #feedbackStep{width:80px}
+ #feedback .controls small{display:none}
+}
+@media(max-width:670px){#exportText{padding:5px 8px}#exportText svg{display:none}
+ #exportText span{font-size:12px}#exportText span b{font-weight:550}
+ header .brand{font-size:14px;gap:5px}header .controls{flex-wrap:nowrap}
+ #feedbackWindow{padding:4px}#feedbackText{font-size:12px;height:clamp(130px,31dvh,360px)}
+ #curveHead .controls{width:100%}#chartModes{margin-left:auto}
+}
+@media(max-width:380px){header .brand svg,#exportText span b{display:none}}
 </style>
 </head>
 <body>
 <header><div class="wrap between">
 <div class="brand"><svg viewBox="0 0 34 34" width="31" height="31" aria-hidden="true"><path d="M3 27h8v-8h8v-8h8V3" fill="none" stroke="#58dfc2" stroke-width="4" stroke-linejoin="round"/><path d="M17 29h11V18" fill="none" stroke="#94baff" stroke-width="4" stroke-linejoin="round"/></svg>Forget-Me-Not <span>T1 &nbsp; / &nbsp; 训练监控</span></div>
-<div class="controls"><i class="dot" id="live"></i><span id="statusText">正在连接</span><button class="button" id="refresh" title="重新读取监控数据" aria-label="刷新"></button><a id="save" class="button" href="/snapshot.html" title="下载全部任务的离线 HTML 快照" aria-label="导出快照"></a></div>
+<div class="controls"><i class="dot" id="live"></i><span id="statusText">正在连接</span><button class="button" id="refresh" title="重新读取监控数据" aria-label="刷新"></button><button class="button action" id="exportText" disabled><span>导出<b>进度与效果</b></span></button><a id="save" class="button" href="/snapshot.html" title="下载已加载任务的离线 HTML 快照" aria-label="导出快照"></a></div>
 </div></header>
 <main class="wrap">
 <div id="alert" hidden role="status"></div>
-<div class="between title"><div><h1 style="display:inline">多卡训练总览</h1><small id="stamp"></small></div><div class="controls"><span class="muted">统计范围</span><div id="windows" class="tabs"></div></div></div>
-<section class="summary panel" id="summary"></section>
 <section id="jobs">
-<div class="between panelhead" id="jobsHead">
-<div id="jobTools"><div class="flex"><h2>训练任务</h2><span id="count" class="count">0</span></div>
-<details id="audit" hidden><summary aria-controls="auditBox"><svg width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.8"><path d="M3 4h18v14H3zM7 9h2m3 0h5M7 13h2m3 0h5M9 21h6"/></svg>设备核对<span id="auditStatus"></span><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M7 4l6 6-6 6"/></svg></summary></details></div>
-<div class="controls filters"><label class="search"><span id="glass"></span><input type="search" id="search" placeholder="搜索 GPU、任务或主机" aria-label="搜索 GPU、任务或主机"></label>
-<select id="filter" aria-label="任务状态"><option value="">全部状态</option><option value="planned" id="planned" hidden>计划内任务</option><option value="fresh">有更新</option><option value="stale">更新滞后</option><option value="done">已达目标</option><option value="waiting">等待数据</option><option value="error">读取异常</option><option value="check">待核对</option></select>
-<div class="tabs" id="view" role="group" aria-label="视图切换"><button id="gridBtn" aria-label="卡片视图" title="卡片视图"></button><button id="listBtn" aria-label="列表视图" title="列表视图"></button></div></div>
+<div class="between title">
+ <div class="flex heading"><h1 id="title">活跃训练</h1><span class="count" id="count">0</span><span id="stamp"></span></div>
+ <div class="controls"><span class="muted">统计范围</span><div id="windows" class="tabs"></div></div>
+</div>
+<div class="between" id="jobsHead">
+ <div class="controls filters">
+  <select id="filter" aria-label="任务范围">
+   <option value="active" selected>当前活跃</option><option value="running">本机运行中</option>
+   <option value="fresh">有新日志</option><option value="planned" id="planned" hidden>计划内任务</option>
+   <option value="stale">更新滞后</option><option value="waiting">等待数据</option><option value="done">已达目标</option>
+   <option value="alert">滞后或异常</option><option value="error">读取异常</option><option value="check">待核对</option><option value="all">全部已加载</option>
+  </select>
+  <label class="search"><span id="glass"></span><input type="search" id="search" placeholder="搜索 GPU、任务或主机" aria-label="搜索 GPU、任务或主机"></label>
+  <div class="tabs" id="view" role="group" aria-label="视图切换"><button id="gridBtn" aria-label="卡片视图" title="卡片视图"></button><button id="listBtn" aria-label="列表视图" title="列表视图"></button></div>
+ </div>
+ <div class="controls" id="jobTools">
+ <button class="notice" id="lateBtn" hidden></button>
+ <details id="audit" hidden><summary aria-controls="auditBox"><span id="chip"></span>设备核对<span id="auditStatus"></span><span id="arrow"></span></summary></details></div>
 </div>
 <div id="auditBox" class="panel" hidden><div id="auditList"></div>
-<p>核对范围包括全部任务。优先按计划中的完整 UUID 比对，纯数字计划只对照记录卡号。手动标签不作为实际设备的依据。近期有更新的记录指向同一设备时提示疑似共卡。卡号可能受容器映射影响，请在训练主机上用 <code>nvidia-smi</code> 复核实际占用。</p>
+<p>设备核对覆盖已加载的任务及分卡计划。优先比对完整 UUID，纯数字计划只对照记录卡号。手动标签不能证明实际设备。共卡提示请在训练主机上用 <code>nvidia-smi</code> 复核。</p>
 </div>
 <div id="cards"></div>
 <div class="panel scroll" id="tableView" hidden><table><thead><tr id="cols"></tr></thead><tbody id="rows"></tbody></table></div><div id="tableEmpty"></div>
+<div id="summary"></div>
 </section>
 <div id="dataBlocks" hidden>
-<div class="lower">
-<section class="chart panel"><div class="panelhead between"><div><h2>多任务趋势</h2><small id="chartSub"></small></div><div id="chartTabs" class="tabs"></div></div>
-<div class="chartbox" id="plot"><div id="tooltip" hidden></div></div><div id="legend"></div></section>
-<section class="panel details" id="details"></section>
+<section id="trends">
+ <div id="curveHead" class="between">
+  <div class="flex"><h2>训练曲线</h2><span class="muted" id="selectedCount"></span><span id="axisHelp" class="muted">横轴为轮次，虚线为晋级参考</span></div>
+  <div class="controls">
+   <button class="button" id="archiveOpen">对比历史</button><button id="archiveReset" class="textbtn" hidden>移除历史</button><button class="textbtn" id="all">全选</button><button class="textbtn" id="clear">清空</button>
+   <div class="tabs" id="chartModes" role="group" aria-label="曲线显示方式"></div>
+  </div>
+ </div>
+ <div id="choices" aria-label="选择曲线对应的实验" role="group"></div>
+ <div id="comparison" class="panel" hidden></div><div id="primary"></div>
+ <div id="diagnostics" hidden><h2>失败与偏移</h2><div id="secondary"></div></div>
+</section>
+<section id="reportBox" class="panel"><div class="panelhead between"><h2>训练摘要</h2><button id="copy" class="button">复制摘要</button></div><div class="report" id="report"></div></section>
 </div>
-<section class="panel" id="inspect"><div class="panelhead between"><h2>运行指标</h2><small id="inspectName"></small></div><div class="metrics" id="metrics"></div></section>
-<section class="panel"><div class="panelhead between"><h2>训练摘要</h2><button id="copy" class="button">复制摘要</button></div><div class="report" id="report"></div></section>
-</div>
-<footer>数据源为 TensorBoard 标量或训练目录中的 metrics.jsonl，点击卡片或列表行切换详情。<details><summary>统计口径与状态说明</summary><div id="help"></div></details></footer>
+<footer><div id="footnote"></div><details><summary>统计口径与状态说明</summary><div id="help"></div></details></footer>
 </main>
+<dialog id="focus" aria-labelledby="focusTitle">
+ <div class="between focusTop"><h2 id="focusTitle"></h2><button class="button action" id="focusExport">选择轮次导出</button><button class="button" id="closeFocus" aria-label="关闭详情">关闭 ✕</button></div>
+ <div id="focusBody">
+  <div class="lower">
+   <section id="spotlight"></section>
+   <section class="panel details" id="details"></section>
+  </div>
+  <div id="focusChart"></div>
+  <section class="panel" id="inspect"><div class="panelhead between"><h2>运行指标</h2><small id="inspectName"></small></div><div class="metrics" id="metrics"></div></section>
+ </div>
+</dialog>
+<dialog id="zoom" aria-labelledby="zoomTitle">
+ <div class="between focusTop"><h2 id="zoomTitle"></h2><button class="button" id="closeZoom" aria-label="关闭曲线">关闭 ✕</button></div>
+ <div id="zoomLegend"></div><div id="zoomPlot"></div><p id="zoomHint"></p>
+</dialog>
+
+<dialog id="historyDialog" aria-labelledby="historyTitle">
+ <div class="between focusTop"><h2 id="historyTitle">选择历史实验</h2><button class="button" id="closeHistory">取消</button></div>
+ <div class="dialogContent">
+  <input type="search" id="historySearch" class="edit" placeholder="搜索实验目录、日期或已知卡号" aria-label="搜索历史实验">
+  <p id="historyNote" role="status"></p>
+  <div id="historyRows"></div>
+  <div class="between"><span class="muted" id="historyNum"></span><button class="button action" id="historyApply">应用对比</button></div>
+ </div>
+</dialog>
+<dialog id="feedback" aria-labelledby="feedbackTitle">
+ <div class="between focusTop"><h2 id="feedbackTitle">训练进度与效果</h2><button class="button" id="closeFeedback">关闭 ✕</button></div>
+ <div class="dialogContent">
+  <div class="controls"><select id="feedbackRun" aria-label="选择训练实验"></select>
+   <select id="feedbackWindow" aria-label="反馈统计窗口"><option value="20">近 20 轮</option><option value="100">近 100 轮</option><option value="500">近 500 轮</option></select>
+  </div>
+  <div id="pointControls" class="controls">
+   <label for="feedbackStep">截止轮次</label>
+   <input class="edit" type="number" id="feedbackStep" required step="1">
+   <input type="range" id="stepSlider" aria-label="拖动选择截止轮次" step="1">
+   <button class="textbtn" id="lastStep"></button>
+   <button class="button" id="requestPoint">查看</button>
+  </div>
+  <p id="feedbackHint" role="status"></p>
+  <div id="feedbackStats"></div>
+  <textarea readonly id="feedbackText" aria-label="可复制的训练反馈文本"></textarea>
+  <div class="controls">
+   <small>发送前请核对实验名称</small>
+   <button class="button" id="copyText">复制反馈</button><button class="button action" id="saveText">下载 TXT</button>
+  </div>
+ </div>
+</dialog>
+
 <script>
 'use strict';
 const snapshot=/*BOOT_DATA*/null;
@@ -277,12 +497,13 @@ const unit=(n,u,p=0)=>ok(n)?fmt(n,p)+u:'—';
 const no=(x)=>Math.min(100,Math.max(0,x));
 const clock=t=>new Date(t*1000).toLocaleString('zh-CN',{hour12:false});
 const elapsed=s=>s<60?Math.floor(Math.max(s,0))+' 秒':s<3600?Math.floor(s/60)+' 分钟':s<86400?fmt(s/3600,1)+' 小时':fmt(s/86400,1)+' 天';
-const windows=[20,100,500], metrics=['成功率','奖励','等级','吞吐'];
+const windows=[20,100,500];
 const palette=['#2c60d4','#009887','#e07b26','#8662df','#d35178','#2587b3','#839a26','#ab5c43'];
 const labels={bridge:'连续楼梯',toys:'玩具往返',stairs:'旧单坡',stones:'踏石',flat:'平地'};
 const modes={direct:'速度',waypoint:'五点',route:'路线纠偏'};
-const statusNames={fresh:'有更新',done:'已达目标',stale:'更新滞后',waiting:'等待数据',error:'读取异常'};
+const statusNames={fresh:'近期更新',done:'已达目标',stale:'更新滞后',waiting:'等待数据',error:'读取异常'};
 const icons={
+ history:'M3 11a9 9 0 1 1 3 8 M3 4v7h7 M12 7v6l4 2',
  refresh:'M20 11a8 8 0 1 0-2.3 6.6 M20 4v7h-7',
  download:'M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5',
  search:'M16 16l5 5 M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0',
@@ -292,14 +513,15 @@ const icons={
  stack:'M12 3 2 8l10 5 10-5-10-5z M2 12l10 5 10-5 M2 16l10 5 10-5',
  grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
  list:'M3 5h2M3 12h2M3 19h2M9 5h12M9 12h12M9 19h12',
+ expand:'M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6',
  arrow:'m9 6 6 6-6 6'
 };
 function icon(key,w=16){return `<svg width="${w}" height="${w}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[key]}"/></svg>`}
 const colors=new Map();
 function color(r){if(!colors.has(r.id))colors.set(r.id,palette[colors.size%palette.length]);return colors.get(r.id)}
-let model=null,runs=[],selected,win=100,metric=0,sortKey='gpu',order=1,networkError='',timer=0;
+let model=null,runs=[],selected,win=100,sortKey='gpu',order=1,networkError='',timer=0;
 let grid=true,checks=new Map();
-try{grid=localStorage.getItem('t1-grid')!=='false'}catch{}
+if(!snapshot)try{grid=localStorage.getItem('t1-grid-v3')!=='false'}catch{}
 const stats=r=>r.windows[win];
 function gpu(r){
  const label=(!r.device.mapped&&checks.get(r.id)?.verified)||r.device.label||'—';
@@ -331,20 +553,33 @@ function tabBar(id,items,active,fn){
  html(id,items.map((s,i)=>`<button class="${i===active?'on':''}" aria-pressed="${i===active}">${s}</button>`).join(''));
  [...$(id).children].forEach((el,i)=>el.onclick=()=>fn(i));
 }
-function kpi(kind,label,value,hint,c,t){
- return `<div class="kpi"><div class="ico" style="--c:${c};--t:${t}">${icon(kind,23)}</div><div><p>${label}</p><strong>${value}</strong><small>${hint}</small></div></div>`;
+const active=r=>r.status!=='done'&&(r.running||r.status==='fresh'&&r.activity!=='history');
+const age=r=>r.updated?elapsed(model.generated-r.updated)+'前':'';
+function state(r){
+ if(r.running && r.status==='waiting')return '启动中';
+ if(r.running && r.status==='fresh')return '训练中';
+ return statusNames[r.status];
 }
 function summary(){
- const active=runs.filter(r=>r.status==='fresh'), finished=runs.filter(r=>r.status==='done').length;
- const sum=key=>runs.reduce((a,r)=>a+(stats(r)[key]||0),0);
- const wins=sum('successes'), n=sum('episodes'), throughput=active.map(r=>stats(r).samples_per_s).filter(ok);
- const defined=runs.filter(r=>r.target), steps=defined.reduce((a,r)=>a+Math.min(r.target,r.step),0),total=defined.reduce((a,r)=>a+r.target,0);
- const nLate=runs.filter(r=>r.status==='stale'||r.status==='error').length;
- html('summary',
- kpi('chip','近期有更新',`${active.length} <span>/ ${runs.length} 项</span>`,`${finished} 已达目标 · ${nLate} 滞后或异常`,'#2460c5','#e9f1ff')+
- kpi('stack','总训练进度',total?pct(steps/total):'—',total?`${fmt(steps)} / ${fmt(total)} 轮${defined.length<runs.length?' · 部分':''}`:'等待训练目标','#7054c6','#f1ecff')+
- kpi('check',`近 ${win} 轮综合成功率`,n?pct(wins/n):'—',n?`${fmt(wins)} / ${fmt(n)} 回合`:'暂无结束回合','#008775','#e2f7f2')+
- kpi('speed','活跃任务总吞吐',throughput.length?fmt(throughput.reduce((a,b)=>a+b,0))+' <span>样本/秒</span>':'—',`计入 ${throughput.length} 项 · 近 ${win} 轮均值`,'#b26b1f','#fff2dd'));
+ const sum=k=>runs.reduce((n,r)=>n+(stats(r)[k]||0),0);
+ const total=sum('episodes'),won=sum('successes');
+ const targets=runs.filter(r=>r.target),goal=targets.reduce((n,r)=>n+r.target,0);
+ const steps=targets.reduce((n,r)=>n+Math.min(r.step,r.target),0);
+ const speeds=runs.filter(r=>r.status==='fresh').map(r=>stats(r).samples_per_s).filter(ok);
+ const cell=(key,label,value,hint)=>`<span title="${esc(hint)}">${icon(key,16)}${label}<b>${value}</b></span>`;
+ html('summary',runs.length>1?
+  cell('check',`近 ${win} 轮综合成功率`,total?pct(won/total):'—',`${fmt(won)} / ${fmt(total)} 回合`)+
+  cell('stack','总进度',goal?pct(steps/goal):'—',`${fmt(steps)} / ${fmt(goal)} 轮`)+
+  cell('speed','总吞吐',speeds.length?fmt(speeds.reduce((a,b)=>a+b,0))+' 样本/秒':'—',`统计有新日志的 ${speeds.length} 项`):'');
+ const scope=$('filter').value;
+ const local=runs.filter(r=>r.running).length;
+ const last=model.runs.filter(r=>r.status==='stale'||r.status==='error');
+ $('title').textContent=scope==='active'?'活跃训练':$('filter').selectedOptions[0].textContent;
+ $('count').textContent=runs.length;
+ $('lateBtn').hidden=!last.length;
+ $('lateBtn').textContent=`${last.length} 项滞后或异常`;
+ $('stamp').textContent=[snapshot?'离线快照':null,local?`${local} 个本机进程`:null,clock(model.generated)].filter(Boolean).join('  ·  ');
+ $('footnote').textContent=`TensorBoard / metrics.jsonl · ${model.include_history?'已启用历史读取':`已跳过 ${fmt(model.history_excluded||0)} 个历史实验`} · ${snapshot?'快照保留导出时的状态。':'“训练中”表示已在本机确认训练进程且有近期更新。“近期更新”仅表示日志在更新。'}`;
 }
 function spark(r){
  const pts=r.history.slice(-44).map(p=>p[windows.indexOf(win)+1]);
@@ -354,7 +589,7 @@ function spark(r){
  return `<svg class="spark" width="74" height="25" viewBox="0 0 74 25"><path d="${path}" fill="none" stroke="${color(r)}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 const deviceIssues={
- missing:'未发现日志',scanning:'扫描中',ambiguous:'同名任务，请指定完整名称',duplicate:'重复指定任务',
+ history:'历史任务未加载',missing:'未发现日志',scanning:'扫描中',ambiguous:'同名任务，请指定完整名称',duplicate:'重复指定任务',
  mismatch:'分配不符',uuid_unknown:'UUID 待核对',uuid_mismatch:'UUID 不符',index_unknown:'卡号待核对',
  stale:'更新滞后',waiting:'等待数据',error:'读取异常',unknown:'物理卡未知',label_conflict:'标签与记录不符',shared:'疑似共卡'
 };
@@ -397,12 +632,12 @@ function audit(){
   </div>`;
  }).join(''));
 }
-function miniTrend(r){
+function miniTrend(r,enlarged){
  const pts=r.history.map(d=>d[windows.indexOf(win)+1]), values=pts.filter(ok);
  if(values.length<2)return '';
  const lo=Math.max(0,Math.min(...values)-.03), hi=Math.min(1,Math.max(...values)+.03);
  const w=128,bottom=48,first=r.history[0][0],duration=r.history.at(-1)[0]-first;
- const id='shade-'+r.id;
+ const id=(enlarged?'largeshade-':'shade-')+r.id;
  let line='',area='',x,y,open=false;
  pts.forEach((v,i)=>{
   if(!ok(v)){open=false;return}
@@ -421,35 +656,63 @@ function miniTrend(r){
   <circle cx="${x}" cy="${y}" r="3.1" fill="${color(r)}" stroke="white" stroke-width="1.3"/>
  </svg>`;
 }
-function card(r){
- const a=stats(r),p=progress(r),l=r.latest,d=r.device,check=checks.get(r.id);
- const active=selected===r.id, level=ok(l.level)?'L'+l.level:'—';
- const ago=r.updated?elapsed(model.generated-r.updated)+'前':'';
- const host=d.host||r.source, info=stageInfo(r);
- const note=check.issues[0]||(d.mapped?'手动标签':d.inferred?'本机推断':r.warning?'日志提示':null);
- return `<button type="button" class="job panel${active?' chosen':''}" style="--rc:${color(r)}" aria-pressed="${active}" data-run="${r.id}" title="${esc([r.name,host,sourceHint(d),...check.issues].join(' · '))}">
-  <span class="between">
-   <span class="gpu">${icon('chip',17)}<b>${esc(gpu(r))}</b></span>
-   <span class="status ${r.status}"><i class="dot"></i>${statusNames[r.status]} ${ago?`<small>${ago}</small>`:''}</span>
+function card(r,enlarged=false){
+ const a=stats(r),p=progress(r),l=r.latest,d=r.device,check=checks.get(r.id)||{issues:[]};
+ const level=ok(l.level)?'L'+l.level:'—', info=stageInfo(r).replace(' 个玩具',' 件');
+ const note=check.issues[0]||(r.warning?'日志提示':d.mapped?'手动标签':d.inferred?'本机推断':'');
+ const host=[d.host||r.source,(r.writer_pid||d.pid)?`PID ${r.writer_pid||d.pid}`:''].filter(Boolean).join(' · ');
+ const tag=enlarged?'div':'button';
+ const failure=reasons(a).filter(o=>o.label!=='成功').sort((x,y)=>y.n-x.n)[0];
+ const failureText=!a.episodes?'等待回合结束':failure?`${failure.label} ${pct(failure.n/a.episodes)}`:'全部成功';
+ return `<${tag} class="job panel" style="--rc:${color(r)}" ${enlarged?'':`type="button" data-run="${r.id}" aria-label="放大 ${esc(short(r))} 训练详情"`} title="${esc([r.name,host,sourceHint(d),...check.issues].join(' · '))}">
+  <span class="between jobTop">
+   <span class="gpu">${icon('chip',20)}<b>${esc(gpu(r))}</b></span>
+   <span class="status ${r.status}"><i class="dot"></i>${state(r)} <small>${age(r)}</small></span>
   </span>
-  <span class="between jobname">
-   <span class="name"><b>${esc(terrain(r))}</b>${r.mode?`<span class="tag">${esc(modes[r.mode]||r.mode)}</span>`:''}</span>
-   <small class="${note?'warn':''}">${esc(note||host)}</small>
-  </span>
+  <span class="jobname name"><b>${esc(terrain(r))}</b>${r.mode?`<span class="tag">${esc(modes[r.mode]||r.mode)}</span>`:''}${enlarged?'':icon('expand',17)}</span>
+  <span class="host ${note?'warn':''}">${esc([note,host].filter(Boolean).join(' · '))}</span>
   <span class="between trend">
    <span><small>近 ${win} 轮${r.terrain==='toys'?'零碰撞':''}成功率</small>
    <span class="score">${pct(a.success_rate)}</span>
    <span class="delta ${a.delta>0?'up':a.delta<0?'down':''}">${change(a.delta)}</span> <small>${fmt(a.successes)}/${fmt(a.episodes)}</small></span>
-   ${miniTrend(r)}
+   ${miniTrend(r,enlarged)}
   </span>
   <span class="between progress"><span><b>${fmt(r.step)}</b><small> / ${fmt(r.target)} 轮</small></span><b>${pct(p)}</b></span>
   <span class="track"><i style="width:${no((p||0)*100)}%"></i></span>
-  <span class="between meta"><span>${level}${info&&info!=='—'?' · '+esc(info):''}</span><span>${fmt(a.samples_per_s)} 样本/秒</span><span>${eta(r)}</span></span>
- </button>`;
+  <span class="between eta"><span>${eta(r)}</span><span>${failureText}</span></span>
+  <span class="jobStats">
+   <span><small>课程</small><b>${level}${info&&info!=='—'?' · '+esc(info):''}</b></span>
+   <span><small>平均奖励</small><b>${fmt(a.reward,2)}</b></span>
+   <span><small>样本/秒</small><b>${fmt(a.samples_per_s)}</b></span>
+  </span>
+ </${tag}>`;
+}
+function matchesScope(r,f){
+ switch(f){
+  case 'active':return active(r);
+  case 'running':return !!r.running;
+  case 'planned':return !!checks.get(r.id).plan;
+  case 'check':return checks.get(r.id).issues.length>0;
+  case 'alert':return ['stale','error'].includes(r.status);
+  case 'all':return true;
+  default:return r.status===f;
+ }
+}
+function orderRuns(){
+ const q=$('search').value.toLowerCase().trim(), f=$('filter').value;
+ const val=r=>({gpu:gpu(r),task:desc(r),updated:r.updated,progress:progress(r),rate:stats(r).success_rate,level:r.latest.level,sps:stats(r).samples_per_s}[sortKey]);
+ runs=model.runs.filter(r=>matchesScope(r,f)&&[short(r),r.name,r.device.host,r.source,r.terrain,r.device.uuid,r.device.recorded,r.device.pid,r.writer_pid].join(' ').toLowerCase().includes(q));
+ runs.sort((a,b)=>{
+  const x=val(a),y=val(b);
+  if(x==null||y==null)return (x==null)-(y==null);
+  if(sortKey==='gpu'&&f==='active'&&!!a.running!==!!b.running)return Number(!!b.running)-Number(!!a.running);
+  return order*(typeof x==='string'?x.localeCompare(y,'zh-CN',{numeric:true}):x-y);
+ });
+ runs.forEach(color);
 }
 function switchView(next){
  grid=next;
- try{localStorage.setItem('t1-grid',String(grid))}catch{}
+ if(!snapshot)try{localStorage.setItem('t1-grid-v3',String(grid))}catch{}
  render();
 }
 function view(){
@@ -457,7 +720,8 @@ function view(){
  $('tableView').hidden=grid;
  $('gridBtn').setAttribute('aria-pressed',grid);
  $('listBtn').setAttribute('aria-pressed',!grid);
- html('cards',grid?runs.map(card).join(''):'');
+ $('cards').style.setProperty('--columns',Math.min(4,Math.max(1,runs.length)));
+ html('cards',grid?runs.map(r=>card(r)).join(''):'');
  $('cards').querySelectorAll('button').forEach(b=>b.onclick=()=>choose(b.dataset.run));
 }
 function headers(){
@@ -470,34 +734,17 @@ function row(r){
  const ago=r.updated?elapsed(model.generated-r.updated)+'前':'—';
  const issue=checks.get(r.id).issues[0];
  const hint=device.mapped?'手动映射':device.inferred?'本机训练进程识别':gpu(r).startsWith('cuda')?'逻辑编号，物理卡未知':'训练配置';
- return `<tr tabindex="0" data-run="${r.id}" class="${selected===r.id?'selected':''}" aria-selected="${selected===r.id}" style="--rc:${color(r)}">
+ return `<tr tabindex="0" data-run="${r.id}" style="--rc:${color(r)}">
  <td title="${esc(hint)}"><div class="device">${icon('chip',15)}<span class="clipname" title="${esc(gpu(r))}">${esc(gpu(r))}</span></div><small class="clipname" title="${esc(device.host||r.source)}">${issue?'<span class="warn">'+esc(issue)+'</span>':esc(device.host||r.source)}</small></td>
  <td><div class="name"><i class="dot"></i><b>${esc(terrain(r))}</b>${r.mode?`<span class="tag">${esc(modes[r.mode]||r.mode)}</span>`:''}</div>
  <small class="runname" title="${esc(r.name)}">${esc(r.name)}</small></td>
- <td><span class="status ${r.status}"><i class="dot"></i>${statusNames[r.status]}</span><small title="${r.updated?clock(r.updated):''}">${r.warning?'⚠ ':''}${ago}</small></td>
+ <td><span class="status ${r.status}"><i class="dot"></i>${state(r)}</span><small title="${r.updated?clock(r.updated):''}">${r.warning?'⚠ ':''}${ago}</small></td>
  <td><div class="between"><span><b>${fmt(r.step)}</b><span class="muted"> / ${fmt(r.target)}</span></span><b style="color:${color(r)};font-size:12px">${pct(progressPct)}</b></div>
  <div class="track"><i style="width:${no((progressPct||0)*100)}%"></i></div><small>${eta(r)}</small></td>
  <td><div class="flex"><b class="rate">${pct(a.success_rate)}</b>${spark(r)}</div><span class="tiny">${fmt(a.successes)} / ${fmt(a.episodes)}</span> <span class="delta ${a.delta>0?'up':a.delta<0?'down':''}">${change(a.delta)}</span></td>
  <td><b>${ok(l.level)?'L'+l.level:'—'}</b><small>${esc(sub)}</small></td>
  <td><b>${fmt(a.samples_per_s)}</b><small>${r.num_envs?fmt(r.num_envs)+' 环境':'—'}</small></td>
  <td>${icon('arrow')}</td></tr>`;
-}
-function choose(id){
- selected=id;render();
- if(innerWidth<931||$('details').getBoundingClientRect().top>innerHeight-80){
-  $('details').scrollIntoView({behavior:'smooth',block:'start'});
- }
-}
-function orderRuns(){
- const q=$('search').value.toLowerCase().trim(), f=$('filter').value;
- const val=r=>({gpu:gpu(r),task:desc(r),updated:r.updated,progress:progress(r),rate:stats(r).success_rate,level:r.latest.level,sps:stats(r).samples_per_s}[sortKey]);
- runs=model.runs.filter(r=>(!f||r.status===f||f==='planned'&&checks.get(r.id).plan||f==='check'&&checks.get(r.id).issues.length)&&[short(r),r.name,r.device.host,r.source,r.terrain,r.device.uuid,r.device.recorded,r.device.pid].join(' ').toLowerCase().includes(q));
- runs.sort((a,b)=>{
-  const x=val(a),y=val(b);
-  if(x==null||y==null)return (x==null)-(y==null);
-  return order*(typeof x==='string'?x.localeCompare(y,'zh-CN',{numeric:true}):x-y);
- });
- if(!runs.some(r=>r.id===selected))selected=(runs.find(r=>r.status==='fresh')||runs[0])?.id;
 }
 const issues=[
  ['successes','成功','#0ba887'],['dirty_arrivals','碰撞到达','#e2ab44'],
@@ -531,7 +778,7 @@ function fields(items,tag='strong'){
 }
 function details(r){
  const a=stats(r),l=r.latest,n=a.episodes,reasonsList=reasons(a);
- const check=checks.get(r.id);
+ const check=checks.get(r.id)||{issues:[]};
  const validation=check.issues.length?[check.plan?'计划 '+check.plan:'',...check.issues].filter(Boolean).join(' · '):null;
  $('details').style.setProperty('--rc',color(r));
  const w=l.window_episodes,v=l.window_wins,threshold=l.promotion_threshold;
@@ -573,83 +820,484 @@ function nearest(data,step){
  for(const point of data)if(!a||Math.abs(point[0]-step)<Math.abs(a[0]-step))a=point;
  return a;
 }
-function draw(){
- const box=$('plot'),old=box.querySelector('svg');
- old?.remove();
- const tip=$('tooltip');tip.hidden=true;
- const width=box.clientWidth,height=box.clientHeight;
+const core=['success','reward','level','sps'],problems=['timeouts','falls','outside','offset'];
+const specs={
+ success:{name:'往返成功率',index:1,rate:true},
+ reward:{name:'平均奖励',index:4,digits:2},
+ level:{name:'课程等级',index:5,level:true},
+ sps:{name:'吞吐 · 样本/秒',index:6},
+ timeouts:{name:'超时率',index:7,rate:true},
+ falls:{name:'摔倒率',index:10,rate:true},
+ outside:{name:'出界率',index:13,rate:true},
+ offset:{name:'横向偏移 · cm',index:16,factor:100,digits:2},
+ kl:{name:'近似 KL',index:17,digits:4}
+};
+const indexOfMetric=k=>specs[k].index+(specs[k].rate?windows.indexOf(win):0);
+const measure=(p,k)=>{const v=p[indexOfMetric(k)];return ok(v)?v*(specs[k].factor||1):null};
+const valueText=(k,v)=>!ok(v)?'—':specs[k].rate?pct(v):specs[k].level?'L'+fmt(v):fmt(v,specs[k].digits||0);
+const tick=(x,dp=0)=>Math.abs(x)>=1000?(x/1000).toFixed(1).replace(/\.0$/,'')+'k':fmt(x,dp);
+function lineScale(list,k){
+ const spec=specs[k];
+ let high=-Infinity,low=Infinity;
+ for(const r of list)for(const p of r.history){
+  const v=measure(p,k);
+  if(ok(v)){high=Math.max(high,v);low=Math.min(low,v)}
+ }
+ if(!ok(high))return null;
+ if(k==='success')return [0,1];
+ if(spec.rate)return [0,Math.min(1,Math.max(.02,Math.ceil(high*10)/10))];
+ if(spec.level)return [0,Math.max(2,Math.ceil(high/2)*2)];
+ const margin=Math.max((high-low)*.1,Math.abs(high)*.025,k==='kl'?.0002:.01);
+ const unit=10**Math.floor(Math.log10(Math.max(margin,.00001)));
+ return [Math.floor((low>=0?Math.max(0,low-margin):low-margin)/unit)*unit,Math.ceil((high+margin)/unit)*unit];
+}
+function plotArea(el,k,list,bounds,big=false){
+ el.onpointermove=el.onpointerleave=null;
+ const width=el.clientWidth,height=el.clientHeight;
  if(!width||!height)return;
- const ix=metric===0?1+windows.indexOf(win):metric+3;
- const vals=runs.flatMap(r=>r.history.map(d=>d[ix]).filter(ok));
- const allX=runs.flatMap(r=>r.history.map(d=>d[0]));
- const first=allX.length?Math.min(...allX):0, last=Math.max(first+1,...allX);
- const min=metric===1&&vals.length?Math.min(0,...vals):0;
- const peak=metric===0?1:Math.max(1,...vals);
- const step=metric===0 ? .25 : metric===2 ? Math.ceil(peak/4) : Math.max(.001,Math.ceil((peak-min)*25)/100);
- const max=metric===0?1:min+4*step;
- const l=width<400?37:50,t=10,w=width-l-20,h=height-t-29;
- const x=v=>l+(v-first)*w/(last-first),y=v=>t+(max-v)*h/(max-min);
- const num=v=>metric===0?pct(v):metric===2?'L'+fmt(v):fmt(v,metric===1?3:0);
- const axis=(v,dec=0)=>Math.abs(v)>=1000?(v/1000).toFixed(1).replace(/\.0$/,'')+'k':fmt(v,dec);
- let shapes='';
- const svg=(s)=>shapes+=s;
- for(let i=0;i<=4;i++){
-  const value=min+i*(max-min)/4,py=y(value);
-  svg(`<line x1="${l}" x2="${l+w}" y1="${py}" y2="${py}" stroke="#e4eaf2" stroke-dasharray="${i?'3 4':'none'}"/><text x="${l-9}" y="${py+4}" font-size="11" fill="#70839c" text-anchor="end">${metric===0?fmt(100*value)+'%':axis(value,metric===1?1:0)}</text>`);
+ const spec=specs[k],left=spec.digits===4?53:41,top=9,w=Math.max(1,width-left-19),h=height-top-23;
+ let first=Infinity,last=-Infinity;
+ for(const r of list)if(r.history.length){
+  first=Math.min(first,r.history[0][0]);
+  last=Math.max(last,r.history.at(-1)[0]);
  }
- const count=Math.min(last-first,width<400?4:6);
- for(let i=0;i<=count;i++){
-  const value=first+Math.round((last-first)*i/count);
-  svg(`<text x="${x(value)}" y="${height-6}" text-anchor="middle" font-size="11" fill="#70839c">${axis(value)}</text>`);
+ if(el.id==='zoomPlot')el.onclick=null;
+ if(!bounds||!ok(first)){el.innerHTML='<span class="noData">暂无记录</span>';return}
+ const [lo,hi]=bounds;
+ const dx=Math.max(1,last-first);
+ const x=v=>left+w*(v-first)/dx,y=v=>top+h*(hi-v)/(hi-lo);
+ const xp=v=>x(v).toFixed(1), yp=v=>y(v).toFixed(1);
+ const parts=[];
+ const label=(px,py,v,align='middle')=>parts.push(`<text x="${px}" y="${py}" text-anchor="${align}">${v}</text>`);
+ const n=big&&!spec.level?4:2;
+ const digits=Math.max(0,Math.min(5,Math.ceil(-Math.log10((hi-lo)/n))+1));
+ for(let j=0;j<=n;j++){
+  const v=lo+(hi-lo)*j/n,py=yp(v);
+  parts.push(`<line class="guide" x1="${left}" x2="${left+w}" y1="${py}" y2="${py}" stroke-dasharray="${j?'3 3':'none'}"/>`);
+  label(left-6,Number(py)+3,spec.rate?fmt(v*100)+'%':spec.level?'L'+fmt(v):tick(v,digits),'end');
  }
- const threshold=runs.find(r=>r.id===selected)?.latest.promotion_threshold;
- if(metric===0&&ok(threshold)&&threshold>0&&threshold<1&&vals.length){
-  const py=y(threshold);
-  svg(`<line x1="${l}" x2="${l+w}" y1="${py}" y2="${py}" stroke="#9b7843" stroke-dasharray="5 4" opacity=".75"/>`);
+ const nx=Math.min(last-first,Math.max(1,Math.min(big?8:4,Math.floor(w/65))));
+ for(let i=0;i<=nx;i++){
+  const v=nx?first+Math.round(dx*i/nx):first;
+  label(xp(v),height-5,dx/Math.max(1,nx)<100?fmt(v):tick(v));
  }
- for(const r of [...runs].sort((a,b)=>(a.id===selected)-(b.id===selected))){
-  let path='',pt,start=false,only=0;
-  for(const d of r.history){
-   if(!ok(d[ix])){start=false;continue}
-   pt=[x(d[0]),y(d[ix])];only++;
-   path+=(start?' L':' M')+pt[0].toFixed(1)+' '+pt[1].toFixed(1);start=true;
+ const thresholds=new Set(list.map(r=>r.latest.promotion_threshold));
+ if(k==='success'&&thresholds.size===1){
+  const t=list[0].latest.promotion_threshold;
+  if(ok(t)&&t>0&&t<1)parts.push(`<line class="threshold" x1="${left}" x2="${left+w}" y1="${yp(t)}" y2="${yp(t)}" stroke-dasharray="5 4"><title>晋级参考 ${pct(t)}</title></line>`);
+ }
+ let any=false;
+ for(const r of list){
+  let path='',under='',lastX=null,lastY,open=false,until=null;
+  const c=color(r);
+  for(const p of r.history){
+   const v=measure(p,k);
+   if(!ok(v)){open=false;continue}
+   const px=xp(p[0]),py=yp(v);
+   if(!open){
+    if(lastX!==null)under+=`L${lastX} ${top+h}Z`;
+    path+=`M${px} ${py}`;under+=`M${px} ${top+h}L${px} ${py}`;
+   }else{
+    const step=spec.level?`H${px}V${py}`:`L${px} ${py}`;
+    path+=step;under+=step;
+   }
+   lastX=px;lastY=py;open=true;until=p[0];
   }
-  if(!pt)continue;
-  const current=r.id===selected;
-  svg(`<path d="${path}" stroke="${color(r)}" stroke-width="${current?2.6:1.9}" opacity="${current?1:.78}" stroke-linejoin="round" fill="none"/><circle cx="${pt[0]}" cy="${pt[1]}" r="${only===1?4:3.2}" fill="${color(r)}" stroke="white" stroke-width="1.2"/>`);
+  if(!path)continue;
+  any=true;
+  if(list.length===1)parts.push(`<path fill="${c}" opacity=".075" d="${under}L${lastX} ${top+h}Z"/>`);
+  parts.push(`<path class="series" data-id="${r.id}" d="${path}" stroke="${c}" stroke-width="${big?2.5:1.9}" stroke-linejoin="round" stroke-linecap="round" fill="none"/><circle cx="${lastX}" cy="${lastY}" r="3.1" fill="${c}" stroke="#fff" stroke-width="1.2"><title>第 ${fmt(until)} 轮</title></circle>`);
  }
- if(!vals.length)svg(`<text x="${l+w/2}" y="${t+h/2-10}" font-size="13" text-anchor="middle" fill="#789">该指标暂无数据</text>`);
- svg(`<line id="cross" visibility="hidden" y1="${t}" y2="${t+h}" stroke="#7891af" stroke-dasharray="4 3"/>`);
- box.insertAdjacentHTML('afterbegin',`<svg viewBox="0 0 ${width} ${height}" aria-label="${metrics[metric]}趋势，横轴为训练轮次" role="img">${shapes}</svg>`);
- box.onpointermove=e=>{
-  const b=box.getBoundingClientRect(),mx=e.clientX-b.left;
-  const k=Math.max(first,Math.min(last,first+(mx-l)/w*(last-first)));
-  const list=runs.map(r=>[r,nearest(r.history,k)]).filter(([r,d])=>d&&ok(d[ix])&&k>=r.history[0][0]-.5&&k<=r.history.at(-1)[0]+.5);
-  if(!list.length){box.onpointerleave();return}
-  const cross=$('cross');cross.setAttribute('visibility','visible');cross.setAttribute('x1',x(k));cross.setAttribute('x2',x(k));
-  tip.innerHTML=list.map(([r,d])=>`<div class="between"><div class="flex"><i class="dot" style="color:${color(r)}"></i>${esc(gpu(r))} · 第 ${fmt(d[0])} 轮</div><b>${num(d[ix])}</b></div>`).join('');
+ if(!any){el.innerHTML='<span class="noData">暂无记录</span>';return}
+ el.innerHTML=`<svg viewBox="0 0 ${width} ${height}" aria-hidden="true">${parts.join('')}<line class="cross" visibility="hidden" y1="${top}" y2="${top+h}"/></svg><span class="hoverInfo" hidden></span>`;
+ if(el.id==='zoomPlot'&&list.length===1){
+  el.onclick=e=>{
+   const mx=e.clientX-el.getBoundingClientRect().left;
+   const at=Math.min(last,Math.max(first,first+dx*(mx-left)/w));
+   openFeedback(list[0].id,nearest(list[0].history,at)[0]);
+  };
+ }
+ const tip=el.querySelector('.hoverInfo'),cross=el.querySelector('.cross');
+ const hide=()=>{tip.hidden=true;cross.setAttribute('visibility','hidden')};
+ el.onpointerleave=hide;
+ el.onpointermove=e=>{
+  const mx=e.clientX-el.getBoundingClientRect().left;
+  const at=Math.min(last,Math.max(first,first+dx*(mx-left)/w));
+  const points=list.map(r=>[r,nearest(r.history,at)]).filter(([r,p])=>p&&at>=r.history[0][0]-.5&&at<=r.history.at(-1)[0]+.5&&ok(measure(p,k)));
+  if(!points.length){hide();return}
+  const cx=x(points.length===1?points[0][1][0]:at);
+  cross.setAttribute('visibility','visible');cross.setAttribute('x1',cx);cross.setAttribute('x2',cx);
+  tip.innerHTML=points.map(([r,p])=>`<span><i class="dot" style="color:${color(r)}"></i>${esc(gpu(r))}${archived(r)?' (历史)':''} · ${fmt(p[0])} 轮<b>${valueText(k,measure(p,k))}</b></span>`).join('');
   tip.hidden=false;
-  tip.style.left=Math.max(0,Math.min(width-tip.offsetWidth,mx+tip.offsetWidth+18>width?mx-tip.offsetWidth-12:mx+12))+'px';tip.style.top='6px';
+  tip.style.left=Math.max(0,Math.min(width-tip.offsetWidth,mx+tip.offsetWidth+15>width?mx-tip.offsetWidth-8:mx+8))+'px';
  };
- box.onpointerleave=()=>{tip.hidden=true;$('cross')?.setAttribute('visibility','hidden')};
- $('chartSub').textContent='横轴为轮次 · '+(metric===0?`每点按近 ${win} 轮的回合数加权`:metric===2?'实际课程等级':'相邻采样区间均值');
- if(metric===0&&ok(threshold)&&threshold>0&&threshold<1&&vals.length)$('chartSub').textContent+=' · 虚线为所选任务晋级参考 '+pct(threshold);
- html('legend',runs.map(r=>`<button class="linekey ${r.id===selected?'chosen':''}" title="${esc(r.name)}" data-id="${r.id}"><i style="background:${color(r)}"></i>${esc(short(r))}</button>`).join(''));
- $('legend').querySelectorAll('button').forEach(b=>b.onclick=()=>choose(b.dataset.id));
+}
+let chosen=null,overlay=false,zoomState=null,restoreChoice=true;
+const storeKey='t1-chart-selection-v3';
+if(!snapshot)try{
+ const saved=JSON.parse(localStorage.getItem(storeKey));
+ if(Array.isArray(saved)&&saved.length&&saved.every(id=>typeof id==='string'))chosen=new Set(saved);
+}catch{}
+const archive=new Map();
+let catalog=[],draft=new Set(),archiveRequest;
+const resolveRun=id=>model.runs.find(r=>r.id===id)||archive.get(id);
+const archived=r=>archive.has(r.id)||r.activity==='history';
+function pool(){
+ const ids=new Set(runs.map(r=>r.id));
+ return [...runs,...[...archive.values()].filter(r=>!ids.has(r.id))];
+}
+function caption(r){
+ return archived(r)?`历史 · ${gpu(r)} · ${r.name}`:short(r);
+}
+function syncArchive(){
+ if(snapshot&&!archiveInitialized){
+  for(const id of model.compare_ids||[]){
+   const r=resolveRun(id);
+   if(r&&!active(r))archive.set(id,r);
+  }
+ }
+ archiveInitialized=true;
+ for(const id of archive.keys()){
+  const r=model.runs.find(r=>r.id===id);
+  if(r&&active(r))archive.delete(id);
+  else if(r)archive.set(id,r);
+ }
+ const ids=new URLSearchParams();
+ for(const id of archive.keys())ids.append('run',id);
+ $('save').href='/snapshot.html'+(ids.size?'?'+ids:'');
+ $('archiveOpen').innerHTML=icon('history',16)+'对比历史'+(ids.size?` (${ids.size})`:'');
+ $('archiveReset').hidden=!archive.size;
+}
+let archiveInitialized=false;
+function historyRows(){
+ const q=$('historySearch').value.trim().toLowerCase();
+ const visible=catalog.filter(i=>[i.name,i.updated?clock(i.updated):'',i.label].join(' ').toLowerCase().includes(q));
+ html('historyRows',visible.map(e=>`<label class="entry">
+  <input type="checkbox" data-archive="${e.id}" ${draft.has(e.id)?'checked':''}>
+  <span><b>${esc(e.name)}</b><small>${esc(e.label||'历史目录')}</small></span>
+  <span class="muted">${e.updated?clock(e.updated):'时间未知'}</span></label>`).join('')||
+  `<div class="empty">${q?'没有匹配的历史实验。':snapshot?'快照没有包含历史实验。可在实时看板加入历史实验后重新导出。':'当前目录没有其他有记录的实验。'}</div>`);
+ const inputs=$('historyRows').querySelectorAll('input');
+ const status=()=>{
+  $('historyNum').textContent=`已选 ${draft.size} / 8 项`;
+  inputs.forEach(i=>i.disabled=!i.checked&&draft.size>=8);
+ };
+ for(const item of inputs)item.onchange=()=>{
+  if(item.checked)draft.add(item.dataset.archive);else draft.delete(item.dataset.archive);
+  status();
+ };
+ status();
+}
+async function getReport(url,signal){
+ const res=await fetch(url,{cache:'no-store',signal});
+ const data=await res.json().catch(()=>({}));
+ if(!res.ok)throw new Error(data.error||`请求失败（HTTP ${res.status}），请检查监控服务版本。`);
+ return data;
+}
+async function openArchive(){
+ $('historySearch').value='';draft=new Set(archive.keys());
+ $('historyDialog').showModal();
+ $('historySearch').focus();
+ $('historyApply').disabled=true;
+ $('historyNum').textContent='';html('historyRows','');
+ $('historyNote').textContent='正在读取历史目录…';
+ archiveRequest=new AbortController();
+ const records=new Map();
+ const include=r=>{
+  if(!active(r)&&r.history?.length)records.set(r.id,{id:r.id,name:r.name,updated:r.updated,label:`${short(r)} · 第 ${fmt(r.step)} 轮`});
+ };
+ for(const r of model.runs)include(r);
+ for(const r of archive.values())include(r);
+ let error='';
+ if(!snapshot)try{
+  const data=await getReport('/api/history',archiveRequest.signal);
+  for(const e of data.entries)if(!records.has(e.id))records.set(e.id,e);
+ }catch(e){if(e.name==='AbortError')return;error=e.message}
+ catalog=[...records.values()].sort((a,b)=>(b.updated||0)-(a.updated||0));
+ historyRows();
+ $('historyNote').textContent=error||'仅加载选中的历史曲线，不改变活跃训练统计。';
+ $('historyApply').disabled=false;
+}
+async function applyArchive(){
+ const next=new Map(),signal=archiveRequest.signal;
+ $('historyApply').disabled=true;
+ $('historyRows').inert=true;$('historySearch').disabled=true;
+ try{
+  for(const id of draft){
+   $('historyNote').textContent=`正在读取第 ${next.size+1} / ${draft.size} 项实验…`;
+   let r=resolveRun(id);
+   if(!r&&!snapshot)r=(await getReport('/api/history?run='+encodeURIComponent(id),signal)).run;
+   if(!r||!r.history?.length)throw Error(`${r?.name||'实验'} 暂无可比较的迭代日志。`);
+   if(!active(r))next.set(id,r);
+  }
+  if(signal.aborted)return;
+  archive.clear();
+  for(const [id,r] of next){
+   archive.set(id,r);
+   if(chosen)chosen.add(id);
+  }
+  $('historyDialog').close();
+  render();
+ }catch(e){
+  if(!signal.aborted)$('historyNote').textContent=e.message;
+ }finally{
+  $('historyRows').inert=false;$('historySearch').disabled=false;$('historyApply').disabled=false;
+ }
+}
+function comparison(list){
+ const history=list.filter(archived);
+ $('comparison').hidden=!history.length;
+ if(!history.length)return;
+ const records=list.map(r=>{
+  const a=stats(r),n=a.episodes;
+  return `<div class="compareRow" style="--rc:${color(r)}">
+   <span class="comparisonName"><i class="dot"></i><span><b>${esc(archived(r)?'历史 · '+desc(r):short(r))}</b><small>${esc(r.name)}</small></span></span>
+   <span>${fmt(r.step)} 轮</span><span>${ok(r.latest.level)?'L'+r.latest.level:'—'}</span>
+   <span><b>${pct(a.success_rate)}</b><small>${fmt(a.successes)} / ${fmt(n)} 回合</small></span>
+   <span>${fmt(a.reward,3)}</span><span>${pct(a.timeout_rate)}</span><span>${pct(a.fall_rate)}</span><span>${pct(a.outside_rate)}</span>
+  </div>`;
+ }).join('');
+ html('comparison',`<div class="compareRow compareHeader"><span>各实验末尾 ${win} 轮</span><span>截止轮次</span><span>课程</span><span>成功率</span><span>奖励</span><span>超时率</span><span>摔倒率</span><span>出界率</span></div>${records}`);
+}
+let reportSelection=[],reportGroup=[],reportWin=100,reportRequest,reportFile='';
+function reportHeader(r,width){
+ const a=r.windows[width];
+ const range=ok(a.first_step)?`${fmt(a.first_step)}–${fmt(a.last_step)} 轮（${a.iterations} 条记录）`:`截至第 ${fmt(r.step)} 轮`;
+ const progressText=r.target?`${fmt(r.step)} / ${fmt(r.target)} 轮，${pct(progress(r))}`:`第 ${fmt(r.step)} 轮`;
+ const source=r.status==='point'?'指定进度':archived(r)?'历史':state(r);
+ const label=r.status==='point'?r.device.label:gpu(r);
+ return [`【${source}】${r.name} · ${desc(r)} · ${label}${r.device.mapped?'（手动标签）':''}`,
+  `进度 ${progressText}　数据源 ${r.source}　统计 ${range}`];
+}
+function reportBody(r,width){
+ const a=r.windows[width],l=r.latest,s=r.setup||{},lines=reportHeader(r,width);
+ const values=(label,pairs)=>{
+  const content=pairs.filter(([,v])=>v!==null&&v!==undefined&&v!=='—'&&v!=='').map(([k,v])=>`${k} ${v}`);
+  if(content.length)lines.push(label+'　'+content.join('　'));
+ };
+ const counts=(label,list)=>values(label,list.map(([name,k])=>[name,fmt(a[k])]));
+ const level=x=>ok(x)?'L'+x:'—';
+ const spread=(lo,hi)=>!ok(lo)?'—':lo===hi?level(lo):`${level(lo)}–${level(hi)}`;
+ if(r.sampleOnly){
+  lines.push('离线曲线采样点。成功与失败按所选窗口统计，奖励等为采样区间均值，完整回合计数请在实时看板查看。');
+ }
+ if(!r.sampleOnly&&r.cutoff){
+  const t=r.cutoff;
+  values(`第 ${fmt(r.step)} 轮单轮`,[['等级',level(t.level)],['成功率',pct(t.success_rate)],['成功/结束',ok(t.successes)?`${fmt(t.successes)}/${fmt(t.episodes)}`:null],['结束回合',ok(t.successes)?null:fmt(t.episodes)],['奖励',fmt(t.reward,4)],['超时',fmt(t.timeouts)],['摔倒',fmt(t.falls)],['出界',fmt(t.outside)],['接触事件',fmt(t.toy_events)],['近似 KL',fmt(t.approx_kl,5)]]);
+ }
+ if(!r.sampleOnly)values('训练设置',[['引擎',s.engine],['网络',s.profile||r.profile],['并行环境',fmt(r.num_envs)],['步数',s.steps],['epochs',s.epochs],['minibatches',s.minibatches],['学习率',s.lr],['目标 KL',s.target_kl],['种子',s.seed]]);
+ if(!r.sampleOnly)values('任务设置',[['物理随机化',s.dr_preset],['视觉随机化',s.vision_dr],['视觉强度',pct(l.vision_ramp)],['标称速度',unit(s.speed,' m/s',2)],['自适应速度',s.adaptive_speed===undefined?null:s.adaptive_speed?'开':'关']]);
+ values('课程',[['截止等级',level(l.level)],['难度',stageInfo(r)],['本段等级',spread(a.level_min,a.level_max)],['上一完整课程窗口',pct(l.last_window_rate)],['当前窗口',ok(l.window_episodes)&&ok(l.window_wins)?`${fmt(l.window_wins)}/${fmt(l.window_episodes)} 胜`:'—'],['晋级门槛',pct(l.promotion_threshold)],['连续达标',l.promotion_streak]]);
+ const rateName=r.terrain==='toys'?'零碰撞往返成功率':'往返成功率';
+ values(`近 ${width} 轮效果`,[[rateName,pct(a.success_rate)],['成功/结束回合',ok(a.episodes)?`${fmt(a.successes)}/${fmt(a.episodes)}`:null],[r.sampleOnly?'采样区间奖励':'奖励均值',fmt(a.reward,4)],['步态匹配',pct(a.gait_match)],['进入回程率',pct(a.return_rate)],['路线进度',pct(a.progress)]]);
+ if(!r.sampleOnly&&!a.episodes)lines.push('本段没有可统计的结束回合，成功率未知。');
+ if(a.previous_iterations){
+  values('前一段',[[`${fmt(a.previous_first_step)}–${fmt(a.previous_last_step)} 轮`,`${a.previous_iterations} 条记录`],['等级',spread(a.previous_level_min,a.previous_level_max)],['成功率',pct(a.previous)],['成功/结束',`${fmt(a.previous_successes)}/${fmt(a.previous_episodes)}`],['奖励均值',fmt(a.previous_reward,4)],['本段成功率变化',change(a.delta,true)]]);
+  values('前一段结束原因',[['超时率',pct(a.previous_timeout_rate)],['摔倒率',pct(a.previous_fall_rate)],['出界率',pct(a.previous_outside_rate)]]);
+  if(ok(a.level_min)&&ok(a.previous_level_min)&&new Set([a.level_min,a.level_max,a.previous_level_min,a.previous_level_max]).size>1)
+   lines.push('两个窗口涉及不同课程等级。成功率变化可能受难度影响，请结合相同等级的表现判断。');
+ }
+ if(ok(a.iterations)&&a.iterations<width)lines.push(`该窗口只有 ${a.iterations} 条迭代记录，缺失轮次未计入。`);
+ values('结束原因',[['超时率',pct(a.timeout_rate)],['摔倒率',pct(a.fall_rate)],['出界率',pct(a.outside_rate)],['平均 |y|',unit(a.abs_y,' m',4)]]);
+ counts('结束计数',[['超时','timeouts'],['摔倒','falls'],['出界','outside'],['数值重置','numeric_reset']]);
+ counts('超时阶段',[['去程','timeout_out'],['等待','timeout_wait'],['回程','timeout_back'],['其中回家时','timeout_home'],['横向超限','timeout_cross']]);
+ counts('出界分类',[['横向','exit_lateral'],['纵向','exit_longitudinal'],['航向','exit_heading'],['平台','exit_pad']]);
+ counts('出界阶段',[['去程','exit_out'],['等待','exit_wait'],['回程','exit_back'],['其中回程横向','exit_lat_back']]);
+ values('速度跟踪',[['目标 |vx|',unit(a.mean_abs_target_vx,' m/s',3)],['实测 |vx|',unit(a.mean_abs_measured_vx,' m/s',3)],['目标峰值',unit(a.peak_target_vx,' m/s',3)],['vx 误差 MAE',unit(a.vx_mae,' m/s',3)],['vy 误差 MAE',unit(a.vy_mae,' m/s',3)],['偏航角速度 MAE',unit(a.wz_mae,' rad/s',3)]]);
+ values('阶段与航点',[['获得阶段奖励次数',fmt(a.gates_paid)],['航点命中',fmt(a.waypoint_hits)],['切换',fmt(a.waypoint_switches)],['命中误差',unit(a.mean_waypoint_hit_error_m,' m',4)]]);
+ values('玩具往返',[['到达率',pct(a.arrival_rate)],['轻碰达标率',pct(a.gentle_rate)],['碰撞到达',fmt(a.dirty_arrivals)],['首次接触事件',fmt(a.toy_first_hits)],['总接触事件',fmt(a.toy_events)],['去程及等待接触',fmt(a.toy_out_wait_events)],['回程接触',fmt(a.toy_back_events)],['峰值力',unit(a.toy_peak_n,' N',1)]]);
+ values('回合与优化',[['回合步数',fmt(a.episode_steps,1)],['回报',fmt(a.episode_return,2)],['近似 KL',fmt(a.approx_kl,5)],['裁剪比例',pct(a.clip_fraction)],['KL 早停率',pct(a.kl_stop)],['策略损失',fmt(a.policy,5)],['Critic 损失',fmt(a.critic,3)],['熵',fmt(a.entropy,3)]]);
+ values('训练效率',[['累计样本',fmt(l.total_samples)],['吞吐',unit(a.samples_per_s,' 样本/秒')],['采样',unit(a.collect_s,' s',2)],['更新',unit(a.update_s,' s',2)]]);
+ if(r.warning)lines.push('日志提示　'+r.warning);
+ return lines.join('\n');
+}
+function pointFromSample(r,step,width){
+ const p=r.history.filter(v=>v[0]<=step).at(-1);
+ if(!p)throw Error('选择的轮次及之前没有曲线采样点。');
+ const j=windows.indexOf(width);
+ const a={success_rate:p[1+j],reward:p[4],samples_per_s:p[6],timeout_rate:p[7+j],fall_rate:p[10+j],outside_rate:p[13+j],abs_y:p[16],approx_kl:p[17]};
+ return {...r,step:p[0],target:null,status:'point',sampleOnly:true,latest:{level:p[5]},windows:{[width]:a},device:{label:'设备未记录'}};
+}
+function present(list,message){
+ const title=`T1 训练进度与效果 · 近 ${reportWin} 轮 · ${clock(model.generated)}${snapshot?' · 离线快照':''}`;
+ const notes='各任务按各自截止轮次统计。成功率按结束回合加权。超时和出界的阶段、方向存在交集，请勿相加。总奖励无法拆分成未记录的奖励项。';
+ const text=[title,notes,message,...list.map(r=>reportBody(r,reportWin))].filter(Boolean).join('\n\n');
+ $('feedbackText').value=text;$('feedbackText').scrollTop=0;
+ const r=list[0],a=r.windows[reportWin];
+ const cells=list.length===1?[['实际截止轮次',fmt(r.step)],[r.terrain==='toys'?'零碰撞成功率':'往返成功率',pct(a.success_rate)],[r.sampleOnly?'采样区间奖励':'平均奖励',fmt(a.reward,3)],['课程',ok(r.latest.level)?'L'+r.latest.level:'—'],['超时率',pct(a.timeout_rate)],['出界率',pct(a.outside_rate)]]:[['实验数量',list.length],['历史实验',list.filter(archived).length],['统计窗口',reportWin+' 轮']];
+ html('feedbackStats',fields(cells));
+ reportFile=`T1_${list.length===1?r.id+'_i'+r.step:list.length+'runs'}_w${reportWin}.txt`;
+ $('feedbackHint').textContent=message||'预览已固定。刷新看板不会改动此次导出内容。';
+ $('saveText').disabled=$('copyText').disabled=false;
+}
+function clearReport(hint){
+ $('feedbackHint').textContent=hint;$('feedbackText').value='';
+ html('feedbackStats','');$('saveText').disabled=$('copyText').disabled=true;
+}
+async function refreshReport(){
+ reportRequest?.abort();reportRequest=new AbortController();
+ const {signal}=reportRequest;
+ const r=reportSelection.find(x=>x.id===$('feedbackRun').value);
+ reportWin=Number($('feedbackWindow').value);
+ if(!r){present(reportGroup,'');return}
+ if(!$('feedbackStep').checkValidity()){clearReport('请输入范围内的整数轮次。');return}
+ const step=Number($('feedbackStep').value);
+ clearReport('正在整理该轮及之前的训练日志…');
+ try{
+  let point=r;
+  if(step!==r.step){
+   point=snapshot?pointFromSample(r,step,reportWin):(await getReport(`/api/progress?run=${encodeURIComponent(r.id)}&step=${step}`,signal)).run;
+  }
+  if(signal.aborted)return;
+  const msg=point.sampleOnly?'离线快照仅含采样曲线。实时看板可读取指定轮次的完整记录。':'';
+  const skipped=point.step!==step?`第 ${fmt(step)} 轮${point.sampleOnly?'未采样':'无记录'}，采用此前最近的第 ${fmt(point.step)} 轮。`:'';
+  present([point],skipped+msg);
+ }catch(e){if(!signal.aborted)clearReport(e.message)}
+}
+function configureStep(step){
+ const r=reportSelection.find(x=>x.id===$('feedbackRun').value);
+ $('pointControls').hidden=!r;
+ if(r){
+  const first=r.history[0]?.[0]??r.step;
+  for(const el of [$('feedbackStep'),$('stepSlider')]){
+   el.min=first;el.max=r.step;
+   el.value=step==null?r.step:Math.max(first,Math.min(r.step,Math.round(step)));
+  }
+  $('lastStep').textContent=`末轮 ${fmt(r.step)}`;
+ }
+ refreshReport();
+}
+function openFeedback(id,step){
+ const list=pool();
+ const hit=id?resolveRun(id):null;
+ if(hit&&!list.some(r=>r.id===id))list.push(hit);
+ reportGroup=chartRuns();
+ reportSelection=list;
+ if(!reportSelection.length)return;
+ const groups=reportGroup.length>1?`<option value="">所选 ${reportGroup.length} 个实验 · 各自末轮</option>`:'';
+ html('feedbackRun',groups+reportSelection.map(r=>`<option value="${r.id}">${archived(r)?'历史 · ':''}${esc(short(r))} · ${esc(r.name)}</option>`).join(''));
+ $('feedbackRun').value=hit?.id||(groups?'':(reportGroup[0]||reportSelection[0]).id);
+ $('feedbackWindow').value=win;
+ $('feedback').showModal();configureStep(step);
+}
+const chartRuns=()=>pool().filter(r=>chosen===null||chosen.has(r.id));
+function selectCharts(next){
+ restoreChoice=false;chosen=next;
+ if(!snapshot)try{
+  if(chosen?.size)localStorage.setItem(storeKey,JSON.stringify([...chosen].filter(id=>!archive.has(id))));
+  else localStorage.removeItem(storeKey);
+ }catch{}
+ draw();
+}
+function pickers(){
+ const visible=chartRuns(),available=pool();
+ comparison(visible);
+ $('exportText').disabled=!available.length;
+ $('selectedCount').textContent=`已选 ${visible.length} / ${available.length} 项`;
+ html('choices',available.map(r=>{
+  const on=chosen===null||chosen.has(r.id);
+  const repeated=!archived(r)&&available.filter(o=>short(o)===short(r)).length>1;
+  const text=repeated?`${short(r)} · ${r.name}`:caption(r);
+  return `<div class="choice" style="--rc:${color(r)}" data-active="${on}" title="${esc(r.name)}"><label>
+   <input type="checkbox" data-id="${r.id}" ${on?'checked':''}><span>${esc(text)}</span></label>
+   <button data-only="${r.id}" aria-label="只看 ${esc(text)}">只看</button></div>`;
+ }).join(''));
+ $('choices').querySelectorAll('input').forEach(input=>input.onchange=()=>{
+  const next=chosen===null?new Set(pool().map(r=>r.id)):new Set(chosen);
+  if(input.checked)next.add(input.dataset.id);else next.delete(input.dataset.id);
+  selectCharts(next);
+  $('choices').querySelector(`input[data-id="${input.dataset.id}"]`)?.focus({preventScroll:true});
+ });
+ $('choices').querySelectorAll('button').forEach(b=>b.onclick=()=>selectCharts(new Set([b.dataset.only])));
+ tabBar('chartModes',['分图','叠加'],overlay?1:0,i=>{overlay=!!i;draw()});
+}
+function renderCharts(container,list,keys,overlap=false){
+ const root=$(container);
+ const bounds=Object.fromEntries(keys.map(k=>[k,lineScale(list,k)]));
+ const groups=overlap?[list]:list.map(r=>[r]);
+ const wide=groups.length===1;
+ root.style.setProperty('--plots',Math.min(4,keys.length));
+ root.className='chartGroup'+(wide?' wide':'');
+ root.innerHTML=groups.map(group=>{
+  const r=group[0],solo=group.length===1;
+  const title=solo?`<button class="runTitle" data-open="${r.id}" style="--rc:${color(r)}" title="${esc(r.name)}"><b>${esc(gpu(r))}</b><span>${esc(desc(r))}</span>${archived(r)?`<span class="legacyName">历史 · ${esc(r.name)}</span>`:''}<small>${fmt(r.step)} 轮</small></button>`:'';
+  const plots=keys.map(k=>{
+   const point=r.history.at(-1);
+   const latest=solo&&point?valueText(k,measure(point,k)):'';
+   const title=k==='success'&&group.every(r=>r.terrain==='toys')?'零碰撞成功率':specs[k].name;
+   return `<button class="plotCell" data-metric="${k}" aria-label="放大${esc(solo?short(r):'对比')} ${specs[k].name}">
+    <span class="plotTitle"><span>${title}</span><b title="末个曲线采样点">${latest}</b>${icon('expand',13)}</span>
+    <span class="plot"></span></button>`;
+  }).join('');
+  return `<div class="chartRow panel ${solo?'solo':''}">${container==='focusChart'?'':title}<div class="plotGrid">${plots}</div></div>`;
+ }).join('');
+ [...root.children].forEach((row,i)=>{
+  const group=groups[i];
+  const title=row.querySelector('.runTitle');
+  if(title)title.onclick=()=>choose(title.dataset.open);
+  row.querySelectorAll('.plotCell').forEach(cell=>{
+   const k=cell.dataset.metric;
+   plotArea(cell.querySelector('.plot'),k,group,bounds[k],wide);
+   cell.onclick=()=>openZoom(group,k);
+  });
+ });
+}
+function draw(){
+ if(!model)return;
+ pickers();
+ const list=chartRuns();
+ if(!list.length){
+  html('primary','<div class="empty panel">勾选上方实验，或点击“全选”恢复全部可见曲线。</div>');
+  $('diagnostics').hidden=true;html('secondary','');return;
+ }
+ renderCharts('primary',list,core,overlay);
+ const available=problems.filter(k=>lineScale(list,k));
+ $('diagnostics').hidden=!available.length;
+ if(available.length)renderCharts('secondary',list,available,overlay);else html('secondary','');
+}
+function openZoom(group,k){
+ zoomState={ids:group.map(r=>r.id),k};
+ $('zoom').showModal();renderZoom();
+}
+function renderZoom(){
+ if(!$('zoom').open)return;
+ const {ids,k}=zoomState,group=ids.map(resolveRun).filter(Boolean);
+ if(!group.length){$('zoom').close();return}
+ $('zoomTitle').textContent=specs[k].name+(specs[k].rate?` · 近 ${win} 轮`:'');
+ html('zoomLegend',group.map(r=>`<span><i class="dot" style="color:${color(r)}"></i>${esc(caption(r))}</span>`).join(''));
+ $('zoomHint').textContent=group.length===1?'点击曲线采样点查看反馈，也可以在弹窗中输入准确轮次。':'切换为分图或只看单个实验，再点选具体轮次导出。';
+ plotArea($('zoomPlot'),k,group,lineScale(group,k),true);
+}
+function choose(id){
+ selected=id;
+ if(!$('focus').open)$('focus').showModal();
+ renderFocus();
+}
+function renderFocus(){
+ if(!$('focus').open)return;
+ const r=resolveRun(selected);
+ if(!r){$('focus').close();return}
+ $('focusTitle').textContent=short(r)+' · '+r.name;
+ html('spotlight',card(r,true));details(r);
+ const others=[...problems,'kl'].filter(k=>lineScale([r],k));
+ renderCharts('focusChart',[r],[...core,...others]);
 }
 function render(){
  if(!model)return;
- const focusRun=document.activeElement.dataset?.run;
- audit();orderRuns();headers();summary();view();
- $('count').textContent=runs.length===model.runs.length?runs.length:`${runs.length} / ${model.runs.length}`;
- $('stamp').textContent=(snapshot?'快照时间 ':'数据更新于 ')+clock(model.generated);
+ const focusRun=document.activeElement.dataset?.run,focusChoice=document.activeElement.dataset?.id;
+ syncArchive();audit();orderRuns();headers();summary();view();
+ // A saved set from another training session must not hide a new set of jobs.
+ if(restoreChoice&&!model.scanning&&runs.length){
+  if(chosen?.size&&!runs.some(r=>chosen.has(r.id)))chosen=null;
+  restoreChoice=false;
+ }
  $('statusText').textContent=snapshot?'离线快照':networkError?'连接中断':model.scanning?'正在读取日志':`每 ${model.refresh} 秒自动刷新`;
  $('live').classList.toggle('bad',!!networkError);
- const legacy=model.bindings?'':'当前监控服务版本较旧。重启监控服务即可启用设备核对，训练可继续运行。';
+ const legacy=model.history_excluded==null?'当前监控服务版本较旧。重启监控服务即可启用进程识别和历史过滤，训练可继续运行。':'';
  const msg=networkError||model.error||legacy||(model.scanning?'正在加载训练日志，已读取 '+model.runs.length+' 个任务。':'');
  $('alert').hidden=!msg;$('alert').textContent=msg;
  tabBar('windows',windows.map(w=>'近 '+w+' 轮'),windows.indexOf(win),i=>{win=windows[i];render()});
- tabBar('chartTabs',metrics,metric,i=>{metric=i;render()});
+
  const pos=$('tableView').scrollLeft;
  html('rows',grid?'':runs.map(row).join(''));
  $('tableView').scrollLeft=pos;
@@ -657,12 +1305,20 @@ function render(){
   tr.onclick=()=>choose(tr.dataset.run);
   tr.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();tr.click()}};
  });
- if(focusRun)document.querySelector('[data-run="'+focusRun+'"]')?.focus({preventScroll:true});
- $('dataBlocks').hidden=!runs.length;
- html('tableEmpty',runs.length?'':model.runs.length?'<div class="empty">没有匹配的任务。请更改搜索词或状态筛选。</div>':
- `<div class="empty"><strong>${model.scanning?'正在读取 TensorBoard 事件…':'尚未发现训练日志'}</strong>支持多个训练目录，在服务器上指定包含 tb 或 metrics.jsonl 的路径。<br><br><code>./t1.sh monitor --logdir runs ../forget-me-not-challenges/runs</code></div>`);
- if(runs.length){details(runs.find(r=>r.id===selected));narrative();draw()}
- $('help').textContent=`训练指标仅统计当前筛选的任务。卡片上的小图展示所选窗口的历史成功率走势，纵轴按任务单独缩放。多任务趋势图使用同一坐标系。综合成功率为每项最近 ${win} 轮的成功回合数之和除以结束回合数之和，pp 表示相比之前同样轮数的百分点变化。没有结束回合时显示 —。玩具的成功要求全程零碰撞且回到起点，进入回程不等于成功。课程窗口独立于页面统计范围。总训练进度只计有目标轮数的任务。剩余时间按近 50 个采样与更新耗时估算，不含存盘和排队时间。日志在 ${model.stale_after} 秒内有写入视为有更新，滞后不代表训练进程已退出。cuda:0 是逻辑编号，不一定是物理卡 0。`;
+ if(focusRun&&!$('focus').open)document.querySelector('[data-run="'+focusRun+'"]')?.focus({preventScroll:true});
+ $('dataBlocks').hidden=false;
+ $('reportBox').hidden=!runs.length;
+ const noActive=$('filter').value==='active'&&!$('search').value.trim();
+ const empty=model.scanning?'正在检查训练目录…':noActive?'暂未检测到活跃训练':'没有匹配的训练任务';
+ const suggestion=model.runs.length?'可以查看近期停更、已完成或等待数据的任务。':'可在下方点击“对比历史”，单独调出旧实验。';
+ html('tableEmpty',runs.length?'':`<div class="empty"><strong>${empty}</strong>${model.scanning?'':suggestion}
+ ${model.runs.length?'<br><button id="showLoaded" class="button">查看已加载任务</button>':''}</div>`);
+ if($('showLoaded'))$('showLoaded').onclick=()=>{$('search').value='';$('filter').value='all';render()};
+ if(runs.length)narrative();
+ draw();
+ if(focusChoice)$('choices').querySelector('input[data-id="'+focusChoice+'"]')?.focus({preventScroll:true});
+ renderFocus();renderZoom();
+ $('help').textContent=`训练指标仅统计当前筛选的任务。勾选决定曲线、历史对照表与批量导出范围。分图中同一指标共用纵轴范围，横轴按各任务的迭代轮次展开。叠加时横轴统一为实际轮次。曲线右上角显示末个采样点，奖励、吞吐、偏移和 KL 取采样区间均值。成功率虚线为当前晋级参考，晋级依据完整课程窗口。失败率使用对应原因有记录的回合数加权。卡片上的小图展示所选窗口的历史成功率走势，纵轴按任务单独缩放。综合成功率为每项最近 ${win} 轮的成功回合数之和除以结束回合数之和，pp 表示相比之前同样轮数的百分点变化。没有结束回合时显示 —。玩具的成功要求全程零碰撞且回到起点，进入回程不等于成功。课程窗口独立于页面统计范围。总训练进度只计有目标轮数的任务。剩余时间按近 50 个采样与更新耗时估算，不含存盘和排队时间。日志在 ${model.stale_after} 秒内有写入视为有更新，滞后不代表训练进程已退出。cuda:0 是逻辑编号，不一定是物理卡 0。`;
 }
 async function refresh(){
  if(snapshot)return;
@@ -702,7 +1358,64 @@ $('copy').onclick=async()=>{
  }
  setTimeout(()=>$('copy').textContent='复制摘要',2000);
 };
-new ResizeObserver(()=>{if(runs.length)draw()}).observe($('plot'));
+$('all').onclick=()=>selectCharts(null);
+$('clear').onclick=()=>selectCharts(new Set());
+$('lateBtn').onclick=()=>{$('filter').value='alert';$('search').value='';render()};
+$('chip').innerHTML=icon('chip',15);
+$('arrow').innerHTML=icon('arrow',14);
+$('closeFocus').onclick=()=>$('focus').close();
+$('closeZoom').onclick=()=>$('zoom').close();
+$('focus').onclose=()=>{selected=null;html('focusChart','');html('spotlight','')};
+$('zoom').onclose=()=>{zoomState=null;html('zoomPlot','')};
+$('historySearch').oninput=historyRows;
+$('archiveOpen').onclick=openArchive;
+$('historyApply').onclick=applyArchive;
+$('archiveReset').onclick=()=>{
+ for(const id of archive.keys())chosen?.delete(id);
+ archive.clear();
+ if(chosen&&!runs.some(r=>chosen.has(r.id)))chosen=null;
+ render();
+};
+$('closeHistory').onclick=()=>$('historyDialog').close();
+$('historyDialog').onclose=()=>archiveRequest?.abort();
+$('exportText').onclick=()=>openFeedback();
+$('focusExport').onclick=()=>openFeedback(selected);
+$('feedbackRun').onchange=()=>configureStep();
+$('feedbackWindow').onchange=refreshReport;
+$('feedbackStep').oninput=()=>{
+ reportRequest?.abort();clearReport('按回车或点击查看，更新统计。');
+ if($('feedbackStep').checkValidity())$('stepSlider').value=$('feedbackStep').value;
+};
+$('feedbackStep').onkeydown=e=>{if(e.key==='Enter')refreshReport()};
+$('stepSlider').oninput=()=>{
+ reportRequest?.abort();$('feedbackStep').value=$('stepSlider').value;
+ clearReport('松开滑块后查看该轮及之前的记录。');
+};
+$('stepSlider').onchange=refreshReport;
+$('lastStep').onclick=()=>configureStep();
+$('requestPoint').onclick=refreshReport;
+$('closeFeedback').onclick=()=>$('feedback').close();
+$('feedback').onclose=()=>{reportRequest?.abort();reportSelection=[];reportGroup=[]};
+$('saveText').onclick=()=>{
+ const url=URL.createObjectURL(new Blob(['\ufeff',$('feedbackText').value+'\n'],{type:'text/plain;charset=utf-8'}));
+ const link=document.createElement('a');link.href=url;link.download=reportFile;
+ document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);
+};
+$('copyText').onclick=async()=>{
+ const el=$('feedbackText');
+ try{await navigator.clipboard.writeText(el.value);$('copyText').textContent='已复制'}
+ catch{el.select();$('copyText').textContent=document.execCommand('copy')?'已复制':'请手动复制'}
+ setTimeout(()=>$('copyText').textContent='复制反馈',1800);
+};
+for(const d of [$('zoom'),$('focus'),$('feedback'),$('historyDialog')])d.onclick=e=>{
+ const rect=d.getBoundingClientRect();
+ if(e.target===d&&(e.clientX<rect.left||e.clientX>rect.right||e.clientY<rect.top||e.clientY>rect.bottom))d.close();
+};
+let resizeTimer;
+window.onresize=()=>{
+ clearTimeout(resizeTimer);
+ resizeTimer=setTimeout(()=>{if(model){draw();renderFocus();renderZoom()}},80);
+};
 if(snapshot){
  model=snapshot;$('refresh').hidden=$('save').hidden=true;render()
 }else refresh();

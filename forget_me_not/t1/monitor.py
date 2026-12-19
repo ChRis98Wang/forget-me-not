@@ -1,7 +1,9 @@
 """Read-only T1 monitoring dashboard. Run ./t1.sh monitor --help."""
 import argparse
+from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -10,18 +12,41 @@ from pathlib import Path
 import re
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from .monitor_device import GPU_UUID, device_bindings, device_for_run
+from .monitor_device import GPU_UUID, device_bindings, device_for_run, local_writer
 from .monitor_reader import RunReader
 from .monitor_stats import summarize
 
 PAGE = Path(__file__).with_name("monitor.html")
 CONFIG = re.compile(r"config_(\d+)\.json$")
 EVENTS = "events.out.tfevents."
+RECENT_SECONDS = 30 * 60
+MAX_COMPARE = 8
 
 
-def discover(roots):
+class HistoryError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True)
+class RunLocation:
+    path: Path
+    name: str
+    updated: float | None
+    unique: bool
+
+
+@dataclass(frozen=True)
+class Published:
+    data: dict
+    archive: dict
+    current: dict
+
+
+def discover(roots, *, scan=None):
     """Accept one run, its tb directory or multiple training roots. Never follow nested symlinks."""
     found = {}
     for root in roots:
@@ -37,7 +62,9 @@ def discover(roots):
                 if path.name == "tb":
                     path = path.parent
             elif "metrics.jsonl" not in files and not any(CONFIG.fullmatch(f) for f in files):
-                continue
+                # The trainer takes its lock before preparing the model and opening logs.
+                if ".training.lock" not in files or not local_writer(path, scan if scan is not None else object()):
+                    continue
             name = str(path.relative_to(root)) if path != root else path.name
             if len(roots) > 1 and path != root:
                 name = root.name + "/" + name
@@ -55,10 +82,13 @@ def discover(roots):
     return found
 
 
-def read_config(path):
+def read_config(path, at_step=None):
     options = sorted(((int(m[1]), p) for p in path.glob("config_*.json")
                       if (m := CONFIG.fullmatch(p.name))), reverse=True)
-    for _, filename in options:
+    for start, filename in options:
+        # A resumed invocation writes config_N before collecting iteration N+1.
+        if at_step is not None and start >= at_step:
+            continue
         try:
             if filename.is_symlink() or filename.stat().st_size > 4_000_000:
                 continue
@@ -77,6 +107,25 @@ def _mtime(path):
         return None
 
 
+def _last_activity(path, *, strict=False):
+    """Check file metadata only. Do not open old training logs or use the directory mtime."""
+    latest = 0
+    for folder in (path, path / "tb"):
+        if folder.is_symlink():
+            if strict:
+                raise HistoryError(404, "历史目录不可用")
+            continue
+        for file in folder.glob("*"):
+            name = file.name
+            if name == "metrics.jsonl" or CONFIG.fullmatch(name) or (
+                    name.startswith(EVENTS) and not name.endswith(".profile-empty")):
+                if not file.is_symlink() and file.is_file():
+                    latest = max(latest, _mtime(file) or 0)
+                elif strict:
+                    raise HistoryError(404, "历史日志不可用")
+    return latest
+
+
 def _json(data):
     return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
@@ -92,33 +141,53 @@ def render_page(snapshot=None):
 
 
 class Dashboard:
-    def __init__(self, roots, gpu_map=None, refresh=15, stale_after=180, target=None, gpu_plan=None):
+    def __init__(self, roots, gpu_map=None, refresh=15, stale_after=180, target=None, gpu_plan=None,
+                 include_history=False):
         self.roots = roots
         self.gpu_map = gpu_map or {}
         self.gpu_plan = gpu_plan or {}
         self.refresh, self.stale_after, self.target = refresh, stale_after, target
+        self.include_history = include_history
+        self.recent_seconds = max(RECENT_SECONDS, stale_after)
         self.readers = {}
         self.cache = {}
-        self.data = self._report([], True)
+        self._published = Published(self._report([], True), {}, {})
+        self._rows_lock = threading.Lock()
+        self._history_slots = threading.BoundedSemaphore(2)
+        # Hold only the small summaries, never an old RunReader's full scalar history.
+        self._summary_for = lru_cache(maxsize=MAX_COMPARE)(self._read_history)
 
-    def _report(self, runs, scanning=False):
-        return dict(runs=runs, gpu_plan=self.gpu_plan, bindings=device_bindings(runs, self.gpu_plan, scanning),
+    @property
+    def data(self):
+        return self._published.data
+
+    def _report(self, runs, scanning=False, hidden_names=(), excluded=0):
+        return dict(runs=runs, gpu_plan=self.gpu_plan,
+                    bindings=device_bindings(runs, self.gpu_plan, scanning, hidden_names if self.gpu_plan else ()),
+                    history_excluded=excluded, include_history=self.include_history, recent_seconds=self.recent_seconds,
                     generated=time.time(), scanning=scanning, refresh=self.refresh, stale_after=self.stale_after)
 
-    def _read(self, path, name, unique):
-        if path not in self.readers:
-            self.readers[path] = RunReader(path)
-        reader = self.readers[path]
-        cfg = read_config(path)
-        reader.reload(prefer_json=cfg.get("tensorboard") is False)
-        device = device_for_run(cfg, path)
-        mapped = self.gpu_map.get(name)
-        if mapped is None and unique:
-            mapped = self.gpu_map.get(path.name)
-        if mapped is not None:
-            # A display override is not evidence that the job ran on that GPU.
-            device.update(label="GPU "+str(mapped), mapped=True)
+    def _read(self, path, name, unique, scan, *, archived=False, at_step=None, live_reader=None):
+        cfg = read_config(path, at_step)
+        prefer_json = cfg.get("tensorboard") is False
+        if live_reader is not None:
+            # The caller holds _rows_lock. RunReader may update a scalar row in place,
+            # so a shallow copy alone would race an incremental TensorBoard refresh.
+            reader = live_reader
+        elif archived or path not in self.readers:
+            # Initial disk scans can be slow. Publish this reader only after reload.
+            reader = RunReader(path)
+            reader.reload(prefer_json=prefer_json)
+            if not archived:
+                with self._rows_lock:
+                    self.readers[path] = reader
+        else:
+            reader = self.readers[path]
+            with self._rows_lock:
+                reader.reload(prefer_json=prefer_json)
         rows = reader.rows
+        if at_step is not None:
+            rows = {step: row for step, row in rows.items() if step <= at_step}
         last = max(rows, default=None)
         # T1 writes many individual scalar records. Never combine the new
         # reward with counters from the preceding iteration mid-flush.
@@ -128,51 +197,167 @@ class Dashboard:
                 rows = rows.copy()
                 del rows[last]
                 last = previous
+        if at_step is not None:
+            if last is None:
+                raise HistoryError(404, "所选轮次及之前没有训练记录")
+            if last != at_step:
+                cfg = read_config(path, last)
+            if not cfg.get("runtime"):
+                # Never attribute an old point to the writer holding the lock today.
+                cfg = dict(cfg, runtime={"historical": True})
+        device = device_for_run(cfg, path, scan)
+        mapped = self.gpu_map.get(name) if unique or "/" in name else None
+        if mapped is None and unique:
+            mapped = self.gpu_map.get(path.name)
+        if mapped is not None:
+            # A display override is not evidence that the job ran on that GPU.
+            device.update(label="GPU "+str(mapped), mapped=True)
         updated = rows[last].get("_wall_time") if last is not None else None
-        if not updated:
+        if not updated and at_step is None:
             if reader.source == "JSONL":
                 updated = _mtime(path/"metrics.jsonl")
             else:
                 updated = max((_mtime(f) or 0 for d in (path, path/"tb") for f in d.glob(EVENTS+"*")), default=0)
         stamp = (reader.revision, len(rows), last, updated, reader.source, cfg)
-        cached = self.cache.get(path)
+        cached = None if archived else self.cache.get(path)
         if not cached or cached[0] != stamp:
             summary = summarize(rows, cfg, self.target)
             _json(summary)  # Isolate invalid metadata to this run.
-            self.cache[path] = stamp, summary
+            if not archived:
+                self.cache[path] = stamp, summary
         else:
             summary = cached[1]
         status = "waiting"
-        if last is not None:
+        if at_step is not None:
+            status = "point"
+        elif last is not None:
             if summary["target"] and last >= summary["target"]:
                 status = "done"
-            elif updated and time.time()-updated <= self.stale_after:
+            elif not archived and updated and time.time()-updated <= self.stale_after:
                 status = "fresh"
             else:
                 status = "stale"
         return dict(summary, id=_key(path), name=name, device=device, source=reader.source,
                     warning=reader.warning, updated=updated, status=status)
 
+    def _read_history(self, entry):
+        run = self._read(entry.path, entry.name, entry.unique, object(), archived=True)
+        if not run["history"]:
+            raise HistoryError(422, "该实验没有可读取的训练曲线")
+        return dict(run, running=False, writer_pid=None, activity="history")
+
+    def _point(self, entry, at_step):
+        args = entry.path, entry.name, entry.unique, object()
+        # A resume may have switched between TensorBoard and JSONL. Reuse only
+        # the intended source for this point, otherwise read it independently.
+        enabled = read_config(entry.path, at_step).get("tensorboard")
+        source = {True: "TensorBoard", False: "JSONL"}.get(enabled)
+        with self._rows_lock:
+            reader = self.readers.get(entry.path)
+            if reader is not None and reader.rows and (not source or source == reader.source):
+                return self._read(*args, archived=True, at_step=at_step, live_reader=reader)
+        return self._read(*args, archived=True, at_step=at_step)
+
+    def _detail(self, entry, at_step=None):
+        if not self._history_slots.acquire(blocking=False):
+            raise HistoryError(429, "正在加载其他历史实验，请稍后重试")
+        try:
+            # A request can only supply an opaque ID. Recheck even on a cache hit:
+            # a directory may have been replaced or resumed after the last scan.
+            path = entry.path
+            if path.resolve(strict=True) != path or not path.is_dir():
+                raise HistoryError(404, "历史目录不可用")
+            updated = _last_activity(path, strict=True)
+            if at_step is not None:
+                run = self._point(entry, at_step)
+                return dict(run, running=False, writer_pid=None, activity="history")
+            if updated != entry.updated or local_writer(path, object()):
+                raise HistoryError(409, "实验已有更新，请刷新列表")
+            return self._summary_for(entry)
+        except HistoryError:
+            raise
+        except FileNotFoundError:
+            raise HistoryError(404, "历史日志不存在") from None
+        except Exception as exc:
+            logging.warning("Cannot load archived run %s: %s", entry.name, exc)
+            raise HistoryError(422, "读取历史实验失败，请查看监控日志") from None
+        finally:
+            self._history_slots.release()
+
+    def history(self, run_id=None):
+        archive = self._published.archive
+        if run_id is None:
+            items = sorted(archive.items(), key=lambda pair: -pair[1].updated)
+            return dict(entries=[dict(id=key, name=e.name, updated=e.updated) for key, e in items])
+        if run_id not in archive:
+            raise HistoryError(404, "历史实验已不存在或已转入当前列表")
+        return dict(run=self._detail(archive[run_id]))
+
+    def progress(self, run_id, at_step):
+        state = self._published
+        entry = state.current.get(run_id) or state.archive.get(run_id)
+        if entry is None:
+            raise HistoryError(404, "找不到指定实验")
+        return dict(run=self._detail(entry, at_step))
+
+    def snapshot(self, ids):
+        state = self._published
+        data, archive = state.data, state.archive
+        if not ids:
+            return data
+        loaded = {run["id"] for run in data["runs"]}
+        if any(key not in loaded and key not in archive for key in ids):
+            raise HistoryError(404, "部分实验已不存在，请刷新列表")
+        extra = [self._detail(archive[key]) for key in ids if key not in loaded]
+        runs = data["runs"] + extra
+        hidden = [e.name for key, e in archive.items() if key not in ids]
+        return dict(data, runs=runs, compare_ids=ids, history_excluded=len(hidden),
+                    bindings=device_bindings(runs, self.gpu_plan, data["scanning"], hidden))
+
     def scan(self):
-        found = discover(self.roots)
+        # Index live flock owners once per scan, even across quick manual refreshes.
+        scan = object()
+        found = discover(self.roots, scan=scan)
         for gone in set(self.readers)-set(found):
-            self.readers.pop(gone)
+            with self._rows_lock:
+                self.readers.pop(gone)
             self.cache.pop(gone, None)
-        names = [p.name for p in found]
+        names = Counter(p.name for p in found)
+        pending = set(found.values())
+        cutoff = time.time() - self.recent_seconds
+        archive, current = {}, {}
         runs = []
         for path, name in sorted(found.items(), key=lambda t: t[1]):
+            pid = local_writer(path, scan)
+            activity = "local" if pid else "recent"
+            unique = names[path.name] == 1
             try:
-                item = self._read(path, name, names.count(path.name) == 1)
+                updated = _last_activity(path) if not pid else None
+                if not pid and updated < cutoff:
+                    if not self.include_history:
+                        archive[_key(path)] = RunLocation(path, name, updated, unique)
+                        with self._rows_lock:
+                            self.readers.pop(path, None)
+                        self.cache.pop(path, None)
+                        continue
+                    activity = "history"
+                item = self._read(path, name, unique, scan)
             except Exception as exc:
                 # One unavailable network mount / corrupt file need not disable the other cards.
                 logging.warning("%s: %s", path, exc)
                 item = dict(summarize({}, {}), name=name, id=_key(path), status="error",
                             source="—", device={"label": "—"}, updated=None,
                             warning="读取失败，请查看监控进程日志。")
+            item.update(running=pid is not None, writer_pid=pid, activity=activity)
+            current[item["id"]] = RunLocation(path, name, item["updated"], unique)
+            pending.discard(name)
             runs.append(item)
             if self.data["scanning"]:
-                self.data = self._report(list(runs), True)
-        self.data = self._report(runs)
+                report = self._report(list(runs), True, pending, len(archive))
+                self._published = Published(report, archive.copy(), current.copy())
+        # Publish a consistent pair in one operation. Requests never mutate either.
+        report = self._report(runs, hidden_names=pending, excluded=len(archive))
+        self._published = Published(report, archive, current)
         return self.data
 
     def watch(self, stop):
@@ -181,8 +366,29 @@ class Dashboard:
                 self.scan()
             except Exception:
                 logging.exception("Dashboard scan failed")
-                self.data = dict(self.data, error="日志扫描失败，保留最近一次结果。")
+                state = self._published
+                data = dict(state.data, error="日志扫描失败，保留最近一次结果。")
+                self._published = Published(data, state.archive, state.current)
             stop.wait(self.refresh)
+
+
+def _selection(path, query):
+    try:
+        params = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=MAX_COMPARE)
+    except ValueError:
+        raise HistoryError(400, "请求格式有误或选择超过 8 个实验") from None
+    ids = params.pop("run", [])
+    if any(not re.fullmatch("[0-9a-f]{16}", key) for key in ids):
+        raise HistoryError(400, "无效的实验 ID")
+    step = None
+    if path == "/api/progress":
+        steps = params.pop("step", [])
+        if len(ids) != 1 or len(steps) != 1 or not re.fullmatch("[0-9]{1,12}", steps[0]):
+            raise HistoryError(400, "请指定一个实验和有效的训练轮次")
+        step = int(steps[0])
+    if params or (path == "/api/history" and len(ids) > 1):
+        raise HistoryError(400, "请求参数有误")
+    return list(dict.fromkeys(ids)), step
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -191,25 +397,36 @@ class Handler(BaseHTTPRequestHandler):
         super().__init__(*args, **kwargs)
 
     def do_GET(self):
-        path = urlsplit(self.path).path
+        request = urlsplit(self.path)
+        path, status = request.path, 200
         if path == "/":
             body, mime = render_page(), "text/html"
         elif path == "/api/summary":
             body, mime = _json(self.dashboard.data), "application/json"
-        elif path == "/snapshot.html":
-            body, mime = render_page(self.dashboard.data), "text/html"
+        elif path in ("/api/history", "/api/progress", "/snapshot.html"):
+            mime = "application/json"
+            try:
+                ids, step = _selection(path, request.query)
+                if path == "/api/history":
+                    body = _json(self.dashboard.history(ids[0] if ids else None))
+                elif path == "/api/progress":
+                    body = _json(self.dashboard.progress(ids[0], step))
+                else:
+                    body, mime = render_page(self.dashboard.snapshot(ids)), "text/html"
+            except HistoryError as exc:
+                status, body = exc.status, _json(dict(error=str(exc)))
         else:
             self.send_error(404)
             return
         content = body.encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", mime+"; charset=utf-8")
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
                          "script-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'")
-        if path == "/snapshot.html":
+        if path == "/snapshot.html" and status == 200:
             self.send_header("Content-Disposition", 'attachment; filename="t1-monitor-'
                              + datetime.now().strftime("%Y%m%d-%H%M%S") + '.html"')
         self.end_headers()
@@ -248,6 +465,9 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=6007)
     p.add_argument("--refresh", type=int, default=15, help="Rescan every N seconds")
     p.add_argument("--stale-after", type=int, default=180, help="Seconds without new events to flag as stale")
+    p.add_argument("--include-history", action="store_true",
+                   help="Load older runs too. By default keep local writers and logs or configurations "
+                        "modified in the last 30 minutes (or --stale-after seconds if longer).")
     p.add_argument("--target", type=int, help="Fallback total iterations only when run configuration is missing")
     p.add_argument("--snapshot", type=Path, help="Export a self-contained HTML report and exit")
     args = p.parse_args(argv)
@@ -256,7 +476,7 @@ def main(argv=None):
     gpu_map = _gpu_assignments(p, "--gpu-map", args.gpu_map)
     gpu_plan = _gpu_assignments(p, "--gpu-plan", args.gpu_plan)
     dash = Dashboard(args.logdir or [Path("runs")], gpu_map, args.refresh, args.stale_after, args.target,
-                     gpu_plan=gpu_plan)
+                     gpu_plan=gpu_plan, include_history=args.include_history)
     if args.snapshot:
         if args.snapshot.suffix.lower() != ".html":
             p.error("Snapshot file must end in .html")

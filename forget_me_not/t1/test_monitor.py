@@ -77,6 +77,84 @@ class MonitorTests(unittest.TestCase):
         (folder / "config_0.json").write_text(json.dumps(cfg))
         return folder
 
+    def old_run(self, name):
+        folder = self.make_run(name, runtime={"pid": os.getpid()})
+        (folder / "metrics.jsonl").write_text('{"iteration":1,"episodes":5,"successes":3}\n')
+        for path in folder.iterdir():
+            os.utime(path, (100, 100))
+        return folder
+
+    def test_history_skipped_before_read_and_reloaded_on_resume(self):
+        old = self.old_run("old")
+        (old / ".training.lock").touch()
+        (old / "unrelated.pt").touch()
+        dash = monitor.Dashboard([self.root])
+        with patch.object(monitor, "RunReader") as reader, patch.object(monitor, "read_config") as config:
+            first = dash.scan()
+            self.assertEqual((first["runs"], first["history_excluded"], first["include_history"]), ([], 1, False))
+            reader.assert_not_called()
+            config.assert_not_called()
+        out = self.root / "report.html"
+        with redirect_stdout(StringIO()):
+            monitor.main(["--logdir", str(self.root), "--snapshot", str(out), "--include-history"])
+        self.assertIn('"activity":"history"', out.read_text())
+        self.assertIn('"include_history":true', out.read_text())
+
+        (old / "config_1.json").write_text('{"start":1,"end":99}')
+        resumed, = dash.scan()["runs"]
+        self.assertEqual((resumed["running"], resumed["activity"], resumed["status"]), (False, "recent", "stale"))
+        self.assertIn(old, dash.readers)
+        os.utime(old / "config_1.json", (100, 100))
+        self.assertEqual(dash.scan()["runs"], [])
+        self.assertNotIn(old, dash.readers)
+        self.assertNotIn(old, dash.cache)
+
+        (old / "tb").mkdir()
+        (old / "tb" / "events.out.tfevents.new").touch()
+        self.assertEqual(dash.scan()["history_excluded"], 0)
+        with (old / "metrics.jsonl").open("a") as log:
+            log.write('{"iteration":2,"episodes":8,"successes":4}\n')
+        live, = dash.scan()["runs"]
+        self.assertEqual((live["step"], live["running"], live["status"]), (2, False, "fresh"))
+
+    def test_history_time_boundary_and_long_refresh_grace(self):
+        self.old_run("trial")
+        dash = monitor.Dashboard([self.root])
+        with patch.object(monitor.time, "time", return_value=1900):
+            self.assertEqual(dash.scan()["history_excluded"], 0)
+        with patch.object(monitor.time, "time", return_value=1901):
+            self.assertEqual(dash.scan()["history_excluded"], 1)
+            long = monitor.Dashboard([self.root], stale_after=3600).scan()
+        self.assertEqual(long["recent_seconds"], 3600)
+        self.assertEqual(long["runs"][0]["status"], "fresh")
+
+    def test_hidden_history_does_not_make_gpu_names_unique(self):
+        self.make_run("active/bridge", device="cuda:0")
+        self.old_run("old/bridge")
+        self.old_run("old/toys")
+        data = monitor.Dashboard([self.root], gpu_map={"bridge": "0"},
+                                 gpu_plan={"bridge": "4", "toys": "6"}).scan()
+        self.assertEqual(data["history_excluded"], 2)
+        self.assertEqual(data["runs"][0]["device"]["label"], "cuda:0")
+        self.assertEqual([b["issues"] for b in data["bindings"]], [[], ["ambiguous"], ["history"]])
+
+    @unittest.skipUnless(Path("/proc/locks").is_file(), "Linux flock owner lookup")
+    def test_live_same_user_lock_before_first_tick_and_after_release(self):
+        import fcntl
+        old = self.old_run("old")
+        startup = self.root / "startup"
+        startup.mkdir()
+        dash = monitor.Dashboard([self.root])
+        with (old / ".training.lock").open("a") as first, (startup / ".training.lock").open("a") as second:
+            for lock in (first, second):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            tasks = dash.scan()["runs"]
+            self.assertEqual([r["status"] for r in tasks], ["stale", "waiting"])
+            for run in tasks:
+                self.assertTrue(run["running"])
+                self.assertEqual((run["writer_pid"], run["activity"]), (os.getpid(), "local"))
+        self.assertEqual(dash.scan()["runs"], [])
+
     def test_multiple_roots_and_config_order(self):
         folder = self.make_run("one/bridge", end=1)
         tb = folder / "tb"
@@ -180,6 +258,12 @@ class MonitorTests(unittest.TestCase):
             writer.add_scalar("episodes", 7, 3)  # Partial third step, still waiting for samples_per_s.
             writer.flush()
             first, = dash.scan()["runs"]
+            with patch.object(monitor.RunReader, "reload", side_effect=AssertionError("should reuse reader")):
+                point = dash.progress(first["id"], 1)["run"]
+                self.assertEqual((point["step"], point["updated"], point["source"]), (1, 1001., "TensorBoard"))
+                self.assertEqual(point["windows"]["20"]["success_rate"], .4)
+                self.assertEqual(dash.progress(first["id"], 3)["run"]["step"], 2)
+                self.assertIn(3, dash.readers[run].rows)
         self.assertEqual((first["device"]["label"], first["source"]), ("GPU 7", "TensorBoard"))
         self.assertEqual((first["step"], first["windows"]["20"]["success_rate"]), (2, .5))
         self.assertEqual(first["status"], "stale")
@@ -191,14 +275,11 @@ class MonitorTests(unittest.TestCase):
         (run / "config_2.json").write_text('{"tensorboard":false,"end":1000}')
         resumed, = dash.scan()["runs"]
         self.assertEqual((resumed["source"], resumed["step"], resumed["target"]), ("JSONL", 9, 1000))
+        point = dash.progress(resumed["id"], 2)["run"]
+        self.assertEqual((point["source"], point["step"], point["target"]), ("TensorBoard", 2, 10))
+        self.assertEqual(dash.readers[run].source, "JSONL")
 
-    def test_http_and_standalone_snapshot(self):
-        name = "测试<run>"
-        folder = self.make_run(name, runtime={"host": "</script><script>alert(8123)</script>"},
-                               private_path="/never/show/this")
-        (folder / "metrics.jsonl").write_text('{"iteration":8,"episodes":3,"successes":2}\n')
-        dash = monitor.Dashboard([self.root])
-        dash.scan()
+    def serve(self, dash):
         server = monitor.ThreadingHTTPServer(("127.0.0.1", 0), partial(monitor.Handler, dashboard=dash))
         self.addCleanup(server.server_close)
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
@@ -214,6 +295,119 @@ class MonitorTests(unittest.TestCase):
             body = response.read().decode()
             self.assertEqual(response.status, expected)
             return response, body
+
+        return get
+
+    def test_lazy_history_and_selected_snapshot_leave_live_data_unchanged(self):
+        old = self.old_run("archive<one>")
+        self.old_run("unselected")
+        finished = self.make_run("finished", end=12)
+        (finished / "metrics.jsonl").write_text('{"iteration":12,"episodes":2,"successes":2}\n')
+        dash = monitor.Dashboard([self.root])
+        before = monitor._json(dash.scan())
+        get = self.serve(dash)
+        with patch.object(monitor, "RunReader", wraps=monitor.RunReader) as reader:
+            entries = json.loads(get("/api/history")[1])["entries"]
+            self.assertEqual([e["name"] for e in entries], ["archive<one>", "unselected"])
+            self.assertEqual(set(entries[0]), {"id", "name", "updated"})
+            self.assertEqual(entries[0]["updated"], 100)
+            reader.assert_not_called()
+            key = entries[0]["id"]
+            self.assertEqual(key, monitor._key(old))
+            single = json.loads(get("/api/history?run=" + key)[1])["run"]
+            self.assertEqual((single["activity"], single["running"], single["step"]), ("history", False, 1))
+            self.assertNotIn(key, get("/snapshot.html")[1])
+            done = monitor._key(finished)
+            response, page = get(f"/snapshot.html?run={key}&run={done}&run={key}")
+            self.assertIn("attachment", response.getheader("Content-Disposition"))
+            self.assertIn('"compare_ids":' + monitor._json([key, done]), page)
+            self.assertIn(r'archive\u003cone>', page)
+            self.assertNotIn("unselected", page)
+            reader.assert_called_once_with(old)
+        self.assertEqual(monitor._json(dash.data), before)
+        self.assertEqual(set(dash.readers), {finished})
+        self.assertEqual(set(dash.cache), {finished})
+        (old / "metrics.jsonl").touch()
+        get("/api/history?run=" + key, 409)
+        dash.scan()
+        get("/api/history?run=" + key, 404)
+        self.assertIn(key, get("/api/summary")[1])
+
+    def test_selected_progress_uses_last_available_iteration_and_its_config(self):
+        folder = self.make_run("now", end=1000, num_envs=512, device="cuda:0",
+                               runtime={"physical_device_hint": "6"})
+        (folder / "config_530.json").write_text('{"end":50000,"num_envs":1024}')
+        # The gap at the resume boundary must not leak any metrics or hardware metadata.
+        records = [dict(iteration=i, successes=int(i > 510), episodes=1, level=1, reward=2)
+                   for i in range(1, 531)]
+        records.append(dict(iteration=540, successes=1000, episodes=1000, level=10, reward=99))
+        (folder / "metrics.jsonl").write_text("".join(json.dumps(row)+"\n" for row in records))
+        archived = self.old_run("archived")
+        dash = monitor.Dashboard([self.root])
+        now, = dash.scan()["runs"]
+        self.assertEqual((now["target"], now["step"]), (50000, 540))
+        get = self.serve(dash)
+        url = "/api/progress?run=" + now["id"] + "&step="
+        for step in (530, 535):
+            pt = json.loads(get(url + str(step))[1])["run"]
+            self.assertEqual((pt["step"], pt["history"][-1][0], pt["latest"]["level"]), (530, 530, 1))
+            self.assertEqual(pt["cutoff"], dict(episodes=1, successes=1, level=1, reward=2, success_rate=1.))
+            self.assertEqual((pt["status"], pt["running"], pt["updated"]), ("point", False, None))
+            self.assertEqual((pt["num_envs"], pt["target"], pt["device"]["label"]), (512, 1000, "GPU 6"))
+            for w in (20, 100, 500):
+                summary = pt["windows"][str(w)]
+                self.assertEqual((summary["success_rate"], summary["reward"]), (20/w, 2))
+        get(url + "0", 404)
+        for invalid in ("", "-1", "1.5", "1&step=2", "3&run=abcd", "9999999999999"):
+            get(url + invalid, 400)
+        archived_point = json.loads(get("/api/progress?step=3&run=" + monitor._key(archived))[1])["run"]
+        self.assertEqual(archived_point["step"], 1)
+        self.assertEqual(dash.data["runs"][0]["latest"]["level"], 10)
+        self.assertEqual(max(dash.readers[folder].rows), 540)
+        self.assertNotIn(archived, dash.readers)
+
+    def test_history_selection_validation_and_concurrency_limit(self):
+        folder = self.old_run("history")
+        dash = monitor.Dashboard([self.root])
+        dash.scan()
+        get = self.serve(dash)
+        key = monitor._key(folder)
+        url = "/api/history?run=" + key
+        for path in ("/api/history?run=../../metrics.jsonl", "/api/history?file=abc",
+                     url + "&run=" + key, "/snapshot.html?" + "&".join(["run="+key] * 9)):
+            response, body = get(path, 400)
+            self.assertNotIn(str(folder), body)
+            self.assertTrue(json.loads(body)["error"])
+            self.assertIsNone(response.getheader("Content-Disposition"))
+        for path in ("/api/history", "/snapshot.html", "/api/progress?step=1"):
+            get(path + ("&" if "?" in path else "?") + "run=0123456789abcdef", 404)
+        with dash._history_slots, dash._history_slots:
+            get(url, 429)
+            get("/api/progress?step=2&run=" + key, 429)
+            get("/api/summary")
+        with patch.object(monitor.RunReader, "reload", side_effect=OSError(str(folder))), self.assertLogs():
+            self.assertNotIn(str(folder), get(url, 422)[1])
+        get(url)
+        # Revalidate on cache hits, including a replaced directory and a symlinked log.
+        moved = self.root / "moved"
+        folder.rename(moved)
+        folder.symlink_to(moved, target_is_directory=True)
+        get(url, 404)
+        get("/api/progress?step=2&run=" + key, 404)
+        folder.unlink()
+        moved.rename(folder)
+        (folder / "metrics.jsonl").unlink()
+        (folder / "metrics.jsonl").symlink_to(folder / "config_0.json")
+        get(url, 404)
+
+    def test_http_and_standalone_snapshot(self):
+        name = "测试<run>"
+        folder = self.make_run(name, runtime={"host": "</script><script>alert(8123)</script>"},
+                               private_path="/never/show/this")
+        (folder / "metrics.jsonl").write_text('{"iteration":8,"episodes":3,"successes":2}\n')
+        dash = monitor.Dashboard([self.root])
+        dash.scan()
+        get = self.serve(dash)
 
         response, raw = get("/api/summary")
         self.assertEqual(response.getheader("Cache-Control"), "no-store")

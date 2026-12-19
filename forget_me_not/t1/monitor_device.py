@@ -72,7 +72,7 @@ def _writers(bucket):
 
 @lru_cache(maxsize=256)
 def _legacy_device(run_dir, bucket):
-    """Best effort on the training host. Never read process arguments or environments."""
+    """Return (inferred GPU, lock holder PID). Device inference also requires metrics."""
     try:
         lock = run_dir / ".training.lock"
         if not hasattr(os, "getuid") or lock.is_symlink():
@@ -87,7 +87,7 @@ def _legacy_device(run_dir, bucket):
             return None, None
         # A shared filesystem or PID reuse must not associate another trainer.
         metrics = str((run_dir / "metrics.jsonl").resolve())
-        writing = False
+        writing = holding = False
         devices = set()
         for fd in (process / "fd").iterdir():
             try:
@@ -95,17 +95,25 @@ def _legacy_device(run_dir, bucket):
             except OSError:
                 continue  # Closed between listing and reading.
             writing |= target == metrics
+            holding |= target == str(lock)
             match = re.fullmatch(r"/dev/nvidia([0-9]+)", target)
             if match:
                 devices.add(match[1])
         if writing and len(devices) == 1:
             return devices.pop(), pid
+        if holding or writing:
+            return None, pid
     except (OSError, ValueError, RuntimeError):
         pass
     return None, None
 
 
-def device_for_run(config: dict, run_dir: Path) -> dict:
+def local_writer(run_dir, scan):
+    """Read-only evidence of a local writer. A configured PID or a leftover file is insufficient."""
+    return _legacy_device(run_dir, scan)[1]
+
+
+def device_for_run(config: dict, run_dir: Path, scan=None) -> dict:
     """Never equate a CUDA ordinal (usually cuda:0) with a physical GPU number."""
     runtime = config.get("runtime")
     runtime = runtime if isinstance(runtime, dict) else {}
@@ -126,7 +134,7 @@ def device_for_run(config: dict, run_dir: Path) -> dict:
         if not isinstance(hint, str) or not _GPU.fullmatch(hint):
             hint = result["uuid"]
         if not runtime:
-            hint, pid = _legacy_device(Path(run_dir), int(time.monotonic() // 15))
+            hint, pid = _legacy_device(Path(run_dir), scan if scan is not None else int(time.monotonic() // 15))
             if hint:
                 result.update(host=socket.gethostname(), pid=pid, inferred=True)
         if hint:
@@ -138,7 +146,7 @@ def _binding(name, run_id=None):
     return dict(id=run_id, name=name, plan=None, uuid=None, verified=None, issues=[])
 
 
-def device_bindings(runs, gpu_plan, scanning=False):
+def device_bindings(runs, gpu_plan, scanning=False, hidden_names=()):
     """Check every discovered run before UI filtering. Labels never prove device identity."""
     bindings = [_binding(run["name"], run["id"]) for run in runs]
     names = defaultdict(list)
@@ -147,18 +155,26 @@ def device_bindings(runs, gpu_plan, scanning=False):
         names[name].append(item)
         if "/" in name:
             names[name.rsplit("/", 1)[1]].append(item)
+    # Filtering history must never turn an ambiguous short name into an apparent match.
+    for name in hidden_names:
+        names[name].append(None)
+        if "/" in name:
+            names[name.rsplit("/", 1)[1]].append(None)
 
     unmatched = []
     for name, spec in gpu_plan.items():
         matches = names[name]
-        if len(matches) == 1:
+        if len(matches) == 1 and matches[0] is not None:
             item = matches[0]
             if item["plan"]:
                 item["issues"].append("duplicate")
                 continue
         else:
             item = _binding(name)
-            item["issues"].append("ambiguous" if matches else "scanning" if scanning else "missing")
+            if len(matches) > 1:
+                item["issues"].append("ambiguous")
+            else:
+                item["issues"].append("scanning" if scanning else "history" if matches else "missing")
             unmatched.append(item)
         slot, _, uuid = str(spec).partition("@")
         item.update(plan="GPU " + slot, uuid=uuid or None)
@@ -167,6 +183,7 @@ def device_bindings(runs, gpu_plan, scanning=False):
     missing_uuid = set()
     for run, item in zip(runs, bindings):
         device, status = run["device"], run["status"]
+        active = status == "fresh" or run.get("running", False)
         actual = device.get("recorded") or ""
         numeric = re.fullmatch(r"GPU [0-9]+", actual)
         # A full UUID in the selected mask is usable if the CUDA build cannot report one.
@@ -190,12 +207,12 @@ def device_bindings(runs, gpu_plan, scanning=False):
                 issues.append("mismatch")
             if status in ("stale", "waiting", "error"):
                 issues.append(status)
-        elif not actual and not guid and not cpu and status == "fresh":
+        elif not actual and not guid and not cpu and active:
             issues.append("unknown")
         comparable = item["verified"] or (actual if numeric else None)
         if device.get("mapped") and comparable and device["label"] != comparable:
             issues.append("label_conflict")
-        if status != "fresh":
+        if not active:
             continue
         if guid:
             by_uuid[guid].append(item)
