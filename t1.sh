@@ -34,6 +34,7 @@ case "$command" in
     eval) exec "$py" -m forget_me_not.t1.evaluate "$@" ;;
     doctor) exec "$py" -m forget_me_not.t1.doctor "$@" ;;
     test) exec "$py" -m unittest discover -s "$root/forget_me_not/t1" -t "$root" -v "$@" ;;
+    monitor) exec "$py" -m forget_me_not.t1.monitor "$@" ;;
     board) exec "$py" -m tensorboard.main --logdir runs "$@" ;;
-    *) echo "Usage: $0 {install mjx|install cu128|install cpu|doctor|test|stable|bridge|stairs-velocity|toys|toys-velocity|server|train|eval|board} [options]. See T1.md." >&2; exit 2 ;;
+    *) echo "Usage: $0 {install mjx|install cu128|install cpu|doctor|test|stable|bridge|stairs-velocity|toys|toys-velocity|server|train|eval|monitor|board} [options]. See T1.md." >&2; exit 2 ;;
 esac

@@ -16,6 +16,7 @@ from .challenges import MAX_STAIR_DIFFICULTY, MAX_STAIR_LEVEL
 from .curriculum import Curriculum
 from .doctor import resolve_device
 from .env import T1Env
+from .monitor_device import launch_metadata
 from .policy import T1Policy
 from .train import Stream, collect, make_optimizer, update
 
@@ -379,6 +380,7 @@ def run(args, server=False):
     randomization = dict(domain_randomization=domain.describe(args.dr_preset),
                          vision_randomization=vision_dr.describe(args.vision_dr))
     cfg = dict(vars(args), env=env, start=start, end=end, torch=str(torch.__version__), **randomization,
+               runtime=launch_metadata(args.device, torch.cuda),
                course=course.state() if course else None)
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)
     (args.out / f"config_{start}.json").write_text(json.dumps(cfg, default=str, indent=2) + "\n")
