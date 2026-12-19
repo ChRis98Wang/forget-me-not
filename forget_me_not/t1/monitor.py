@@ -12,7 +12,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from .monitor_device import device_for_run
+from .monitor_device import GPU_UUID, device_bindings, device_for_run
 from .monitor_reader import RunReader
 from .monitor_stats import summarize
 
@@ -92,17 +92,18 @@ def render_page(snapshot=None):
 
 
 class Dashboard:
-    def __init__(self, roots, gpu_map=None, refresh=15, stale_after=180, target=None):
+    def __init__(self, roots, gpu_map=None, refresh=15, stale_after=180, target=None, gpu_plan=None):
         self.roots = roots
         self.gpu_map = gpu_map or {}
+        self.gpu_plan = gpu_plan or {}
         self.refresh, self.stale_after, self.target = refresh, stale_after, target
         self.readers = {}
         self.cache = {}
         self.data = self._report([], True)
 
     def _report(self, runs, scanning=False):
-        return dict(runs=runs, generated=time.time(), scanning=scanning, refresh=self.refresh,
-                    stale_after=self.stale_after)
+        return dict(runs=runs, gpu_plan=self.gpu_plan, bindings=device_bindings(runs, self.gpu_plan, scanning),
+                    generated=time.time(), scanning=scanning, refresh=self.refresh, stale_after=self.stale_after)
 
     def _read(self, path, name, unique):
         if path not in self.readers:
@@ -115,7 +116,8 @@ class Dashboard:
         if mapped is None and unique:
             mapped = self.gpu_map.get(path.name)
         if mapped is not None:
-            device.update(label="GPU "+str(mapped), inferred=False, mapped=True)
+            # A display override is not evidence that the job ran on that GPU.
+            device.update(label="GPU "+str(mapped), mapped=True)
         rows = reader.rows
         last = max(rows, default=None)
         # T1 writes many individual scalar records. Never combine the new
@@ -220,12 +222,28 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def _gpu_assignments(parser, option, entries):
+    assignments = {}
+    for raw in entries:
+        gpu, sep, name = raw.partition("=")
+        index, at, uuid = gpu.partition("@")
+        if not sep or not name or not index.isdecimal() or name in assignments:
+            parser.error(f"Use one GPU=RUN mapping per run for {option}")
+        if at and (option != "--gpu-plan" or not GPU_UUID.fullmatch(uuid)):
+            parser.error("Only --gpu-plan accepts INDEX@GPU-UUID=RUN, with a complete GPU UUID")
+        assignments[name] = gpu
+    return assignments
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="./t1.sh monitor", description=__doc__)
     p.add_argument("--logdir", action="extend", nargs="+", type=Path,
                    help="One or more parent directories, runs or tb folders (default: runs)")
     p.add_argument("--gpu-map", action="extend", nargs="+", default=[], metavar="GPU=RUN",
                    help="Optional overrides, e.g. --gpu-map 4=t1_bridge_waypoint_1024 6=t1_toys_velocity_1024")
+    p.add_argument("--gpu-plan", action="extend", nargs="+", default=[], metavar="INDEX[@GPU-UUID]=RUN",
+                   help="Compare recorded devices to a plan (e.g. 4=bridge or 4@GPU-<full UUID>=bridge). "
+                        "Does not change device labels or launch jobs.")
     p.add_argument("--host", default="127.0.0.1", help="Listen address. No authentication; prefer SSH forwarding")
     p.add_argument("--port", type=int, default=6007)
     p.add_argument("--refresh", type=int, default=15, help="Rescan every N seconds")
@@ -235,13 +253,10 @@ def main(argv=None):
     args = p.parse_args(argv)
     if not 0 <= args.port <= 65535 or args.refresh < 1 or args.stale_after < 1 or (args.target is not None and args.target <= 0):
         p.error("Invalid port, refresh, stale-after or target")
-    gpu_map = {}
-    for raw in args.gpu_map:
-        gpu, sep, name = raw.partition("=")
-        if not sep or not name or not gpu.isdecimal() or name in gpu_map:
-            p.error("Use one GPU=RUN mapping per run")
-        gpu_map[name] = gpu
-    dash = Dashboard(args.logdir or [Path("runs")], gpu_map, args.refresh, args.stale_after, args.target)
+    gpu_map = _gpu_assignments(p, "--gpu-map", args.gpu_map)
+    gpu_plan = _gpu_assignments(p, "--gpu-plan", args.gpu_plan)
+    dash = Dashboard(args.logdir or [Path("runs")], gpu_map, args.refresh, args.stale_after, args.target,
+                     gpu_plan=gpu_plan)
     if args.snapshot:
         if args.snapshot.suffix.lower() != ".html":
             p.error("Snapshot file must end in .html")

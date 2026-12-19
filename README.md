@@ -9,7 +9,7 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 ## QYRO T1-V2 四足版
 
-[T1 运行说明、训练与评测](T1.md) · [上游演示](https://github.com/amazon-far/forget-me-not/blob/b67573abc67d362c0c9d98946bd89760e75906ff/assets/teaser.gif)
+[T1 运行说明、训练与评测](T1.md) · [AI Agent 分卡与续训](AGENTS.md) · [上游演示](https://github.com/amazon-far/forget-me-not/blob/b67573abc67d362c0c9d98946bd89760e75906ff/assets/teaser.gif)
 
 `t1-stairs-velocity` 分支训练双向楼梯和玩具往返。每个地形分别提供五点航点和三维直接速度两种训练方式，共四个独立策略。控制频率 50 Hz，前向 ToF 10 Hz，对角步态 1.65 Hz。
 
@@ -37,7 +37,7 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=7
 
 楼梯从第 0 级的 2 cm 升至第 18 级的 20 cm。楼梯与玩具均要求连续两个完整窗口成功率 ≥65% 才升级，玩具还需全程零碰撞才算成功。详见[课程与评测](T1.md#楼梯与玩具课程)、[物理与视觉随机化](T1.md#t1-物理与视觉随机化)。原 `./t1.sh stable` 踏石入口保留。下方为上游 G1 说明。
 
-在服务器另开终端运行 `./t1.sh monitor --logdir runs --port 6007`，即可在[多卡监控页面](T1.md#多卡训练监控)查看所有任务的训练进度、往返成功率、课程和失败原因。支持多目录、自动刷新和离线快照。
+在服务器另开终端运行 `./t1.sh monitor --logdir runs --port 6007`，即可在[多卡监控页面](T1.md#多卡训练监控)查看所有任务的训练进度、往返成功率、课程和失败原因。可切换卡片和列表，支持多目录、自动刷新和离线快照。用 `--gpu-plan` 对照分卡计划与设备记录，排查分配不符、疑似共卡和日志缺失。
 
 ## Overview
 

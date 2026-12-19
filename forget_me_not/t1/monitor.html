@@ -8,13 +8,13 @@
 <link rel="icon" href="data:,">
 <style>
 *{box-sizing:border-box}
-:root{--ink:#142640;--dim:#60718a;--line:#dce4ed;--blue:#2556c7;--teal:#008776;--bg:#f1f5fa;--navy:#102039}
+:root{--ink:#142640;--dim:#60718a;--line:#dfe6f0;--blue:#2556c7;--teal:#008776;--bg:#f3f6fb;--navy:#101f37}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 Inter,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
 header{background:var(--navy);color:#fff}
-.wrap{max-width:1570px;margin:auto;padding:0 clamp(16px,3.1vw,58px)}
+.wrap{max-width:1660px;margin:auto;padding:0 clamp(16px,3.1vw,58px)}
 .flex,.between,.controls,.status,.brand,.button,.device,.name,.linekey{display:flex;align-items:center;gap:9px}
 .between{justify-content:space-between}
-header .wrap{height:62px}
+header .wrap{height:56px}
 .brand{font-size:17px;font-weight:680;letter-spacing:-.35px;gap:12px}
 .brand span{letter-spacing:.03em;font-size:12px;font-weight:500;color:#b5c7dd;border-left:1px solid #41536a;padding-left:15px;margin-left:3px}
 button,a.button,select,input{font:inherit;color:inherit;cursor:pointer;border:0;outline-offset:3px}
@@ -37,18 +37,18 @@ h1,h2,h3,p{margin:0}
 h1{font-size:25px;font-weight:730;letter-spacing:-.4px}
 h2{font-size:16px;font-weight:680;letter-spacing:.1px}
 h3{font-size:14px}
-.title{margin:23px 0 16px;flex-wrap:wrap}
+.title{margin:19px 0 14px;flex-wrap:wrap}
 small,.muted,footer{font-size:12px;color:var(--dim);font-weight:400}
 .title small{margin-left:12px}
 .tabs{padding:3px;border:1px solid var(--line);background:#e9eff6;display:inline-flex;gap:2px;border-radius:9px}
 .tabs button{font-size:12px;color:#536781;white-space:nowrap;border-radius:6px;padding:5px 12px}
 .tabs button:hover{color:var(--blue)}
-.tabs .on{background:white;color:#234fbf;box-shadow:0 1px 4px #163e6619}
+.tabs [aria-pressed=true]{background:white;color:#234fbf;box-shadow:0 1px 4px #163e6619}
 .panel{background:white;border:1px solid var(--line);border-radius:14px;box-shadow:0 3px 7px #254d8604;overflow:hidden}
-.summary{display:grid;grid-template-columns:1fr 1.12fr 1.14fr 1.08fr;padding:19px 0;margin-bottom:17px}
+.summary{display:grid;grid-template-columns:1fr 1.12fr 1.14fr 1.08fr;padding:16px 0;margin-bottom:17px}
 .kpi{padding:0 clamp(17px,2.1vw,34px);border-right:1px solid var(--line);display:flex;gap:15px;align-items:center}
 .kpi:last-child{border:0}
-.kpi strong{font-size:28px;line-height:1.32;display:block;letter-spacing:-.6px;font-weight:680;margin:3px 0}
+.kpi strong{font-size:28px;line-height:1.2;display:block;letter-spacing:-.6px;font-weight:680;margin:3px 0}
 .kpi strong span{font-size:15px;color:var(--dim);font-weight:500;letter-spacing:0}
 .kpi p{font-size:13px;color:var(--dim)}
 .kpi .ico{color:var(--c);background:var(--t);width:41px;height:41px;border-radius:12px;display:grid;place-items:center;flex-shrink:0}
@@ -106,7 +106,7 @@ td small{display:block;font-size:11.5px;margin-top:3px}
 .bars{display:flex;gap:2px;height:10px;border-radius:4px;overflow:hidden;background:#eef3fa;margin:11px 0 9px}
 .details{padding:17px 21px;min-width:0}
 .details .between{flex-wrap:wrap}.details h2,.linekey,#inspectName{overflow-wrap:anywhere}.linekey{text-align:left;min-width:0}
-.note{background:#f1f6fd;border-radius:9px;padding:11px 13px;line-height:1.7;font-size:13px;margin:14px 0}
+.note{background:color-mix(in srgb,var(--rc) 6%,white);border-radius:9px;padding:11px 13px;line-height:1.7;font-size:13px;margin:11px 0 12px}
 .detailstats{display:flex;flex-wrap:wrap;gap:5px 14px;font-size:12px}
 .detailstats span{display:inline-flex;align-items:center;gap:5px;color:#526781}
 .detailstats b{color:#152b46}
@@ -136,6 +136,99 @@ table,tbody{display:block;width:100%}thead{display:none}tbody tr{display:grid;gr
 td,td:first-child{padding:0;border:0;display:block;min-width:0}td:nth-child(2){grid-column:span 2}.runname{max-width:100%}
 td:nth-child(4){grid-column:span 2;grid-row:2}td:nth-child(5){grid-column:3;grid-row:2}td:nth-child(3){grid-row:3;grid-column:1}td:nth-child(6){grid-row:3;grid-column:2}td:nth-child(7){grid-row:3;grid-column:3}td:nth-child(8){display:none}td:nth-child(5) b.rate:before{content:"成功 ";font-size:11px;color:#60718a}.track{min-width:auto}.spark{display:none}td b,td b.rate{font-size:13px}.tiny,td small,.delta{font-size:11px}.panel{border-radius:11px}.status{font-size:12px}}
 @media print{body{background:white}.wrap{padding:0}.controls,button:not(.linekey),.search,footer{display:none}header{background:white;color:#112139}.panel{break-inside:avoid}.lower{display:block}.details{margin:12px 0}.scroll{overflow:visible}th,td{padding:7px 5px}.spark{display:none}}
+
+/* Multi-GPU overview */
+header .button{height:33px}
+#save{background:#eaf4ff;border-color:#eaf4ff;color:#142e4a}
+#save:hover{background:white}
+#jobsHead{padding:0 0 12px;gap:10px}
+#count{background:#e1e9f4;color:#34496b}
+#view button{display:flex;align-items:center;gap:5px;padding:5px 9px}
+#view{gap:1px}
+#jobsHead h2,#audit summary{font-weight:670}
+#audit{padding:0;color:#475f7b;font-size:12px}
+#audit summary{cursor:pointer;display:flex;align-items:center;gap:6px;padding:5px 2px;color:#425875}
+#audit summary::-webkit-details-marker{display:none}
+#audit summary span{font-weight:500}
+#audit summary:hover{color:var(--blue)}
+#audit[open] summary svg:last-child{transform:rotate(90deg)}
+#audit.attention summary{color:#99550c;background:#fff1d9;border-radius:7px;padding:5px 8px}
+#jobTools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#auditBox{padding:0 18px;margin-bottom:14px}
+#auditBox p{font-size:12px;color:#5d6e88;line-height:1.7;padding:10px 0 13px}
+.binding{display:grid;grid-template-columns:1.4fr 1fr 1fr 1fr 1fr 1.1fr .9fr;gap:12px;align-items:start;padding:13px 0;font-size:12px;overflow-wrap:anywhere;border-bottom:1px solid var(--line)}
+.binding b,.binding small,.binding span{display:block}
+.binding span{font-size:11px;color:var(--dim);margin-bottom:3px}
+.binding small{margin-top:3px;font-size:11px}
+.binding strong{align-self:center}
+#cards{display:grid;gap:15px;grid-template-columns:repeat(4,minmax(0,1fr))}
+#cards:has(.job:nth-child(3):last-child){grid-template-columns:repeat(3,minmax(0,1fr))}
+#cards:has(.job:nth-child(2):last-child),#cards:has(.job:only-child){grid-template-columns:repeat(2,minmax(0,1fr))}
+.job{display:block;text-align:left;padding:15px clamp(14px,1.2vw,21px) 14px;min-width:0;font-weight:500;position:relative;transition:box-shadow .16s,border-color .16s}
+.job:hover{box-shadow:0 4px 14px #34538014;border-color:var(--rc)}
+.job.chosen{border-color:var(--rc);box-shadow:0 0 0 1px var(--rc),0 5px 15px #304f7611}
+.job .gpu{font-size:14px;display:flex;align-items:center;gap:7px;color:var(--rc);background:color-mix(in srgb,var(--rc) 9%,white);border-radius:7px;padding:5px 9px;min-width:0}
+.gpu b,.jobname b,.jobname small{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.job .name{min-width:0;gap:7px}
+.jobname{margin:12px 0 10px}
+.jobname small{max-width:45%;flex-shrink:3}
+.jobname b{font-size:17px;letter-spacing:-.4px;font-weight:680}
+.jobname .tag{font-size:12px;white-space:nowrap}
+.job .status small{color:#637792;font-size:11px;margin-left:2px}
+.trend{border-top:1px solid #ebeff5;padding:12px 0}
+.trend .score{font-size:32px;font-weight:675;letter-spacing:-.85px;display:block;line-height:1.27;color:#132a48}
+.trend .mini{width:43%;max-width:230px;height:64px;flex-shrink:1}
+.trend>span{white-space:nowrap}
+.trend .delta+small{font-size:11px;margin-left:2px}
+.job .progress{font-size:13px}
+.job .progress>b{color:var(--rc);font-size:12px}
+.job .track{display:block;margin-top:6px;background:#e9eef5;height:6px}
+.job .meta{gap:4px;margin-top:10px;font-size:11.5px;color:#536680;flex-wrap:wrap}
+.meta>span:first-child{font-weight:650;color:var(--ink)}
+.job .status{gap:5px}
+#tableEmpty:not(:empty){background:#fff;border:1px solid var(--line);border-radius:12px}
+#details{scroll-margin-top:14px}
+#details h2{min-width:0}
+#details h2 span{color:var(--rc)}
+#chartSub{display:block;margin-top:3px}
+#chartTabs{margin-left:auto}
+#legend{padding-bottom:12px}
+#chartTabs button{padding:5px 10px}
+@media(max-width:1280px){#cards{gap:11px}.job{padding:13px}.jobname b{font-size:16px}.job .meta{font-size:11px}.trend .score{font-size:30px}.job .gpu{font-size:13px}}
+@media(max-width:1110px){
+ .binding{grid-template-columns:repeat(4,minmax(0,1fr))}
+ #cards,#cards:has(.job:nth-child(3):last-child){grid-template-columns:repeat(2,minmax(0,1fr))}
+ .job{padding:14px 17px}.job .meta{font-size:12px}.job .gpu{font-size:14px}
+ .job .trend{padding:10px 0}.jobname{margin:9px 0 8px}
+ .search input{width:125px}
+}
+@media(max-width:930px){
+ .summary{margin-bottom:13px}
+ .filters{width:100%}.filters .search{flex:1;min-width:110px}.search input{width:100%}
+ #jobTools{width:100%;justify-content:space-between;gap:5px}
+ #jobsHead{gap:8px}
+ .binding{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media(max-width:670px){
+ .title{margin:14px 0 12px}.title .muted{display:none}
+ .summary{gap:14px 0;padding:14px 0}.kpi strong{font-size:21px}.kpi p{font-size:12px}
+ #cards,#cards:has(.job:nth-child(3):last-child),#cards:has(.job:nth-child(2):last-child),#cards:has(.job:only-child){grid-template-columns:minmax(0,1fr)}
+ .job{padding:12px 14px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:5px 9px}
+ .job>span{grid-column:1 / -1}.job .jobname{grid-column:1;display:block;margin:0}.job .jobname small{display:block;max-width:100%;margin-top:3px}
+ .job .trend{grid-column:2;grid-row:2 / span 2;padding:0;border:0;text-align:right;justify-content:flex-end;gap:8px}
+ .trend .score{font-size:24px}.job .mini{display:none}
+ .job .meta{margin-top:2px;font-size:11px}.job .track{margin:0}
+ .job .progress{grid-column:1;justify-content:flex-start;align-items:baseline;flex-wrap:wrap;gap:5px;font-size:12px}
+ .job .progress small,.job .progress>b,.job .trend small{font-size:11px}
+ .job .jobname b{font-size:15px}.job .gpu{padding:4px 6px}
+ #view button{padding:5px 6px}#view button span{display:none}
+ .filters select{padding:6px}.filters .search{padding:0 6px}
+ #chartTabs{margin:0}.binding{grid-template-columns:repeat(2,minmax(0,1fr))}
+ #audit summary{font-size:11px}#audit summary svg:first-child{display:none}
+ #auditBox{padding:0 12px}
+ #jobsHead h2{font-size:15px}.lower{margin:13px 0;gap:13px}
+}
+@media print{.job{display:block!important;break-inside:avoid}.job .mini{display:none}#cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 </head>
 <body>
@@ -147,11 +240,19 @@ td:nth-child(4){grid-column:span 2;grid-row:2}td:nth-child(5){grid-column:3;grid
 <div id="alert" hidden role="status"></div>
 <div class="between title"><div><h1 style="display:inline">多卡训练总览</h1><small id="stamp"></small></div><div class="controls"><span class="muted">统计范围</span><div id="windows" class="tabs"></div></div></div>
 <section class="summary panel" id="summary"></section>
-<section class="panel">
-<div class="between panelhead"><div class="flex"><h2>训练任务</h2><span id="count" class="count">0</span></div>
-<div class="controls filters"><label class="search"><span id="glass"></span><input type="search" id="search" placeholder="搜索 GPU 或任务" aria-label="搜索 GPU 或任务"></label>
-<select id="filter" aria-label="任务状态"><option value="">全部状态</option><option value="fresh">有更新</option><option value="stale">更新滞后</option><option value="done">已达目标</option><option value="waiting">等待数据</option><option value="error">读取异常</option></select></div></div>
-<div class="scroll"><table><thead><tr id="cols"></tr></thead><tbody id="rows"></tbody></table></div><div id="tableEmpty"></div>
+<section id="jobs">
+<div class="between panelhead" id="jobsHead">
+<div id="jobTools"><div class="flex"><h2>训练任务</h2><span id="count" class="count">0</span></div>
+<details id="audit" hidden><summary aria-controls="auditBox"><svg width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.8"><path d="M3 4h18v14H3zM7 9h2m3 0h5M7 13h2m3 0h5M9 21h6"/></svg>设备核对<span id="auditStatus"></span><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M7 4l6 6-6 6"/></svg></summary></details></div>
+<div class="controls filters"><label class="search"><span id="glass"></span><input type="search" id="search" placeholder="搜索 GPU、任务或主机" aria-label="搜索 GPU、任务或主机"></label>
+<select id="filter" aria-label="任务状态"><option value="">全部状态</option><option value="planned" id="planned" hidden>计划内任务</option><option value="fresh">有更新</option><option value="stale">更新滞后</option><option value="done">已达目标</option><option value="waiting">等待数据</option><option value="error">读取异常</option><option value="check">待核对</option></select>
+<div class="tabs" id="view" role="group" aria-label="视图切换"><button id="gridBtn" aria-label="卡片视图" title="卡片视图"></button><button id="listBtn" aria-label="列表视图" title="列表视图"></button></div></div>
+</div>
+<div id="auditBox" class="panel" hidden><div id="auditList"></div>
+<p>核对范围包括全部任务。优先按计划中的完整 UUID 比对，纯数字计划只对照记录卡号。手动标签不作为实际设备的依据。近期有更新的记录指向同一设备时提示疑似共卡。卡号可能受容器映射影响，请在训练主机上用 <code>nvidia-smi</code> 复核实际占用。</p>
+</div>
+<div id="cards"></div>
+<div class="panel scroll" id="tableView" hidden><table><thead><tr id="cols"></tr></thead><tbody id="rows"></tbody></table></div><div id="tableEmpty"></div>
 </section>
 <div id="dataBlocks" hidden>
 <div class="lower">
@@ -162,7 +263,7 @@ td:nth-child(4){grid-column:span 2;grid-row:2}td:nth-child(5){grid-column:3;grid
 <section class="panel" id="inspect"><div class="panelhead between"><h2>运行指标</h2><small id="inspectName"></small></div><div class="metrics" id="metrics"></div></section>
 <section class="panel"><div class="panelhead between"><h2>训练摘要</h2><button id="copy" class="button">复制摘要</button></div><div class="report" id="report"></div></section>
 </div>
-<footer>数据源为 TensorBoard 标量或训练目录中的 metrics.jsonl，点击任务行可切换详情。<details><summary>统计口径与状态说明</summary><div id="help"></div></details></footer>
+<footer>数据源为 TensorBoard 标量或训练目录中的 metrics.jsonl，点击卡片或列表行切换详情。<details><summary>统计口径与状态说明</summary><div id="help"></div></details></footer>
 </main>
 <script>
 'use strict';
@@ -189,13 +290,21 @@ const icons={
  check:'M21 11v1a9 9 0 1 1-6-8.5M8 11l4 4L22 4',
  speed:'M3 19a10 10 0 1 1 18 0H3z M12 14l5-6M6 14h1m1-5 1 1m3-4v1m6 7h1',
  stack:'M12 3 2 8l10 5 10-5-10-5z M2 12l10 5 10-5 M2 16l10 5 10-5',
+ grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+ list:'M3 5h2M3 12h2M3 19h2M9 5h12M9 12h12M9 19h12',
  arrow:'m9 6 6 6-6 6'
 };
 function icon(key,w=16){return `<svg width="${w}" height="${w}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[key]}"/></svg>`}
 const colors=new Map();
 function color(r){if(!colors.has(r.id))colors.set(r.id,palette[colors.size%palette.length]);return colors.get(r.id)}
 let model=null,runs=[],selected,win=100,metric=0,sortKey='gpu',order=1,networkError='',timer=0;
-const stats=r=>r.windows[win],gpu=r=>r.device.label||'—';
+let grid=true,checks=new Map();
+try{grid=localStorage.getItem('t1-grid')!=='false'}catch{}
+const stats=r=>r.windows[win];
+function gpu(r){
+ const label=(!r.device.mapped&&checks.get(r.id)?.verified)||r.device.label||'—';
+ return label.length>20?label.slice(0,10)+'…'+label.slice(-4):label;
+}
 const terrain=r=>labels[r.terrain]||r.terrain||r.name.split('/').pop();
 const desc=r=>[terrain(r),modes[r.mode]].filter(Boolean).join(' · ');
 const short=r=>gpu(r)+' · '+desc(r);
@@ -244,6 +353,113 @@ function spark(r){
  pts.forEach((v,i)=>{if(!ok(v)){draw=false;return}path+=(draw?'L':'M')+(1+i*69/Math.max(1,pts.length-1)).toFixed(1)+','+(23-21*v).toFixed(2);draw=true});
  return `<svg class="spark" width="74" height="25" viewBox="0 0 74 25"><path d="${path}" fill="none" stroke="${color(r)}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
+const deviceIssues={
+ missing:'未发现日志',scanning:'扫描中',ambiguous:'同名任务，请指定完整名称',duplicate:'重复指定任务',
+ mismatch:'分配不符',uuid_unknown:'UUID 待核对',uuid_mismatch:'UUID 不符',index_unknown:'卡号待核对',
+ stale:'更新滞后',waiting:'等待数据',error:'读取异常',unknown:'物理卡未知',label_conflict:'标签与记录不符',shared:'疑似共卡'
+};
+function checkDevices(data){
+ const byId=new Map(data.runs.map(r=>[r.id,r]));
+ // The previous server reads this template from disk even before it is restarted.
+ if(!data.bindings)return data.runs.map(r=>({r,name:r.name,device:r.device,issues:[]}));
+ return data.bindings.map(b=>{
+  const r=byId.get(b.id);
+  return {...b,r,device:r?.device||{},issues:b.issues.map(code=>deviceIssues[code]||code)};
+ });
+}
+function sourceHint(d){
+ const source=d.inferred?'本机推断':d.recorded?'训练记录':d.logical==='cpu'?'CPU':'无卡号记录';
+ return d.mapped?`${source} · 手动标签 ${d.label}`:source;
+}
+function audit(){
+ const entries=checkDevices(model);
+ checks=new Map(entries.filter(e=>e.r).map(e=>[e.r.id,e]));
+ const pending=entries.filter(i=>i.issues.length).length;
+ const planned=Object.keys(model.gpu_plan||{}).length;
+ $('audit').hidden=!entries.length||!model.bindings;
+ $('filter').querySelector('[value="check"]').hidden=!model.bindings;
+ $('planned').hidden=!planned;
+ $('auditBox').hidden=!entries.length||!$('audit').open;
+ $('audit').classList.toggle('attention',pending>0);
+ $('auditStatus').textContent=[planned?`${planned} 项计划`:'',pending?`${pending} 项待核对`:planned?'设备记录与计划一致':'全部任务'].filter(Boolean).join(' · ');
+ const list=entries.sort((a,b)=>b.issues.length-a.issues.length||String(a.plan||a.device.label).localeCompare(String(b.plan||b.device.label),'en',{numeric:true}));
+ const cell=(label,x,y='')=>`<div><span>${label}</span><b>${esc(x||'—')}</b>${y?`<small>${esc(y)}</small>`:''}</div>`;
+ html('auditList',list.map(({r,name,plan,uuid,verified,device:d,issues})=>{
+  const title=issues.join(' · ')||(verified?'UUID 一致':plan?'卡号记录一致':'未指定计划');
+  return `<div class="binding">
+   ${cell('任务',name,r?statusNames[r.status]:null)}
+   ${cell('计划',plan,uuid)}
+   ${cell('记录',d.recorded||d.logical,r?sourceHint(d):null)}
+   ${cell('主机 / PID',d.host,d.pid?`PID ${d.pid}`:null)}
+   ${cell('进程内设备',d.logical,d.visible?'可见 '+d.visible:null)}
+   ${cell('设备 UUID',d.uuid||(/^GPU-/.test(d.recorded)?d.recorded:null))}
+   <strong class="${issues.length?'warn':plan?'up':'muted'}">${esc(title)}</strong>
+  </div>`;
+ }).join(''));
+}
+function miniTrend(r){
+ const pts=r.history.map(d=>d[windows.indexOf(win)+1]), values=pts.filter(ok);
+ if(values.length<2)return '';
+ const lo=Math.max(0,Math.min(...values)-.03), hi=Math.min(1,Math.max(...values)+.03);
+ const w=128,bottom=48,first=r.history[0][0],duration=r.history.at(-1)[0]-first;
+ const id='shade-'+r.id;
+ let line='',area='',x,y,open=false;
+ pts.forEach((v,i)=>{
+  if(!ok(v)){open=false;return}
+  const prev=x;
+  x=+(2+(r.history[i][0]-first)*(w-6)/duration).toFixed(1);
+  y=+(4+38*(hi-v)/(hi-lo)).toFixed(2);
+  line+=(open?'L':'M')+x+','+y;
+  if(open)area+=`L${x},${y}`;
+  else area+=(area?`L${prev},${bottom}Z`:'')+`M${x},${bottom}L${x},${y}`;
+  open=true;
+ });
+ return `<svg class="mini" viewBox="0 0 ${w} 50" aria-hidden="true">
+  <defs><linearGradient id="${id}" x2="0" y2="1"><stop stop-color="${color(r)}" stop-opacity=".24"/><stop offset="1" stop-color="${color(r)}" stop-opacity=".015"/></linearGradient></defs>
+  <path d="${area}L${x},${bottom}Z" fill="url(#${id})"/>
+  <path d="${line}" stroke="${color(r)}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <circle cx="${x}" cy="${y}" r="3.1" fill="${color(r)}" stroke="white" stroke-width="1.3"/>
+ </svg>`;
+}
+function card(r){
+ const a=stats(r),p=progress(r),l=r.latest,d=r.device,check=checks.get(r.id);
+ const active=selected===r.id, level=ok(l.level)?'L'+l.level:'—';
+ const ago=r.updated?elapsed(model.generated-r.updated)+'前':'';
+ const host=d.host||r.source, info=stageInfo(r);
+ const note=check.issues[0]||(d.mapped?'手动标签':d.inferred?'本机推断':r.warning?'日志提示':null);
+ return `<button type="button" class="job panel${active?' chosen':''}" style="--rc:${color(r)}" aria-pressed="${active}" data-run="${r.id}" title="${esc([r.name,host,sourceHint(d),...check.issues].join(' · '))}">
+  <span class="between">
+   <span class="gpu">${icon('chip',17)}<b>${esc(gpu(r))}</b></span>
+   <span class="status ${r.status}"><i class="dot"></i>${statusNames[r.status]} ${ago?`<small>${ago}</small>`:''}</span>
+  </span>
+  <span class="between jobname">
+   <span class="name"><b>${esc(terrain(r))}</b>${r.mode?`<span class="tag">${esc(modes[r.mode]||r.mode)}</span>`:''}</span>
+   <small class="${note?'warn':''}">${esc(note||host)}</small>
+  </span>
+  <span class="between trend">
+   <span><small>近 ${win} 轮${r.terrain==='toys'?'零碰撞':''}成功率</small>
+   <span class="score">${pct(a.success_rate)}</span>
+   <span class="delta ${a.delta>0?'up':a.delta<0?'down':''}">${change(a.delta)}</span> <small>${fmt(a.successes)}/${fmt(a.episodes)}</small></span>
+   ${miniTrend(r)}
+  </span>
+  <span class="between progress"><span><b>${fmt(r.step)}</b><small> / ${fmt(r.target)} 轮</small></span><b>${pct(p)}</b></span>
+  <span class="track"><i style="width:${no((p||0)*100)}%"></i></span>
+  <span class="between meta"><span>${level}${info&&info!=='—'?' · '+esc(info):''}</span><span>${fmt(a.samples_per_s)} 样本/秒</span><span>${eta(r)}</span></span>
+ </button>`;
+}
+function switchView(next){
+ grid=next;
+ try{localStorage.setItem('t1-grid',String(grid))}catch{}
+ render();
+}
+function view(){
+ $('cards').hidden=!grid;
+ $('tableView').hidden=grid;
+ $('gridBtn').setAttribute('aria-pressed',grid);
+ $('listBtn').setAttribute('aria-pressed',!grid);
+ html('cards',grid?runs.map(card).join(''):'');
+ $('cards').querySelectorAll('button').forEach(b=>b.onclick=()=>choose(b.dataset.run));
+}
 function headers(){
  const fields=[['设备','gpu'],['任务 / 来源','task'],['日志状态','updated'],['迭代进度','progress'],[`近 ${win} 轮成功率`,'rate'],['课程','level'],['样本/秒','sps'],['',null]];
  html('cols',fields.map(([s,k])=>`<th>${k?`<button data-key="${k}">${s} ${sortKey===k?(order>0?'↑':'↓'):'↕'}</button>`:''}</th>`).join(''));
@@ -252,9 +468,10 @@ function headers(){
 function row(r){
  const a=stats(r),l=r.latest,progressPct=progress(r),sub=stageInfo(r),device=r.device;
  const ago=r.updated?elapsed(model.generated-r.updated)+'前':'—';
+ const issue=checks.get(r.id).issues[0];
  const hint=device.mapped?'手动映射':device.inferred?'本机训练进程识别':gpu(r).startsWith('cuda')?'逻辑编号，物理卡未知':'训练配置';
  return `<tr tabindex="0" data-run="${r.id}" class="${selected===r.id?'selected':''}" aria-selected="${selected===r.id}" style="--rc:${color(r)}">
- <td title="${esc(hint)}"><div class="device">${icon('chip',15)}<span class="clipname" title="${esc(gpu(r))}">${esc(gpu(r))}</span></div><small class="clipname" title="${esc(device.host||r.source)}">${esc(device.host||r.source)}</small></td>
+ <td title="${esc(hint)}"><div class="device">${icon('chip',15)}<span class="clipname" title="${esc(gpu(r))}">${esc(gpu(r))}</span></div><small class="clipname" title="${esc(device.host||r.source)}">${issue?'<span class="warn">'+esc(issue)+'</span>':esc(device.host||r.source)}</small></td>
  <td><div class="name"><i class="dot"></i><b>${esc(terrain(r))}</b>${r.mode?`<span class="tag">${esc(modes[r.mode]||r.mode)}</span>`:''}</div>
  <small class="runname" title="${esc(r.name)}">${esc(r.name)}</small></td>
  <td><span class="status ${r.status}"><i class="dot"></i>${statusNames[r.status]}</span><small title="${r.updated?clock(r.updated):''}">${r.warning?'⚠ ':''}${ago}</small></td>
@@ -265,11 +482,16 @@ function row(r){
  <td><b>${fmt(a.samples_per_s)}</b><small>${r.num_envs?fmt(r.num_envs)+' 环境':'—'}</small></td>
  <td>${icon('arrow')}</td></tr>`;
 }
-function choose(id){selected=id;render();if(innerWidth<680)$('details').scrollIntoView({behavior:'smooth',block:'start'})}
+function choose(id){
+ selected=id;render();
+ if(innerWidth<931||$('details').getBoundingClientRect().top>innerHeight-80){
+  $('details').scrollIntoView({behavior:'smooth',block:'start'});
+ }
+}
 function orderRuns(){
  const q=$('search').value.toLowerCase().trim(), f=$('filter').value;
  const val=r=>({gpu:gpu(r),task:desc(r),updated:r.updated,progress:progress(r),rate:stats(r).success_rate,level:r.latest.level,sps:stats(r).samples_per_s}[sortKey]);
- runs=model.runs.filter(r=>(!f||r.status===f)&&[short(r),r.name,r.device.host,r.source,r.terrain].join(' ').toLowerCase().includes(q));
+ runs=model.runs.filter(r=>(!f||r.status===f||f==='planned'&&checks.get(r.id).plan||f==='check'&&checks.get(r.id).issues.length)&&[short(r),r.name,r.device.host,r.source,r.terrain,r.device.uuid,r.device.recorded,r.device.pid].join(' ').toLowerCase().includes(q));
  runs.sort((a,b)=>{
   const x=val(a),y=val(b);
   if(x==null||y==null)return (x==null)-(y==null);
@@ -309,6 +531,9 @@ function fields(items,tag='strong'){
 }
 function details(r){
  const a=stats(r),l=r.latest,n=a.episodes,reasonsList=reasons(a);
+ const check=checks.get(r.id);
+ const validation=check.issues.length?[check.plan?'计划 '+check.plan:'',...check.issues].filter(Boolean).join(' · '):null;
+ $('details').style.setProperty('--rc',color(r));
  const w=l.window_episodes,v=l.window_wins,threshold=l.promotion_threshold;
  const maxed=(r.terrain==='bridge'&&l.level===18)||(r.terrain==='toys'&&l.level===10);
  const items=[['上一完整窗口',pct(l.last_window_rate)],['本窗口胜率',w&&ok(v)?pct(v/w):'—'],['晋级门槛',pct(threshold)]];
@@ -321,7 +546,8 @@ function details(r){
  ${r.course_size?`<div class="track" style="--rc:${color(r)}"><i style="width:${no(w/r.course_size*100)}%"></i></div>`:''}
  <div class="between" style="margin-top:6px"><small>${fmt(w)}${r.course_size?' / '+fmt(r.course_size):''} 回合已结束</small><small>${fmt(v)} 次成功</small></div>
  </div>`:'';
- html('details',`<div class="between"><h2><span style="color:${color(r)}">${esc(gpu(r))}</span> · ${esc(desc(r))}</h2><small>${esc(r.source)}</small></div>
+ html('details',`<div class="between"><h2><span>${esc(gpu(r))}</span> · ${esc(desc(r))}</h2><small>${esc(r.source)}</small></div>
+ ${validation?`<div class="warn">${esc(validation)}</div>`:''}
  ${r.warning?`<small class="warn">${esc(r.warning)}</small>`:''}<div class="note">${esc(analyze(r))}</div>${split}${rule}`);
  $('inspectName').textContent=short(r)+' · 近 '+win+' 轮';
  const values=[
@@ -376,6 +602,11 @@ function draw(){
   const value=first+Math.round((last-first)*i/count);
   svg(`<text x="${x(value)}" y="${height-6}" text-anchor="middle" font-size="11" fill="#70839c">${axis(value)}</text>`);
  }
+ const threshold=runs.find(r=>r.id===selected)?.latest.promotion_threshold;
+ if(metric===0&&ok(threshold)&&threshold>0&&threshold<1&&vals.length){
+  const py=y(threshold);
+  svg(`<line x1="${l}" x2="${l+w}" y1="${py}" y2="${py}" stroke="#9b7843" stroke-dasharray="5 4" opacity=".75"/>`);
+ }
  for(const r of [...runs].sort((a,b)=>(a.id===selected)-(b.id===selected))){
   let path='',pt,start=false,only=0;
   for(const d of r.history){
@@ -402,32 +633,36 @@ function draw(){
  };
  box.onpointerleave=()=>{tip.hidden=true;$('cross')?.setAttribute('visibility','hidden')};
  $('chartSub').textContent='横轴为轮次 · '+(metric===0?`每点按近 ${win} 轮的回合数加权`:metric===2?'实际课程等级':'相邻采样区间均值');
+ if(metric===0&&ok(threshold)&&threshold>0&&threshold<1&&vals.length)$('chartSub').textContent+=' · 虚线为所选任务晋级参考 '+pct(threshold);
  html('legend',runs.map(r=>`<button class="linekey ${r.id===selected?'chosen':''}" title="${esc(r.name)}" data-id="${r.id}"><i style="background:${color(r)}"></i>${esc(short(r))}</button>`).join(''));
  $('legend').querySelectorAll('button').forEach(b=>b.onclick=()=>choose(b.dataset.id));
 }
 function render(){
  if(!model)return;
- orderRuns();headers();summary();
+ const focusRun=document.activeElement.dataset?.run;
+ audit();orderRuns();headers();summary();view();
  $('count').textContent=runs.length===model.runs.length?runs.length:`${runs.length} / ${model.runs.length}`;
  $('stamp').textContent=(snapshot?'快照时间 ':'数据更新于 ')+clock(model.generated);
  $('statusText').textContent=snapshot?'离线快照':networkError?'连接中断':model.scanning?'正在读取日志':`每 ${model.refresh} 秒自动刷新`;
  $('live').classList.toggle('bad',!!networkError);
- const msg=networkError||model.error||(model.scanning?'正在加载训练日志，已读取 '+model.runs.length+' 个任务。':'');
+ const legacy=model.bindings?'':'当前监控服务版本较旧。重启监控服务即可启用设备核对，训练可继续运行。';
+ const msg=networkError||model.error||legacy||(model.scanning?'正在加载训练日志，已读取 '+model.runs.length+' 个任务。':'');
  $('alert').hidden=!msg;$('alert').textContent=msg;
  tabBar('windows',windows.map(w=>'近 '+w+' 轮'),windows.indexOf(win),i=>{win=windows[i];render()});
  tabBar('chartTabs',metrics,metric,i=>{metric=i;render()});
- const pos=document.querySelector('.scroll').scrollLeft;
- html('rows',runs.map(row).join(''));
- document.querySelector('.scroll').scrollLeft=pos;
+ const pos=$('tableView').scrollLeft;
+ html('rows',grid?'':runs.map(row).join(''));
+ $('tableView').scrollLeft=pos;
  $('rows').querySelectorAll('tr').forEach(tr=>{
   tr.onclick=()=>choose(tr.dataset.run);
   tr.onkeydown=e=>{if(['Enter',' '].includes(e.key)){e.preventDefault();tr.click()}};
  });
+ if(focusRun)document.querySelector('[data-run="'+focusRun+'"]')?.focus({preventScroll:true});
  $('dataBlocks').hidden=!runs.length;
  html('tableEmpty',runs.length?'':model.runs.length?'<div class="empty">没有匹配的任务。请更改搜索词或状态筛选。</div>':
  `<div class="empty"><strong>${model.scanning?'正在读取 TensorBoard 事件…':'尚未发现训练日志'}</strong>支持多个训练目录，在服务器上指定包含 tb 或 metrics.jsonl 的路径。<br><br><code>./t1.sh monitor --logdir runs ../forget-me-not-challenges/runs</code></div>`);
  if(runs.length){details(runs.find(r=>r.id===selected));narrative();draw()}
- $('help').textContent=`仅统计当前筛选的任务。综合成功率为每项最近 ${win} 轮的成功回合数之和除以结束回合数之和，pp 表示相比之前同样轮数的百分点变化。没有结束回合时显示 —。玩具的成功要求全程零碰撞且回到起点，进入回程不等于成功。课程窗口独立于页面统计范围。总训练进度只计有目标轮数的任务。剩余时间按近 50 个采样与更新耗时估算，不含存盘和排队时间。日志在 ${model.stale_after} 秒内有写入视为有更新，滞后不代表训练进程已退出。cuda:0 是逻辑编号，不一定是物理卡 0。`;
+ $('help').textContent=`训练指标仅统计当前筛选的任务。卡片上的小图展示所选窗口的历史成功率走势，纵轴按任务单独缩放。多任务趋势图使用同一坐标系。综合成功率为每项最近 ${win} 轮的成功回合数之和除以结束回合数之和，pp 表示相比之前同样轮数的百分点变化。没有结束回合时显示 —。玩具的成功要求全程零碰撞且回到起点，进入回程不等于成功。课程窗口独立于页面统计范围。总训练进度只计有目标轮数的任务。剩余时间按近 50 个采样与更新耗时估算，不含存盘和排队时间。日志在 ${model.stale_after} 秒内有写入视为有更新，滞后不代表训练进程已退出。cuda:0 是逻辑编号，不一定是物理卡 0。`;
 }
 async function refresh(){
  if(snapshot)return;
@@ -446,7 +681,16 @@ async function refresh(){
 $('refresh').innerHTML=icon('refresh')+'<span>刷新</span>';
 $('save').innerHTML=icon('download')+'<span>导出快照</span>';
 $('glass').innerHTML=icon('search');
-$('search').oninput=render;$('filter').onchange=render;
+$('gridBtn').innerHTML=icon('grid',15)+'<span>卡片</span>';
+$('listBtn').innerHTML=icon('list',15)+'<span>列表</span>';
+$('gridBtn').onclick=()=>switchView(true);
+$('listBtn').onclick=()=>switchView(false);
+$('audit').ontoggle=()=>$('auditBox').hidden=!$('audit').open;
+$('search').oninput=render;
+$('filter').onchange=()=>{
+ if($('filter').value==='check')$('audit').open=true;
+ render();
+};
 $('refresh').onclick=refresh;
 $('copy').onclick=async()=>{
  try{

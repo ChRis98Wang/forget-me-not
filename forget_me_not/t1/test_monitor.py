@@ -1,5 +1,5 @@
 """Integration tests for read-only, multi-run T1 monitoring."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from functools import partial
 from http.client import HTTPConnection
 import importlib.util
@@ -107,6 +107,35 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual({r["name"]: r["device"]["label"] for r in runs},
                          {name: "GPU "+card for name, card in mapping.items()})
 
+    def test_plan_and_map_preserve_original_device_in_snapshot(self):
+        self.make_run("bridge", device="cuda:0", runtime=dict(physical_device_hint="4", cuda_visible_devices="4"))
+        self.make_run("toys", device="cuda:0", runtime=dict(host="node"))
+        self.assertEqual(monitor.Dashboard([self.root]).scan()["gpu_plan"], {})
+        expected = "7@GPU-12345678-1234-abcd-abcd-123456789abc"
+        plan = {"bridge": expected, "toys": "6", "missing": "0"}
+        dashboard = monitor.Dashboard([self.root], gpu_plan=plan)
+        self.assertEqual(dashboard.data["gpu_plan"], plan)
+        self.assertEqual(dashboard.data["bindings"][0]["issues"], ["scanning"])
+        self.assertEqual([r["device"]["label"] for r in dashboard.scan()["runs"]], ["GPU 4", "cuda:0"])
+        out = self.root / "plan.html"
+        with redirect_stdout(StringIO()):
+            monitor.main(["--logdir", str(self.root), "--snapshot", str(out), "--gpu-plan", expected + "=bridge",
+                          "6=toys", "--gpu-plan", "0=missing", "--gpu-map", "2=bridge", "6=toys"])
+        page = out.read_text(encoding="utf-8")
+        self.assertIn('"gpu_plan":' + monitor._json(plan), page)
+        self.assertIn('"bindings":[', page)
+        self.assertIn('"issues":["uuid_unknown","waiting","label_conflict"]', page)
+        self.assertIn('"issues":["missing"]', page)
+        self.assertIn('"recorded":"GPU 4"', page)
+        self.assertIn('"label":"GPU 2"', page)
+        self.assertIn('"mapped":true', page)
+        self.assertIn('"recorded":null', page)
+        for options in (["--gpu-plan", "7=bridge", "4=bridge"], ["--gpu-plan", "0="], ["--gpu-plan", "gpu=toys"],
+                        ["--gpu-plan", "7@GPU-abcd=bridge"], ["--gpu-map", expected + "=bridge"]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+                monitor.main([*options, "--snapshot", str(out)])
+            self.assertEqual(exc.exception.code, 2)
+
     def test_refresh_status_and_partial_json(self):
         a = self.make_run("toys", device="cuda:0", challenge="toys", end=3)
         b = self.make_run("bridge", challenge="bridge", command_mode="waypoint")
@@ -189,6 +218,7 @@ class MonitorTests(unittest.TestCase):
         response, raw = get("/api/summary")
         self.assertEqual(response.getheader("Cache-Control"), "no-store")
         self.assertEqual(json.loads(raw)["runs"][0]["name"], name)
+        self.assertEqual(json.loads(raw)["bindings"][0]["id"], json.loads(raw)["runs"][0]["id"])
         self.assertNotIn("/never/show/this", raw)
         self.assertNotIn(str(self.root), raw)
         for path in ("/config_0.json", "/metrics.jsonl", "/../monitor.py"):
