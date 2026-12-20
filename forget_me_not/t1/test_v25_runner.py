@@ -32,7 +32,7 @@ class V25ClockTests(unittest.TestCase):
                     z = depth.render(env.model, env.data, camera=env.camera,
                                      pose=poses[max(0, tick-6)], mount=env.mount+p["mount"][0],
                                      pitch_deg=env.pitch_deg+p["pitch"][0],
-                                     roll_deg=p["roll"][0], yaw_deg=p["yaw"][0])
+                                     roll_deg=p["roll"][0], yaw_deg=p["yaw"][0], raw=True)
                     expected = vision_dr.corrupt(np, p, np.array([tick]), z[None], None)
                     np.testing.assert_array_equal(obs["depth"], expected[0])
                 else:

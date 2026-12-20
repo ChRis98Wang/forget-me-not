@@ -1,11 +1,11 @@
-"""V25 camera randomization at reset and on the sampled raw pixel grid."""
+"""V25 camera randomization at reset and before full-grid reduction."""
 import importlib.util
 import json
 import unittest
 
 import numpy as np
 
-from . import depth, vision_dr
+from . import depth, tof_reduce, vision_dr
 
 
 def sample(n=8, steps=30_000):
@@ -16,6 +16,8 @@ class V25VisionTests(unittest.TestCase):
     def test_metadata_and_ramp(self):
         desc = json.loads(json.dumps(vision_dr.describe("v25"), allow_nan=False))
         self.assertEqual((desc["raw_width"], desc["raw_height"]), (288, 190))
+        self.assertTrue(desc["full_grid"])
+        self.assertEqual(desc["policy_shape"], [42, 72])
         self.assertEqual(desc["fixed_fov_deg"], [112., 82.])
         self.assertEqual(desc["optical_z_m"], [.25, 6.])
         self.assertEqual(vision_dr.max_latency("strong"), 4)
@@ -57,17 +59,33 @@ class V25VisionTests(unittest.TestCase):
             np.testing.assert_array_equal(values[[0, 2]], first[key][[0, 2]])
             np.testing.assert_array_equal(values[1], reference[key][0])
 
-    def test_raw_corruption_equals_sparse_capture(self):
-        p = sample()
-        raw = np.random.default_rng(4).uniform(.3, 5., size=(8, 190, 288)).astype(np.float32)
+    def test_raw_corruption_precedes_reduction(self):
+        p = sample(2)
+        raw = np.full((2, 190, 288), 2., np.float32)
         raw[:, :, :16] = depth.FAR
-        ticks = np.arange(8) * 5
-        projected = raw[:, depth.V25_ROWS[:, None], depth.V25_COLS]
-        expected = vision_dr.corrupt(np, p, ticks, raw, None)
-        actual = vision_dr.corrupt(np, p, ticks, projected, np.zeros_like(projected))
-        np.testing.assert_allclose(actual, expected[:, depth.V25_ROWS[:, None], depth.V25_COLS],
-                                   rtol=0., atol=1.e-6)
+        expected = vision_dr._v25_corrupt(np, p, vision_dr._mix(np, p["key"]), raw)
+        ticks = np.zeros(2, np.int32)
+        actual = vision_dr.corrupt(np, p, ticks, raw, np.zeros((2, 42, 72), np.float32))
+        self.assertEqual(actual.shape, (2, 42, 72))
+        self.assertEqual(actual.dtype, np.float32)
+        np.testing.assert_array_equal(actual, tof_reduce.reduce_depth(np, expected))
         self.assertTrue(np.all(actual[:, :, :4] == depth.FAR))
+
+    def test_foreground_away_from_centre_invalid_codes_and_reduced_input(self):
+        p = sample(1)
+        for key in ("sigma", "pixel_drop", "hole_fraction"):
+            p[key].fill(0.)
+        p["scale"].fill(1.)
+        raw = np.full((1, 190, 288), 2., np.float32)
+        raw[:, :2, 0] = .8
+        raw[:, 2, 6] = .3
+        raw[:, :, 8:16] = [np.nan, np.inf, -1., 0., .249, .1, 6., 100.]
+        ticks = np.zeros(1, np.int32)
+        reduced = vision_dr.corrupt(np, p, ticks, raw, None)
+        np.testing.assert_allclose(reduced[0, 0, :4], [.8, 2., 6., 6.], atol=1.e-6)
+        np.testing.assert_array_equal(vision_dr.corrupt(np, p, ticks, reduced, None), reduced)
+        with self.assertRaises(ValueError):
+            vision_dr.corrupt(np, p, ticks, raw[:, :-1], None)
 
     def test_noise_distribution_loss_and_contiguous_rectangles(self):
         p = sample()
@@ -75,27 +93,28 @@ class V25VisionTests(unittest.TestCase):
         p["hole_fraction"].fill(0.)
         p["pixel_drop"].fill(0.)
         p["sigma"].fill(.05)
-        ticks = np.zeros(8, np.int32)
+        # Inspect sensor statistics before pooling neighbouring pixels.
+        frame = vision_dr._mix(np, p["key"])
         unit = np.ones((8, 190, 288), np.float32)
         for z in (1., 5.):
-            measured = vision_dr.corrupt(np, p, ticks, unit*z, None)
+            measured = vision_dr._v25_corrupt(np, p, frame, unit*z)
             noise = (measured - z) / (.05 * z / 6.)
             self.assertAlmostEqual(float(noise.mean()), 0., delta=.01)
             self.assertAlmostEqual(float(noise.std()), 1., delta=.01)
             self.assertAlmostEqual(float((noise**4).mean()), 3., delta=.08)
         p["sigma"].fill(0.)
         p["pixel_drop"].fill(.03)
-        dropped = vision_dr.corrupt(np, p, ticks, unit, None) == depth.FAR
+        dropped = vision_dr._v25_corrupt(np, p, frame, unit) == depth.FAR
         self.assertAlmostEqual(float(dropped.mean()), .03, delta=.001)
         p["pixel_drop"].fill(0.)
         p["hole_fraction"].fill(.04)
-        holes = vision_dr.corrupt(np, p, ticks, unit, None) == depth.FAR
+        holes = vision_dr._v25_corrupt(np, p, frame, unit) == depth.FAR
         for hole in holes:
             rows, cols = np.nonzero(hole)
             width, height = np.ptp(cols) + 1, np.ptp(rows) + 1
             self.assertEqual(width * height, hole.sum())
             self.assertLessEqual((width-.5) * (height-.5), .04 * hole.size)
-        next_holes = vision_dr.corrupt(np, p, ticks+5, unit, None) == depth.FAR
+        next_holes = vision_dr._v25_corrupt(np, p, vision_dr._mix(np, frame), unit) == depth.FAR
         self.assertFalse(np.array_equal(holes, next_holes))
 
     @unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
@@ -105,8 +124,10 @@ class V25VisionTests(unittest.TestCase):
         apply = jax.jit(lambda p, steps, z: vision_dr.corrupt(jnp, p, steps, z, None))
         p = sample()
         ticks = np.arange(8, dtype=np.int32) * 55
-        z = np.full((8, 42, 72), 5., np.float32)
+        z = np.full((8, 190, 288), 5., np.float32)
+        z[:, :5, :8] = .1
+        z[:, 25:, 20:] = 1.5
         expected = vision_dr.corrupt(np, p, ticks, z, None)
         actual = np.asarray(apply(p, ticks, z))
         np.testing.assert_array_equal(expected == depth.FAR, actual == depth.FAR)
-        np.testing.assert_allclose(expected, actual, rtol=0., atol=1.e-6)
+        np.testing.assert_allclose(expected, actual, rtol=0., atol=5.e-6)

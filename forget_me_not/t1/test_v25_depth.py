@@ -38,13 +38,17 @@ class V25DepthTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tof_v25"):
             depth.apply_camera_args(dict(vision_dr="v25"), parser.parse_args(["--camera", "tof_main"]))
 
-    def test_raw_pixel_selection_and_invalid_returns(self):
-        raw = np.linspace(.3, 5.9, 190*288, dtype=np.float32).reshape(190, 288)
-        raw[2, 2:26:4] = [0., -1., np.nan, np.inf, .01, 7.]
-        sampled = depth.preprocess_tof(raw, camera="tof_v25")
-        expected = raw[(2*np.arange(42)+1)*190//84, 2::4].copy()
-        expected[0, :6] = [6., 6., 6., 6., .25, 6.]
-        np.testing.assert_array_equal(sampled, expected)
+    def test_foreground_and_invalid_returns(self):
+        raw = np.full((190, 288), 2., np.float32)
+        # No centre sample hits the first foreground. One isolated spike in
+        # the second bin cannot create a fake obstacle. Reject whole holes.
+        raw[:2, 0] = .55
+        raw[2, 6] = .35
+        raw[:5, 8:12] = .1
+        raw[:5, 12:16] = np.nan
+        for name in depth.CAMERAS:
+            z = depth.preprocess_tof(raw, camera=name)
+            np.testing.assert_allclose(z[0, :4], [.55, 2., 6., 6.], atol=1.e-6)
         for bad in (dict(raw=raw.T), dict(raw=raw, scale=.001), dict(raw=raw, radial=True),
                     dict(raw=raw, intrinsics=(1., 1., 1., 1.))):
             with self.assertRaises(ValueError):
@@ -58,10 +62,10 @@ class V25DepthTest(unittest.TestCase):
         v, u = np.indices((190, 288))
         points = np.stack((np.ones_like(u), (143.5-u)/144 * np.tan(np.deg2rad(56)),
                            (94.5-v)/95 * np.tan(np.deg2rad(41))), axis=-1)
-        rays, lengths = depth._rays(0., camera="tof_v25")
-        self.assertEqual(rays.shape, (42*72, 3))
+        rays, lengths = depth._rays(0., camera="tof_v25", raw=True)
+        self.assertEqual(rays.shape, (190*288, 3))
         np.testing.assert_allclose(rays * lengths[:, None],
-                                   points[depth.V25_ROWS[:, None], depth.V25_COLS].reshape(-1, 3))
+                                   points.reshape(-1, 3))
         for roll, yaw in ((0., 0.), (5., -7.)):
             dx = points @ (body @ _matrix(roll, pitch, yaw))[0]
             raw = (2. - (xyz + body @ mount)[0]) / dx
@@ -77,6 +81,18 @@ class V25DepthTest(unittest.TestCase):
         fn = jax.jit(lambda r: depth.rotation(jnp, r, 9., -r))
         np.testing.assert_allclose(fn(angles), expected, atol=1e-6)
         np.testing.assert_allclose(depth.rotation(np, angles, 9., -angles), expected, atol=1e-10)
+
+    def test_clean_simulation_and_sensor_match_for_all_presets(self):
+        m, d = _scene('<geom type="plane" size="0 0 .1"/><geom type="box" pos="1 .15 .1" size=".08 .14 .1"/>')
+        for name in depth.CAMERAS:
+            raw = depth.render(m, d, camera=name, raw=True)
+            self.assertEqual(raw.shape, (190, 288))
+            np.testing.assert_array_equal(depth.render(m, d, camera=name), depth.preprocess_tof(raw, camera=name))
+
+    def test_cnn_scaling(self):
+        values = torch.tensor([.25, 3.125, 6.])
+        torch.testing.assert_close(T1Policy(camera="tof_v25").encode_depth(values), torch.tensor([-1., 0., 1.]))
+        torch.testing.assert_close(T1Policy(camera="tof_main").encode_depth(values), (values.clamp(.2, 4.)-2.1)/1.9)
 
     def test_controller_accepts_raw_for_v25_checkpoint_only(self):
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())

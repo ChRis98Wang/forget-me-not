@@ -26,7 +26,7 @@ class RunnerTests(unittest.TestCase):
             return runner.configure(args, resume or {}, True)
 
         _, end, env, course = config()
-        self.assertEqual((end, env["camera"], env["approach_m"], course.level), (10000, "tof_main", .5, 0))
+        self.assertEqual((end, env["camera"], env["approach_m"], course.level), (10000, "tof_v25", .5, 0))
         self.assertEqual((env["frequency"], env["duty"]), (1.65, .6))
         old = dict(iteration=60, env=dict(terrain="stones", difficulty=.15, approach_m=.30))
         _, _, env, course = config(resume=old)

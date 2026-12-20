@@ -8,6 +8,7 @@ import numpy as np
 
 from . import depth
 from .depth import FAR, NEAR
+from .tof_reduce import POLICY_SHAPE, RAW_SHAPE, RESIZE, reduce_depth
 
 
 PRESETS = ("off", "deploy", "strong", "v25")
@@ -66,7 +67,7 @@ def describe(preset):
             noise="Independent Gaussian, assumed std(z) = sigma * z / 6 for valid optical depths in metres",
             hole="One raw rectangle per frame, uniform area fraction from zero to limit before rounding, "
                  "uniform aspect ratio 0.5 to 2, uniform placement within frame",
-            resize="Nearest raw pixel centre. Noise, pixel loss and rectangle use raw coordinates")
+            full_grid=True, policy_shape=list(POLICY_SHAPE), resize=RESIZE)
     return dict(preset=preset, per_episode_uniform={k: list(v) for k, v in _RANGES[preset].items()},
                 units="mount XYZ delta, bias, quantum and sigma in m, pitch delta in deg, patch size in policy pixels",
                 latency="uniform integer 50 Hz control ticks, inclusive, reset history primed with initial pose",
@@ -146,12 +147,17 @@ def _valid_depth(xp, z):
 
 
 def _v25_corrupt(xp, p, frame, z):
-    """Evaluate raw image faults only where rays are sampled. No full-grid allocation on rollout."""
-    h, w = depth.V25_HEIGHT, depth.V25_WIDTH
-    if z.shape[1:] == (depth.HEIGHT, depth.WIDTH):
+    """Apply sensor faults on the exposure grid, before any reduction."""
+    h, w = RAW_SHAPE
+    if z.shape[1:] == POLICY_SHAPE:
+        # Compatibility for previously reduced frames. These coordinates
+        # only select noise counters, never pixels from a raw image.
         rows, cols = depth.V25_ROWS, depth.V25_COLS
-    elif z.shape[1:] == (h, w):
+        z = _valid_depth(xp, z)
+    elif z.shape[1:] == RAW_SHAPE:
         rows, cols = np.arange(h), np.arange(w)
+        # Invalid raw returns must stay invalid even under scale/noise drift.
+        z = xp.where(xp.isfinite(z) & (z >= NEAR) & (z < FAR), z, FAR).astype(xp.float32)
     else:
         raise ValueError("Expected V25 raw or policy image size")
     x = xp.asarray(cols, dtype=xp.int32)[None, None, :]
@@ -180,21 +186,25 @@ def _v25_corrupt(xp, p, frame, z):
 
 
 def corrupt(xp, p, steps, clean, previous):
-    """Corrupt scheduled N x H x W captures. The caller holds intervening frames.
+    """Produce N x 42 x 72 policy frames. The caller holds intervening frames.
 
+    V25 simulations pass full N x 190 x 288 optical Z captures. All V25
+    sensor faults precede reduction. Already reduced inputs keep their size.
     Steps are per-world 50 Hz policy indices. An exposure lost in transport
     repeats the last delivered image on the same 10 Hz clock. The first
     image is always new, so no image can leak across episodes.
     """
-    z = _valid_depth(xp, clean)
-    _, h, w = z.shape
-
     def param(name):
         return p[name][:, None, None]
 
     frame = _mix(xp, p["key"] + steps.astype(xp.uint32) * xp.uint32(0x9e3779b9))
     if "hole_fraction" in p:
-        return _v25_corrupt(xp, p, frame, z)
+        noisy = _v25_corrupt(xp, p, frame, clean)
+        if noisy.shape[1:] == RAW_SHAPE:
+            return reduce_depth(xp, noisy)
+        return noisy
+    z = _valid_depth(xp, clean)
+    _, h, w = z.shape
     freeze, patch = _pair(xp, frame)
     u, v = _pair(xp, _mix(xp, frame ^ xp.uint32(0x735a2d97)))
     x = xp.arange(w)[None, None, :]
