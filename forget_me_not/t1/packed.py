@@ -145,8 +145,8 @@ def packed_replay(model, initial, batch, frames=None, cuts=None):
         image = batch["depth_frames"][:frames].transpose(0, 1)
     else:
         image = batch["depth"][frame_t, b[:, None]]
-    image = image.flatten(2).clamp(.2, 4.)
-    latent = a.observation_encoders["actor_obs_camera_depth"]((image - 2.1) / 1.9)
+    image = image.flatten(2)
+    latent = a.observation_encoders["actor_obs_camera_depth"](model.encode_depth(image))
     features = torch.cat((p, batch["command"], hold(vision, latent)), -1)
     h = a.embedding(a.memory_encoder(features[frame_t, b[:, None]]))
     age, mask, poses = _metadata(a, memory, flags, frame_t, valid, episode,

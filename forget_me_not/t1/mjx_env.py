@@ -97,7 +97,7 @@ class WarpEnv:
         data = terrain.write_box_geom_xpos(data, self.tiles, pos)
         data = data.replace(geom_xpos=data.geom_xpos.at[:, self.floor, 2].set(floor))
         data = self._vmap(mjx.forward, model, data)
-        obs = self.task.observe(data, state)
+        obs = self.task.observe(data, state, reset_mask=mask)
         return model, data, dict(state, image=obs["depth"]), obs
 
     def _contact(self, data):

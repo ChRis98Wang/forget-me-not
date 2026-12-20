@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import depth, gait
+from .tof_reduce import reduce_depth
 from .env import _BASE_TURN, _CAMERA_STEPS, _GRID, _PIT, _RADII
 
 
@@ -54,7 +55,27 @@ def camera(xyz, rotation, layout, stones, mount, rays):
 
     z = jax.lax.cond(jnp.any(stones), lambda v: jax.lax.fori_loop(0, layout.shape[1], visit, v),
                      lambda v: v, z)
+    if rays.shape[0] == depth.V25_HEIGHT * depth.V25_WIDTH:
+        # A foreground hit below the sensor range occludes the background.
+        z = jnp.where((z >= depth.NEAR) & (z < depth.FAR), z, depth.FAR)
+        return z.reshape(-1, depth.V25_HEIGHT, depth.V25_WIDTH)
     return jnp.clip(z, depth.NEAR, depth.FAR).reshape(-1, depth.HEIGHT, depth.WIDTH)
+
+
+def _capture_due(due, cached, expose):
+    """Compact fresh world IDs on device and bound full-resolution temporaries."""
+    n = due.shape[0]
+    chunk = min(n, 32)
+    size = ((n + chunk - 1) // chunk) * chunk
+    ids = jnp.nonzero(due, size=size, fill_value=n)[0]
+
+    def capture(i, images):
+        dst = jax.lax.dynamic_slice_in_dim(ids, i * chunk, chunk)
+        # Duplicate a valid row in the partial batch. Discard its padded writes.
+        frames = expose(jnp.where(dst < n, dst, dst[0]))
+        return images.at[dst].set(frames, mode="drop")
+
+    return jax.lax.fori_loop(0, (due.sum() + chunk - 1) // chunk, capture, cached)
 
 
 def targets(phase, speed, vx, action, frequency, duty):
@@ -91,7 +112,7 @@ class Task:
         self.limits = np.array([self.wait + math.ceil((4*turn/self.speed + 2)/gait.DT)
                                 for turn in (_BASE_TURN, _BASE_TURN + self.approach)], np.int32)
         self.mount = spec.mount
-        rays, lengths = depth._rays(spec.pitch_deg)
+        rays, lengths = depth._rays(spec.pitch_deg, camera=spec.camera, raw=True)
         self.rays = rays * lengths[:, None]
         joints = m.actuator_trnid[:, 0]
         self.q, self.qd = m.jnt_qposadr[joints].copy(), m.jnt_dofadr[joints].copy()
@@ -101,7 +122,7 @@ class Task:
     def command(self, stage):
         return (1 - stage).astype(jnp.float32) * self.speed  # 0 out, 1 wait, 2 return
 
-    def observe(self, data, task):
+    def observe(self, data, task, *, reset_mask=None):
         r = data.xmat[:, self.base].reshape(-1, 3, 3)
         xyz, v = data.qpos[:, :3], data.qvel
         yaw = jnp.arctan2(r[:, 1, 0], r[:, 0, 0])
@@ -114,10 +135,14 @@ class Task:
         p = jnp.concatenate((v[:, 3:6], -r[:, 2], data.qpos[:, self.q] - _f32(gait.HOME),
                              v[:, self.qd], task["prev"], jnp.sin(phi), jnp.cos(phi)), -1)
         fresh = task["steps"] % _CAMERA_STEPS == 0
-        def expose(old):
-            image = camera(xyz, r, layout, stones, _f32(self.mount), _f32(self.rays))
-            return jnp.where(fresh[:, None, None], image, old)
-        image = jax.lax.cond(fresh.any(), expose, lambda old: old, task["image"])
+
+        def expose(ids):
+            raw = camera(xyz[ids], r[ids], layout[ids], stones[ids], _f32(self.mount), _f32(self.rays))
+            return reduce_depth(jnp, raw)
+
+        # During a partial reset the other fresh rows already exposed this tick.
+        due = fresh if reset_mask is None else fresh & reset_mask
+        image = _capture_due(due, task["image"], expose)
         cmd = jnp.zeros_like(xyz).at[:, 0].set(self.command(task["stage"]))
         return dict(proprio=p, command=cmd, depth=image, fresh=fresh, height=height,
                     velocity=jnp.einsum("bji,bj->bi", r, v[:, :3]),

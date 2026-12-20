@@ -99,12 +99,12 @@ def configure(args, ckpt, server):
     env = dict(terrain="flat", wait_s=1., frequency=1.65, duty=.60, speed=.2, difficulty=1., approach_m=.30)
     fields = tuple(env)
     env.update(ckpt.get("env", {}))
-    if server and not ckpt:
-        env["camera"] = "tof_main"
+    if not ckpt:
+        env["camera"] = "tof_v25"
     previous = env.get("camera", "legacy")
     depth.apply_camera_args(env, args)
     if not ckpt or env["camera"] != previous:
-        env["approach_m"] = .50 if env["camera"] == "tof_main" else .30
+        env["approach_m"] = .50 if env["camera"] in ("tof_main", "tof_v25") else .30
     env.update({key: getattr(args, key) for key in fields if getattr(args, key) is not None})
     fixed = args.terrain is not None or args.difficulty is not None
     if args.difficulty is not None:
@@ -203,7 +203,7 @@ def run(args, server=False):
         return
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed + start)
-    model = T1Policy(args.profile).to(args.device)
+    model = T1Policy(args.profile, camera=env["camera"]).to(args.device)
     optimizer = make_optimizer(model, args.lr)
     if ckpt:
         model.load_state_dict(ckpt["model"])
@@ -213,7 +213,9 @@ def run(args, server=False):
     samples = ckpt.get("total_samples", 0)
     del ckpt
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine")}
-    cfg = dict(vars(args), env=env, start=start, end=end, torch=str(torch.__version__),
+    training["tof_sampling"] = depth.sampling_info(env["camera"])
+    cfg = dict(vars(args), env=env, start=start, end=end, tof_sampling=training["tof_sampling"],
+               torch=str(torch.__version__),
                course=course.state() if course else None)
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)
     (args.out / f"config_{start}.json").write_text(json.dumps(cfg, default=str, indent=2) + "\n")

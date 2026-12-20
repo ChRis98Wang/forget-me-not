@@ -13,6 +13,8 @@ import torch
 from torch import nn
 import yaml
 
+from .depth import FAR, NEAR
+
 from forget_me_not.algorithms.modules.memory import AuxTerrainTarget
 from forget_me_not.algorithms.modules.memory_backbones.forget_me_not_memory import (
     ForgetMeNotMemory, pose_advance_torch,
@@ -61,8 +63,9 @@ def _mirror():
 class T1Policy(nn.Module):
     """Asymmetric actor-critic. Only value() has access to simulation labels."""
 
-    def __init__(self, profile="small"):
+    def __init__(self, profile="small", camera="legacy"):
         super().__init__()
+        self.camera = camera
         self.profile = profile
         cfg = actor_config(profile)
         terms = {"proprio": 44, "command": 3, "camera_depth": 42 * 72}
@@ -83,6 +86,12 @@ class T1Policy(nn.Module):
         self.critic = nn.Sequential(nn.Linear(44 + 3 + 81 + 3, 256), nn.ELU(),
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
         self.register_buffer("scale", torch.tensor([.25] * 3 + [1.] * 15 + [.05] * 12 + [1.] * 14))
+
+    def encode_depth(self, image):
+        """V25 keeps the complete 0.25–6 m interval, including its far return."""
+        if self.camera == "tof_v25":
+            return (image.clamp(NEAR, FAR) - (NEAR+FAR)/2) / ((FAR-NEAR)/2)
+        return (image.clamp(.2, 4.) - 2.1) / 1.9
 
     def initial(self, batch_size):
         """One row per robot: transformer cache, side GRU state, latest CNN feature."""
@@ -120,8 +129,8 @@ class T1Policy(nn.Module):
         if count:
             if not full:
                 ids = torch.as_tensor(ids, dtype=torch.long).to(p.device, non_blocking=True)
-            image = (depth if full else depth.index_select(0, ids)).flatten(1).clamp(.2, 4.)
-            latent = a.observation_encoders["actor_obs_camera_depth"]((image - 2.1) / 1.9)
+            image = (depth if full else depth.index_select(0, ids)).flatten(1)
+            latent = a.observation_encoders["actor_obs_camera_depth"](self.encode_depth(image))
             vision = latent if full else vision.index_copy(0, ids, latent)
         features = torch.cat((p, command, vision), dim=-1)
         residual = a.residual_encoder(features)
