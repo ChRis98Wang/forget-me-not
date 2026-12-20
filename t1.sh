@@ -3,6 +3,41 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 command="${1:-help}"
 if [[ $# -gt 0 ]]; then shift; fi
+if [[ "$command" == lab ]]; then
+    # Keep the Lab runtime independent of a previously activated MJX installation.
+    unset PYTHONPATH PYTHONHOME VIRTUAL_ENV T1_PYTHON
+    export PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1
+    task="${1:-help}"
+    if [[ $# -gt 0 ]]; then shift; fi
+    case "$task" in
+        doctor|install|probe) exec python3 -I "$root/tools/t1_lab31.py" "$task" "$@" ;;
+        bench)
+            python="$root/.venv-t1-lab31/bin/python"
+            if [[ ! -x "$python" ]]; then echo "Run ./t1.sh lab install first" >&2; exit 2; fi
+            exec "$python" -I "$root/tools/t1_tof_bench.py" "$@" ;;
+        smoke|toys-velocity) course=(--challenge toys --direct-velocity) ;;
+        stairs-velocity) course=(--challenge bridge --direct-velocity) ;;
+        toys|bridge) course=(--challenge "$task" --waypoint) ;;
+        stones) course=() ;;
+        *)
+            echo "Usage: $0 lab {doctor|install [--experimental-580]|probe|bench|smoke|stairs-velocity|toys-velocity|bridge|toys|stones} [options]"
+            case "$task" in help|-h|--help) exit 0 ;; *) exit 2 ;; esac ;;
+    esac
+    export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
+    export T1_PYTHON="$root/.venv-t1-lab31/bin/python"
+    python3 -I "$root/tools/t1_lab31.py" probe
+    if [[ "$task" == smoke ]]; then
+        out="$(mktemp -d "${TMPDIR:-/tmp}/t1-lab31-smoke.XXXXXXXX")"
+        preset=(--fresh --no-tensorboard --num-envs 4 --steps 16 --iterations 2
+                --epochs 1 --minibatches 1 --batch-envs 4 --lab-tof enhanced)
+    else
+        out="runs/t1_lab31_$task"
+        preset=(--num-envs 1024 --steps 64 --epochs 3 --minibatches 8 --batch-envs 32)
+    fi
+    command=server
+    set -- --stable --profile paper --dr-preset deploy --vision-dr v25 --replay packed \
+        "${course[@]}" "${preset[@]}" --out "$out" "$@" --engine isaaclab --device cuda
+fi
 export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
 if [[ "$command" == install && $# == 1 && "$1" == mjx ]]; then
     exec bash "$root/scripts/t1_mjx_install.sh"
@@ -36,5 +71,5 @@ case "$command" in
     test) exec "$py" -m unittest discover -s "$root/forget_me_not/t1" -t "$root" -v "$@" ;;
     monitor) exec "$py" -m forget_me_not.t1.monitor "$@" ;;
     board) exec "$py" -m tensorboard.main --logdir runs "$@" ;;
-    *) echo "Usage: $0 {install mjx|install cu128|install cpu|doctor|test|stable|bridge|stairs-velocity|toys|toys-velocity|server|train|eval|monitor|board} [options]. See T1.md." >&2; exit 2 ;;
+    *) echo "Usage: $0 {lab|install mjx|install cu128|install cpu|doctor|test|stable|bridge|stairs-velocity|toys|toys-velocity|server|train|eval|monitor|board} [options]. See T1.md." >&2; exit 2 ;;
 esac

@@ -104,11 +104,19 @@ def rotation(xp, roll_deg, pitch_deg, yaw_deg):
 
 
 @lru_cache(maxsize=16)
-def _rays(pitch_deg, camera="legacy"):
+def _rays(pitch_deg, camera="legacy", raw=False):
     # Camera (right, down, forward) -> BASELINK (forward, left, up).
     if camera not in CAMERAS:
         raise ValueError(f"Unknown camera {camera!r}")
-    u, v = (_V25_U, _V25_V) if camera == "tof_v25" else (_U, _V)
+    if raw:
+        if camera != "tof_v25":
+            raise ValueError("Full-grid ray casting requires tof_v25")
+        u, v = np.meshgrid(
+            ((np.arange(V25_WIDTH) + .5) * (2 / V25_WIDTH) - 1) * math.tan(math.radians(V25_HFOV / 2)),
+            ((np.arange(V25_HEIGHT) + .5) * (2 / V25_HEIGHT) - 1) * math.tan(math.radians(V25_VFOV / 2)),
+        )
+    else:
+        u, v = (_V25_U, _V25_V) if camera == "tof_v25" else (_U, _V)
     a = math.radians(pitch_deg)
     c, s = math.cos(a), math.sin(a)
     rays = np.stack((c - s * v, -u, -s - c * v), axis=-1).reshape(-1, 3)
@@ -116,13 +124,17 @@ def _rays(pitch_deg, camera="legacy"):
     return rays / lengths[:, None], lengths
 
 
-def render(model, data, *, pitch_deg=None, mount=None, pose=None, camera="legacy", roll_deg=0., yaw_deg=0.):
+def render(model, data, *, pitch_deg=None, mount=None, pose=None, camera="legacy", roll_deg=0., yaw_deg=0.,
+           raw=False, reflectance=None):
     """Raycast visible terrain after mj_forward; robot geoms belong to group 1.
 
     The first surface hit in group 0 occludes all surfaces behind it. Keep
     the full BASELINK rotation, including pitch and roll at exposure time.
     For delayed captures on static terrain, pose is the historical BASELINK
-    (position, rotation matrix) in world coordinates.
+    (position, rotation matrix) in world coordinates. raw=True casts the full
+    V25 pixel grid for pre-reduction corruption and small-obstacle evaluation.
+    Supplying per-geom reflectance additionally returns right/down/forward unit
+    normals (3,H,W) and the hit material proxy (H,W), for simulation only.
     """
     import mujoco  # Keep preprocessing and online inference independent of the simulator.
 
@@ -137,18 +149,29 @@ def render(model, data, *, pitch_deg=None, mount=None, pose=None, camera="legacy
     base = data.body("BASELINK")
     xyz, body = (base.xpos, base.xmat.reshape(3, 3)) if pose is None else pose
     origin = xyz + body @ mount
-    if roll_deg or yaw_deg:
-        directions, lengths = _rays(0., camera)
+    if roll_deg or yaw_deg or reflectance is not None:
+        directions, lengths = _rays(0., camera, raw)
         body = body @ rotation(np, roll_deg, pitch_deg, yaw_deg)
     else:
-        directions, lengths = _rays(pitch_deg, camera)
+        directions, lengths = _rays(pitch_deg, camera, raw)
     n = len(directions)
     distance = np.empty(n)
+    geom = np.empty(n, dtype=np.int32)
+    normal = np.zeros(3*n) if reflectance is not None else None
     mujoco.mj_multiRay(
         model, data, origin, (directions @ body.T).ravel(), _TERRAIN, 1, base.id,
-        np.empty(n, dtype=np.int32), distance, None, n, FAR * lengths.max(),
+        geom, distance, normal, n, FAR * lengths.max(),
     )
-    return _depth((distance / lengths).reshape(HEIGHT, WIDTH))
+    shape = (V25_HEIGHT, V25_WIDTH) if raw else (HEIGHT, WIDTH)
+    z = _depth((distance / lengths).reshape(shape))
+    if normal is None:
+        return z
+    # body includes the optical rotation but still uses forward/left/up axes.
+    local = normal.reshape(n, 3) @ body
+    optical = np.stack((-local[:, 1], -local[:, 2], local[:, 0])).astype(np.float32)
+    optical[:, geom < 0] = 0.
+    signal = np.where(geom >= 0, reflectance[geom], 0.)
+    return z, optical.reshape(3, *shape), signal.reshape(shape)
 
 
 def preprocess_tof(raw, *, scale=1.0, radial=False, intrinsics=None, camera="legacy"):

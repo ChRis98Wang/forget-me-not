@@ -19,7 +19,8 @@ MEANS = ("reward", "gait_match", "samples_per_s", "collect_s", "update_s", "appr
 LATEST = ("level", "promotion_threshold", "promotion_streak", "last_window_rate",
           "window_episodes", "window_wins", "stair_height_cm", "total_samples",
           "peak_cuda_mib", "device_used_mib", "vision_ramp")
-SETUP_CHOICES = {"engine": ("mujoco", "mjx-warp"), "profile": ("paper", "small"),
+SETUP_CHOICES = {"engine": ("mujoco", "mjx-warp", "isaaclab"), "lab_tof": ("v25", "enhanced"),
+                 "profile": ("paper", "small"),
                  "dr_preset": ("off", "deploy", "wbc"), "vision_dr": ("off", "deploy", "strong", "v25")}
 
 

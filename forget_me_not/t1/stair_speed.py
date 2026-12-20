@@ -44,7 +44,7 @@ def command(xp, program, stage, tick, *, adaptive=False, upright=1.,
     # + - - + cancels the commanded yaw integral and its first moment.
     quarter = (tick % BLOCK) // (BLOCK // 4)
     sign = xp.where(stage == 1, 0, xp.where((quarter == 0) | (quarter == 3), 1, -1))
-    cmd = cmd * xp.stack((1 - stage, sign, sign), axis=-1).astype(xp.float32)
+    cmd = cmd * xp.asarray(xp.stack((1 - stage, sign, sign), axis=-1), dtype=xp.float32)
     if not adaptive:
         return cmd
 
@@ -58,7 +58,7 @@ def command(xp, program, stage, tick, *, adaptive=False, upright=1.,
     ceiling = xp.clip(xp.where(stage == 2, reverse_cap, forward_cap), 0., .5)
     bonus = demand * xp.maximum(ceiling - base, 0.)
     vx = xp.sign(cmd[..., 0]) * xp.minimum(base + gain * bonus, ceiling)
-    return xp.stack((vx, cmd[..., 1], cmd[..., 2]), axis=-1).astype(cmd.dtype)
+    return xp.asarray(xp.stack((vx, cmd[..., 1], cmd[..., 2]), axis=-1), dtype=cmd.dtype)
 
 
 def tracking(xp, cmd, rotation, qvel, *, travel_vx=None):

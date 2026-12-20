@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from . import gait, route, stair_speed, waypoint
-from .depth import CAMERAS, FAR, HEIGHT, NEAR, WIDTH, preprocess_tof
+from .depth import CAMERAS, FAR, HEIGHT, NEAR, V25_HEIGHT, V25_WIDTH, WIDTH, preprocess_tof
 
 
 def _vector(value, length, name):
@@ -27,7 +27,7 @@ class T1Controller:
 
     def __init__(self, policy, *, device="cpu", frequency=1.65, duty=0.60,
                  max_age_s=0.15, timeout_s=0.50, stable=False, speed=0.2, stair_velocity=False,
-                 adaptive_speed=False):
+                 adaptive_speed=False, enhanced_tof=False):
         self.stable = stable
         self.command_mode = policy.command_mode
         if stair_velocity and self.command_mode != "velocity":
@@ -38,6 +38,9 @@ class T1Controller:
         if policy.camera not in CAMERAS:
             raise ValueError(f"Unknown camera {policy.camera!r}")
         self.camera = policy.camera
+        if enhanced_tof and self.camera != "tof_v25":
+            raise ValueError("Enhanced depth preprocessing requires tof_v25")
+        self.enhanced_tof = enhanced_tof
         if not 0 < speed <= .5:
             raise ValueError("Expected speed in (0, 0.5] m/s")
         if not 0.5 <= frequency <= 4 or not 0.5 <= duty < 0.85:
@@ -63,6 +66,7 @@ class T1Controller:
         return cls(model, device=device, frequency=env["frequency"], duty=env["duty"],
                    stable=env.get("stable", False), speed=env.get("speed", .2),
                    stair_velocity=env.get("stair_velocity", False),
+                   enhanced_tof=ckpt.get("training", {}).get("lab_tof") == "enhanced",
                    adaptive_speed=env.get("adaptive_speed", False), **timing)
 
     @torch.inference_mode()
@@ -80,6 +84,12 @@ class T1Controller:
                 raise ValueError("Exposure time must be finite and no later than the control tick")
             if (self.depth_time_s is None or stamp > self.depth_time_s) and now - stamp <= self.max_age_s:
                 z = np.asarray(frame, dtype=np.float32)
+                if self.enhanced_tof and z.shape == (V25_HEIGHT, V25_WIDTH):
+                    # Hardware already includes optical noise and timing. Apply
+                    # only the deterministic spatial reducer used in training.
+                    from .lab_tof import reduce_depth
+                    raw = torch.as_tensor(np.ascontiguousarray(z)[None], device=self.device)
+                    return reduce_depth(raw), stamp, True
                 if self.camera == "tof_v25" and z.shape != (HEIGHT, WIDTH):
                     z = preprocess_tof(z, camera=self.camera)
                 if z.shape != (HEIGHT, WIDTH) or not ((z >= NEAR) & (z <= FAR)).all():
@@ -99,6 +109,8 @@ class T1Controller:
         positions (rad) and velocities (rad/s), and optional axial depth.
         Supply 42×72 processed depth in metres. The tof_v25 preset also
         accepts raw (190, 288) optical Z in metres on the original pixel grid.
+        Prefer raw input for enhanced checkpoints. Preprocessed inputs must use
+        lab_tof.reduce_depth for enhanced or depth.preprocess_tof for standard.
         Waypoint policies take [x_h, y_h, sin(delta_yaw), cos(delta_yaw), seconds_left]
         relative to the current heading, in metres (5 m radius). Supply the
         desired heading minus the current heading, including while reversing.

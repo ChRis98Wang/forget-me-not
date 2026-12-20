@@ -1,0 +1,180 @@
+"""Isolated Isaac Lab 3.1 setup for T1 on Linux x86_64. No system changes.
+
+See https://isaac-sim.github.io/IsaacLab/release/3.1.0/source/isaaclab/installation.html
+and https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html
+"""
+import argparse
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parents[1]
+VENV = ROOT / ".venv-t1-lab31"
+LAB_MIN = (595, 58, 3)
+CUDA_MIN = (580, 65, 6)
+# The published isaaclab wheel includes isaaclab_newton. No Isaac Sim, OptiX or JAX.
+PACKAGES = (
+    "isaaclab==3.1.0", "torch==2.11.0", "torchvision==0.26.0",
+    "newton[sim]==1.9.0", "warp-lang==1.20.1", "mujoco==4.1.0", "mujoco-warp~=4.1.0",
+    "PyYAML>=6,<7", "tensorboard", "einops",
+)
+
+
+def driver_mode(version):
+    if not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", version):
+        raise ValueError(f"Expected the complete driver version from nvidia-smi, got {version!r}")
+    parts = tuple(int(p) for p in version.split("."))
+    if parts < CUDA_MIN:
+        raise ValueError(f"Driver {version} is below 580.65.06 for this CUDA 13.0 stack")
+    return "official" if parts >= LAB_MIN else "experimental-580"
+
+
+def inspect_host():
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise ValueError("This T1 installer targets Linux x86_64 only")
+    output = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], text=True)
+    versions = {s.strip() for s in output.splitlines() if s.strip()}
+    if len(versions) != 1:
+        raise ValueError("nvidia-smi did not return a single driver version")
+    version = versions.pop()
+    mode = driver_mode(version)
+    print(f"NVIDIA {version} | {mode} | Isaac Lab 3.1.0, Newton MJWarp, Torch cu130, no OptiX",
+          flush=True)
+    if mode == "experimental-580":
+        print("Below Isaac Lab's Linux x86_64 driver minimum 595.58.03. "
+              "Use install --experimental-580 only for testing. Run probe and a small T1 rollout first.",
+              flush=True)
+    return mode
+
+
+def clean_env():
+    env = os.environ.copy()
+    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT",
+                "UV_TARGET", "UV_PREFIX", "UV_SYSTEM_PYTHON", "UV_CLEAR", "T1_PYTHON"):
+        env.pop(key, None)
+    env.setdefault("UV_HTTP_TIMEOUT", "300")
+    return env
+
+
+def install(mode, experimental):
+    if mode != "official" and not experimental:
+        raise ValueError("Experimental installation requires --experimental-580")
+    uv = shutil.which("uv")
+    if not uv:
+        raise ValueError("Install uv with --torch-backend cu130 support first")
+    python = VENV / "bin/python"
+    marker = VENV / ".t1-lab31"
+    env = clean_env()
+    if VENV.is_symlink() or marker.is_symlink():
+        raise ValueError(f"Refusing symlink at {VENV} or {marker}")
+    if not VENV.exists():
+        subprocess.run([uv, "venv", "--python", "3.12", str(VENV)], env=env, check=True)
+        marker.write_text("installing")
+    if not (marker.is_file() and python.is_file() and (VENV / "pyvenv.cfg").is_file()):
+        raise ValueError(f"Existing directory is not a managed T1 Lab environment: {VENV}")
+    marker.write_text("installing")
+    subprocess.run([uv, "pip", "install", "--python", str(python), "--index", "https://pypi.nvidia.com",
+                    "--torch-backend", "cu130", *PACKAGES], env=env, check=True)
+    subprocess.run([uv, "pip", "check", "--python", str(python)], env=env, check=True)
+    marker.write_text(mode)
+    print(f"Installed {python}. Select a free GPU with CUDA_VISIBLE_DEVICES and run probe.")
+
+
+def probe(mode):
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if not mask or mask == "-1" or "," in mask:
+        raise ValueError("Set CUDA_VISIBLE_DEVICES to one assigned GPU index or UUID before probe")
+    marker = VENV / ".t1-lab31"
+    if VENV.is_symlink() or not marker.is_file() or not (VENV / "pyvenv.cfg").is_file():
+        raise ValueError("Run install first")
+    installed = marker.read_text().strip()
+    if installed not in ("official", "experimental-580"):
+        raise ValueError("Installation incomplete. Retry install")
+    if mode != "official" and installed != "experimental-580":
+        raise ValueError("Below the Lab driver minimum. Run install --experimental-580 to opt in")
+    subprocess.run([str(VENV / "bin/python"), "-I", str(Path(__file__).resolve()), "_gpu"],
+                   env=clean_env(), check=True)
+
+
+def warp_check(wp, tensor):
+    @wp.kernel
+    def add_one(values: wp.array(dtype=wp.float32)):
+        i = wp.tid()
+        values[i] = values[i] + 1.0
+
+    wp.launch(add_one, dim=tensor.numel(), inputs=[wp.from_torch(tensor)], device="cuda:0")
+    wp.synchronize_device("cuda:0")
+
+
+def gpu_probe():
+    from importlib.metadata import version
+
+    if Path(sys.prefix).resolve() != VENV or sys.version_info[:2] != (3, 12):
+        raise ValueError("Expected the managed Python 3.12 environment")
+    for requirement in PACKAGES:
+        if "==" in requirement:
+            name, expected = requirement.split("==")
+            name = name.split("[")[0]
+            if version(name).split("+")[0] != expected:
+                raise ValueError(f"{name} {version(name)} installed, expected {expected}")
+    if not version("mujoco-warp").startswith("4.1."):
+        raise ValueError(f"Expected mujoco-warp 4.1.x, got {version('mujoco-warp')}")
+    import isaaclab
+    import mujoco_warp  # noqa: F401
+    import newton
+    import torch
+    import warp as wp
+    from isaaclab_newton.physics.mjwarp_solver import MJWarpSolver  # noqa: F401
+    from isaaclab_newton.physics.mjwarp_solver_cfg import MJWarpSolverCfg  # noqa: F401
+
+    if torch.version.cuda != "13.0" or not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        raise ValueError("Expected Torch cu130 and one CUDA device")
+    if torch.cuda.get_device_capability(0) < (7, 5):
+        raise ValueError("CUDA 13 requires compute capability 7.5+")
+    wp.init()
+    if not wp.is_cuda_available() or wp.get_cuda_device_count() != 1:
+        raise ValueError("Warp did not detect the assigned GPU")
+    # Exercise cuBLAS, backward, a JIT-compiled Warp kernel and shared CUDA memory.
+    x = torch.ones((16, 16), device="cuda:0", requires_grad=True)
+    (x @ x).sum().backward()
+    torch.cuda.synchronize()
+    warp_check(wp, x.grad.flatten())
+    if not torch.all(x.grad == 33.).item():
+        raise RuntimeError("Unexpected GPU result after Torch/Warp interoperability check")
+    print(f"PASS GPU compute | {torch.cuda.get_device_name(0)} | torch {torch.__version__} | "
+          f"Warp {wp.__version__} | Isaac Lab {isaaclab.__version__} | Newton {newton.__version__} | "
+          f"MuJoCo Warp {version('mujoco-warp')}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("doctor", help="inspect host driver without creating a CUDA context")
+    installer = commands.add_parser("install", help="create or update the isolated Lab environment")
+    installer.add_argument("--experimental-580", action="store_true",
+                           help="allow testing drivers 580.65.06 through versions below 595.58.03")
+    commands.add_parser("probe", help="execute Torch and Warp on one selected GPU")
+    args = parser.parse_args()
+    mode = inspect_host()
+    if args.command == "install":
+        install(mode, args.experimental_580)
+    elif args.command == "probe":
+        probe(mode)
+    else:
+        print(f"uv: {shutil.which('uv') or 'missing'} | Python: {VENV / 'bin/python'}")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["_gpu"]:
+        gpu_probe()
+    else:
+        try:
+            main()
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+            sys.exit(f"T1 Lab 3.1: {exc}")

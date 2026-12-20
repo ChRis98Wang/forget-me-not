@@ -9,6 +9,10 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 ## QYRO T1-V2 四足版
 
+**[Isaac Lab 3.1 独立环境、R580 预检与 288×190 ToF 对照](LAB31.md)**
+
+本分支用 `./t1.sh lab` 启动 Newton 训练。下文原有命令继续用于 MJX-Warp。
+
 [T1 运行说明、训练与评测](T1.md) · [AI Agent 分卡与续训](AGENTS.md) · [上游演示](https://github.com/amazon-far/forget-me-not/blob/b67573abc67d362c0c9d98946bd89760e75906ff/assets/teaser.gif)
 
 `t1-stairs-velocity` 分支训练双向楼梯和玩具往返。每个地形分别提供五点航点和三维直接速度两种训练方式，共四个独立策略。控制频率 50 Hz，前向 ToF 10 Hz，对角步态 1.65 Hz。

@@ -260,6 +260,7 @@ def main(argv=None):
         parser.error("Choose an output path different from the checkpoint")
 
     model = None
+    enhanced_tof = False
     config = dict(terrain="flat", wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2, difficulty=1.0, approach_m=.30)
     config["command_mode"] = args.command_mode or "velocity"
     if args.checkpoint:
@@ -267,6 +268,7 @@ def main(argv=None):
 
         torch.set_num_threads(1)
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        enhanced_tof = ckpt.get("training", {}).get("lab_tof") == "enhanced"
         config.update(ckpt["env"])
         saved_mode = ckpt["env"].get("command_mode", "velocity")
         if args.command_mode and args.command_mode != saved_mode:
@@ -303,6 +305,13 @@ def main(argv=None):
         config["difficulty"] = args.difficulty
     if args.wait_s is not None:
         config["wait_s"] = args.wait_s
+
+    def make_env(seed):
+        env = T1Env(seed=seed, **config)
+        if enhanced_tof:
+            env.use_enhanced_tof()
+        return env
+
     try:
         previous = config.get("camera", "legacy")
         depth.apply_camera_args(config, args)
@@ -310,7 +319,7 @@ def main(argv=None):
             config["approach_m"] = .50 if config["camera"] in ("tof_main", "tof_v25") else .30
         if args.approach_m is not None:
             config["approach_m"] = args.approach_m
-        T1Env(**config)
+        make_env(args.seed)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -318,7 +327,7 @@ def main(argv=None):
                    occlude_return=args.occlude_return, viewer=args.viewer)
     rows = []
     for seed in range(args.seed, args.seed + args.episodes):
-        env = T1Env(seed=seed, **config)
+        env = make_env(seed)
         result = episode(env, model, **options)
         # Keep the actual draws with each outcome for paired replay and diagnosis.
         if env.dr is not None:
@@ -332,6 +341,9 @@ def main(argv=None):
         "vision_randomization": vision_dr.describe(config["vision_dr"]),
         **options, "summary": summarize(rows), "episodes": rows,
     }
+    if enhanced_tof:
+        from .lab_tof import describe
+        report["vision_randomization"] = describe(config["vision_dr"], "mujoco_terrain")
     text = json.dumps(report, indent=2, allow_nan=False)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

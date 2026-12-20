@@ -98,7 +98,7 @@ def toy_cost(xp, soles, boxes, events, peak, first_hit=False):
     # already clears the toy top by 12 mm. Hidden boxes have negative tops.
     gap = xp.maximum(xp.maximum(dx, dy)/.045, dz/.012)
     gap = xp.where(boxes[..., None, :, 4] > 0., gap, 1.)
-    near = xp.clip(1. - gap.min(axis=-1), 0., 1.).sum(axis=-1)
+    near = xp.clip(1. - xp.min(gap, axis=-1), 0., 1.).sum(axis=-1)
     return (.16*near + 2.*events + 6.*first_hit + .5*(peak > TOY_THRESHOLD)
             + .6*xp.minimum(peak/60., 2.))
 

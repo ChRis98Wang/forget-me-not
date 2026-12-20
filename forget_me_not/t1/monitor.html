@@ -1086,7 +1086,7 @@ function reportBody(r,width){
   values(`第 ${fmt(r.step)} 轮单轮`,[['等级',level(t.level)],['成功率',pct(t.success_rate)],['成功/结束',ok(t.successes)?`${fmt(t.successes)}/${fmt(t.episodes)}`:null],['结束回合',ok(t.successes)?null:fmt(t.episodes)],['奖励',fmt(t.reward,4)],['超时',fmt(t.timeouts)],['摔倒',fmt(t.falls)],['出界',fmt(t.outside)],['接触事件',fmt(t.toy_events)],['近似 KL',fmt(t.approx_kl,5)]]);
  }
  if(!r.sampleOnly)values('训练设置',[['引擎',s.engine],['网络',s.profile||r.profile],['并行环境',fmt(r.num_envs)],['步数',s.steps],['epochs',s.epochs],['minibatches',s.minibatches],['学习率',s.lr],['目标 KL',s.target_kl],['种子',s.seed]]);
- if(!r.sampleOnly)values('任务设置',[['物理随机化',s.dr_preset],['视觉随机化',s.vision_dr],['视觉强度',pct(l.vision_ramp)],['标称速度',unit(s.speed,' m/s',2)],['自适应速度',s.adaptive_speed===undefined?null:s.adaptive_speed?'开':'关']]);
+ if(!r.sampleOnly)values('任务设置',[['物理随机化',s.dr_preset],['视觉随机化',s.vision_dr],['ToF 采样',s.lab_tof],['视觉强度',pct(l.vision_ramp)],['标称速度',unit(s.speed,' m/s',2)],['自适应速度',s.adaptive_speed===undefined?null:s.adaptive_speed?'开':'关']]);
  values('课程',[['截止等级',level(l.level)],['难度',stageInfo(r)],['本段等级',spread(a.level_min,a.level_max)],['上一完整课程窗口',pct(l.last_window_rate)],['当前窗口',ok(l.window_episodes)&&ok(l.window_wins)?`${fmt(l.window_wins)}/${fmt(l.window_episodes)} 胜`:'—'],['晋级门槛',pct(l.promotion_threshold)],['连续达标',l.promotion_streak]]);
  const rateName=r.terrain==='toys'?'零碰撞往返成功率':'往返成功率';
  values(`近 ${width} 轮效果`,[[rateName,pct(a.success_rate)],['成功/结束回合',ok(a.episodes)?`${fmt(a.successes)}/${fmt(a.episodes)}`:null],[r.sampleOnly?'采样区间奖励':'奖励均值',fmt(a.reward,4)],['步态匹配',pct(a.gait_match)],['进入回程率',pct(a.return_rate)],['路线进度',pct(a.progress)]]);

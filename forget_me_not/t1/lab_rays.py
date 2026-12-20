@@ -1,0 +1,176 @@
+"""Sparse V25 camera for T1's static, axis-aligned courses. Warp CPU/CUDA.
+
+The input camera frame follows BASELINK (+X forward, +Y left, +Z up).
+Output normals use optical axes (right, down, forward). Reflectances are
+synthetic per-surface priors, not measured near-IR materials. This renderer
+sees terrain only, like the native MuJoCo group-0 depth camera.
+"""
+import math
+
+import torch
+import warp as wp
+
+from . import challenges, depth
+from .env import _PIT
+
+_X = wp.constant(math.tan(math.radians(depth.V25_HFOV / 2)))
+_Y = wp.constant(math.tan(math.radians(depth.V25_VFOV / 2)))
+_RAW_W, _RAW_H = wp.constant(depth.V25_WIDTH), wp.constant(depth.V25_HEIGHT)
+_NEAR, _FAR = wp.constant(depth.NEAR), wp.constant(depth.FAR)
+_PIT_Z = wp.constant(_PIT)
+
+
+@wp.func
+def _cell(x: float, y: float):
+    # 16 x 8 bins (25 cm each), covering x=[0.5,4.5), y=[-1,1).
+    return int(wp.floor((x - 0.5) * 4.0)), int(wp.floor((y + 1.0) * 4.0))
+
+
+@wp.kernel(enable_backward=False)
+def _bin_toys(layout: wp.array3d[float], ids: wp.array[wp.int64],
+              heads: wp.array2d[int], links: wp.array2d[int]):
+    b, i = wp.tid()
+    lane = ids[b]
+    if lane < wp.int64(0) or lane >= wp.int64(layout.shape[0]):
+        return
+    n = int(lane)
+    top = layout[n, i, 4]
+    if top > 0.0:
+        x, y = _cell(layout[n, i, 0], layout[n, i, 1])
+        # Non-standard layouts still work via an exact all-box search.
+        if (x < 0 or x >= 16 or y < 0 or y >= 8 or top > 0.079
+                or layout[n, i, 2] > 0.049 or layout[n, i, 3] > 0.049):
+            wp.atomic_max(heads, b, 128, 1)
+        else:
+            links[b, i] = wp.atomic_exch(heads, b, x * 8 + y, i)
+
+
+@wp.func
+def _box_hit(layout: wp.array3d[float], n: int, i: int, o: wp.vec3,
+             inv: wp.vec3, base: float, best: float, face: wp.vec3, hit_id: int):
+    x, y = layout[n, i, 0] - o[0], layout[n, i, 1] - o[1]
+    rx, ry = layout[n, i, 2], layout[n, i, 3]
+    a = wp.cw_mul(wp.vec3(x - rx, y - ry, base - o[2]), inv)
+    b = wp.cw_mul(wp.vec3(x + rx, y + ry, layout[n, i, 4] - o[2]), inv)
+    lo, hi = wp.min(a, b), wp.max(a, b)
+    near, far = wp.max(lo), wp.min(hi)
+    t = near if near > 0.0 else far
+    if far >= near and t > 0.0 and (t < best or (t == best and i < hit_id)):
+        axis = wp.argmax(lo) if near > 0.0 else wp.argmin(hi)
+        normal = wp.vec3(0.0)
+        normal[axis] = wp.sign(inv[axis]) * (-1.0 if near > 0.0 else 1.0)
+        return t, normal, i
+    return best, face, hit_id
+
+
+@wp.kernel(enable_backward=False)
+def _trace(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.array3d[float],
+           stones: wp.array[wp.bool], ids: wp.array[wp.int64], challenge: bool, toys: bool,
+           heads: wp.array2d[int], links: wp.array2d[int], z: wp.array3d[float],
+           normals: wp.array4d[float], reflectance: wp.array3d[float]):
+    b, row, col = wp.tid()
+    # Map both resolutions into raw pixel centres, rounding half ties upward.
+    x = ((col * 2 + 1) * _RAW_W) // (2 * z.shape[2])
+    y = ((row * 2 + 1) * _RAW_H) // (2 * z.shape[1])
+    u = ((float(x) + 0.5) * (2.0 / float(_RAW_W)) - 1.0) * _X
+    v = ((float(y) + 0.5) * (2.0 / float(_RAW_H)) - 1.0) * _Y
+    lane = ids[b]
+    if lane < wp.int64(0) or lane >= wp.int64(layout.shape[0]):
+        # Avoid undefined device memory reads for a malformed scheduler ID.
+        # Expose a numeric fault to the environment for this lane.
+        z[b, row, col] = wp.NAN
+        normals[b, 0, row, col] = 0.0
+        normals[b, 1, row, col] = 0.0
+        normals[b, 2, row, col] = 0.0
+        reflectance[b, row, col] = 0.0
+        return
+    n = int(lane)
+    o, r = origin[b], rotation[b]
+    d = r * wp.vec3(1.0, -u, -v)  # Unnormalized: the ray parameter is optical Z.
+    inv = wp.vec3(0.0)
+    for j in range(3):
+        inv[j] = 1.0 / d[j] if wp.abs(d[j]) >= 1.0e-9 else 1.0e9
+    floor_z = _PIT_Z if stones[n] and not challenge else 0.0
+    extent = 12.0 if challenge else 5.0
+    best = float(_FAR)
+    face = wp.vec3(0.0)
+    hit_id = int(-2)
+    if d[2] < 0.0:
+        t = (floor_z - o[2]) * inv[2]
+        p = o + d * t
+        if 0.0 < t and t < best and wp.abs(p[0]) <= extent and wp.abs(p[1]) <= extent:
+            best, face, hit_id = t, wp.vec3(0.0, 0.0, 1.0), -1
+
+    if toys and heads[b, 128] == -1:
+        # Only the ray segment crossing z=[0,8 cm] can see a toy. Expand
+        # its XY envelope by the largest possible half extent in a bin.
+        t0 = -o[2] * inv[2]
+        t1 = (0.08 - o[2]) * inv[2]
+        enter, leave = wp.max(wp.min(t0, t1), 0.0), wp.min(wp.max(t0, t1), best)
+        if leave >= enter:
+            a, c = o + d * enter, o + d * leave
+            x0, y0 = _cell(wp.min(a[0], c[0]) - 0.05, wp.min(a[1], c[1]) - 0.05)
+            x1, y1 = _cell(wp.max(a[0], c[0]) + 0.05, wp.max(a[1], c[1]) + 0.05)
+            for ix in range(wp.max(x0, 0), wp.min(x1 + 1, 16)):
+                for iy in range(wp.max(y0, 0), wp.min(y1 + 1, 8)):
+                    i = heads[b, ix * 8 + iy]
+                    while i >= 0:
+                        best, face, hit_id = _box_hit(layout, n, i, o, inv, floor_z, best, face, hit_id)
+                        i = links[b, i]
+    elif challenge or stones[n]:
+        for i in range(layout.shape[1]):
+            if not challenge or layout[n, i, 4] > 0.0:
+                best, face, hit_id = _box_hit(layout, n, i, o, inv, floor_z, best, face, hit_id)
+
+    local = wp.transpose(r) * face
+    z[b, row, col] = wp.clamp(best, _NEAR, _FAR)
+    normals[b, 0, row, col] = -local[1]
+    normals[b, 1, row, col] = -local[2]
+    normals[b, 2, row, col] = local[0]
+    albedo = 0.55 if hit_id == -1 else 0.0
+    if hit_id >= 0:
+        albedo = 0.12 + 0.8 * float((hit_id * 37 + n * 13 + 19) % 101) / 100.0
+    reflectance[b, row, col] = albedo
+
+
+def render(origin, rotation, layout, stones, ids, challenge=None, *, full=False):
+    """Trace only selected rows, on Torch's current stream.
+
+    origin[B,3] and rotation[B,3,3] already include mount/extrinsics.
+    ids[B] indexes layout[N,K,5] and stones[N], with valid lane IDs supplied
+    by the scheduler. Return optical Z [B,H,W], normals [B,3,H,W], albedo [B,H,W].
+    """
+    device, b = origin.device, ids.numel()
+    if challenge not in (None, *challenges.TASKS):
+        raise ValueError(f"Unknown T1 challenge {challenge!r}")
+    if (origin.shape != (b, 3) or rotation.shape != (b, 3, 3) or layout.ndim != 3
+            or layout.shape[-1] != 5 or stones.shape != (len(layout),) or ids.ndim != 1):
+        raise ValueError("Expected packed camera poses and a full T1 terrain batch")
+    if any(t.device != device for t in (rotation, layout, stones, ids)):
+        raise ValueError("Camera and terrain tensors must share a device")
+    if (any(t.dtype != torch.float32 for t in (origin, rotation, layout))
+            or ids.dtype != torch.long or stones.dtype != torch.bool):
+        raise TypeError("Use float32 geometry, int64 IDs and boolean stone masks")
+    h, w = (depth.V25_HEIGHT, depth.V25_WIDTH) if full else (depth.HEIGHT, depth.WIDTH)
+    z = origin.new_empty((b, h, w))
+    normals = origin.new_empty((b, 3, h, w))
+    reflectance = torch.empty_like(z)
+    if b == 0:
+        return z, normals, reflectance
+
+    wp.init()
+    toys = challenge == "toys"
+    heads = torch.full((b, 129), -1, device=device, dtype=torch.int32)
+    links = torch.empty((b, layout.shape[1]), device=device, dtype=torch.int32)
+    stream = wp.stream_from_torch(torch.cuda.current_stream(device)) if device.type == "cuda" else None
+    args = [wp.from_torch(t.contiguous()) for t in (layout, stones, ids, heads, links)]
+    boxes, mask, lanes, grid, next_box = args
+    if toys and layout.shape[1]:
+        wp.launch(_bin_toys, dim=(b, layout.shape[1]), inputs=[boxes, lanes, grid, next_box],
+                  device=str(device), stream=stream)
+    wp.launch(_trace, dim=(b, h, w), device=str(device), stream=stream,
+              inputs=[wp.from_torch(origin.contiguous(), dtype=wp.vec3),
+                      wp.from_torch(rotation.contiguous(), dtype=wp.mat33), boxes, mask, lanes,
+                      challenge is not None, toys, grid, next_box],
+              outputs=[wp.from_torch(t) for t in (z, normals, reflectance)])
+    return z, normals, reflectance

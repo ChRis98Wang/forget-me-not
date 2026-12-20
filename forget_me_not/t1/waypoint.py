@@ -64,8 +64,9 @@ def encode(xp, xy, yaw, goal, goal_yaw, remaining):
     gain = xp.minimum(1., MAX_DISTANCE / xp.sqrt((delta**2).sum(axis=-1) + 1e-8))
     c, s = xp.cos(yaw), xp.sin(yaw)
     dx, dy = delta[..., 0], delta[..., 1]
-    return xp.stack(((dx*c + dy*s)*gain, (dy*c - dx*s)*gain, xp.sin(goal_yaw-yaw),
-                     xp.cos(goal_yaw-yaw), xp.maximum(0., remaining)), axis=-1).astype(xp.float32)
+    cmd = xp.stack(((dx*c + dy*s)*gain, (dy*c - dx*s)*gain, xp.sin(goal_yaw-yaw),
+                    xp.cos(goal_yaw-yaw), xp.maximum(0., remaining)), axis=-1)
+    return xp.asarray(cmd, dtype=xp.float32)
 
 
 def command(xp, path, index, stage, xy, yaw, remaining):

@@ -121,6 +121,8 @@ class T1Env:
         self.mount, self.pitch_deg = depth.camera_pose(camera, mount, pitch_deg)
         self.dr = None if dr_preset == "off" else domain.Episodes(1, seed, dr_preset)
         self.visual = None if vision_dr == "off" else vision.Episodes(1, seed, vision_dr)
+        self._visual_seed = seed
+        self.enhanced_tof = False
         self.approach_m = approach_m if terrain != "flat" else 0.
         self.turn = _BASE_TURN + self.approach_m
         if self.challenge:
@@ -132,6 +134,21 @@ class T1Env:
         self.max_steps = self.wait_steps + math.ceil((4 * self.turn / speed + 2) / gait.DT)
         self.model = None
         self._done = True
+
+    def use_enhanced_tof(self):
+        """Opt in before the first reset without changing the saved env schema.
+
+        MuJoCo sees static terrain only. Training lane 0's per-box reflectance
+        proxies are synthetic, with no calibrated near-IR material model.
+        """
+        if self.model is not None:
+            raise RuntimeError("Select enhanced ToF before the first reset")
+        if self.camera != "tof_v25" or (self.visual is not None and self.visual.preset != "v25"):
+            raise ValueError("Enhanced ToF requires tof_v25 with --vision-dr v25 or off")
+        if self.visual is not None:
+            from .lab_tof import ActiveToF
+            self.visual = ActiveToF(1, self._visual_seed, "cpu")
+        self.enhanced_tof = True
 
     def _build(self):
         self.boxes = _layout(self.rng, self.difficulty, self.approach_m) if self.terrain == "stones" else np.empty((0, 5))
@@ -151,6 +168,13 @@ class T1Env:
         self._sites = [model.site("sole_" + name).id for name in gait.LEGS]
         self._base = model.body("BASELINK").id
         self._floor = model.geom("floor").id
+        self._reflectance = None
+        if self.enhanced_tof and self.visual is not None:
+            # Match the deterministic material assignment in lab_rays._trace for lane 0.
+            self._reflectance = np.zeros(model.ngeom, np.float32)
+            self._reflectance[self._floor] = .55
+            for i in range(len(self.boxes)):
+                self._reflectance[model.geom(f"tile_{i}").id] = .12 + .8 * ((i*37 + 19) % 101) / 100.
 
     def reset(self):
         # Randomized models must start from the nominal MJCF every episode.
@@ -236,10 +260,21 @@ class T1Env:
                 pitch = np.clip(pitch + self.visual_state["pitch"][0], -90., 90.)
                 if self.visual.preset == "v25":
                     roll, camera_yaw = self.visual_state["roll"][0], self.visual_state["yaw"][0]
-                capture = self._poses[int(self.visual_state["latency"][0])]
+                lag = self.visual.latency()[0] if self.enhanced_tof else self.visual_state["latency"][0]
+                capture = self._poses[int(lag)]
             frame = depth.render(self.model, d, mount=mount, pitch_deg=pitch, pose=capture,
-                                 camera=self.camera, roll_deg=roll, yaw_deg=camera_yaw)
-            if self.visual is not None:
+                                 camera=self.camera, roll_deg=roll, yaw_deg=camera_yaw, raw=self.enhanced_tof,
+                                 reflectance=self._reflectance)
+            if self.enhanced_tof:
+                import torch
+                from .lab_tof import reduce_depth
+                if self.visual is None:
+                    frame = reduce_depth(torch.from_numpy(frame[None]))[0].numpy()
+                else:
+                    raw, normals, signal = (torch.from_numpy(a[None]) for a in frame)
+                    speed = torch.tensor([math.hypot(*d.qvel[:2])], dtype=torch.float32)
+                    frame = self.visual.capture(raw, normals=normals, reflectance=signal, speed=speed)[0].numpy()
+            elif self.visual is not None:
                 previous = self._depth if self.steps else frame
                 frame = vision.corrupt(np, self.visual_state, np.array([self.steps], np.int32),
                                        frame[None], previous[None])[0]

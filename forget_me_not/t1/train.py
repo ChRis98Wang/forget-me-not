@@ -1,4 +1,4 @@
-"""Recurrent PPO on MuJoCo or MJX-Warp with the upstream Forget-Me-Not Torch actor."""
+"""Recurrent PPO on MuJoCo, MJX-Warp or Isaac Lab with the upstream Forget-Me-Not Torch actor."""
 from dataclasses import dataclass
 
 import numpy as np
@@ -123,7 +123,8 @@ class Stream:
     engine: str = "mujoco"
 
     @classmethod
-    def start(cls, model, count, env_cfg, seed, workers=0, course=None, engine="mujoco"):
+    def start(cls, model, count, env_cfg, seed, workers=0, course=None, engine="mujoco",
+              *, lab_tof_mode="v25", lab_graph=True):
         state = model.initial(count)
         if engine == "mjx-warp":
             if workers:
@@ -133,12 +134,20 @@ class Stream:
             except ImportError as exc:
                 raise ValueError(f"Run ./t1.sh install mjx before using MJX-Warp ({exc})") from exc
             envs = WarpEnv(count, env_cfg, seed, state.device)
+        elif engine == "isaaclab":
+            if workers:
+                raise ValueError("Isaac Lab uses one batched simulation. Set --workers 0")
+            try:
+                from .lab_env import LabEnv
+            except ImportError as exc:
+                raise ValueError(f"Run ./t1.sh lab install before using Isaac Lab ({exc})") from exc
+            envs = LabEnv(count, env_cfg, seed, state.device, lab_tof_mode=lab_tof_mode, graph=lab_graph)
         elif engine == "mujoco":
             envs = VectorEnv(count, dict(env_cfg), seed, workers)
         else:
             raise ValueError(f"Unknown physics engine: {engine}")
         try:
-            obs = envs.reset() if engine == "mjx-warp" else _device_obs(envs.reset(), state.device)
+            obs = envs.reset() if engine != "mujoco" else _device_obs(envs.reset(), state.device)
             return cls(envs, obs, state, obs["pose"], list(range(count)),
                        EpisodeTracker(count, env_cfg, course), engine)
         except BaseException:
@@ -159,7 +168,7 @@ def collect(model, stream, steps, *, compact=False):
     device = initial.device
     if compact:
         camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride)
-    if stream.engine == "mjx-warp":
+    if stream.engine != "mujoco":
         stream.envs.faults = 0
     for tick in range(steps):
         obs = stream.obs
@@ -168,7 +177,7 @@ def collect(model, stream, steps, *, compact=False):
         raw = dist.sample()
         # Keep the pre-clipping Gaussian variable for likelihood ratios.
         action = raw.clamp(-1, 1)
-        if stream.engine == "mjx-warp":
+        if stream.engine != "mujoco":
             stream.envs.tick = tick
             # Preserve +/-inf through clipping so policy faults fail closed.
             rows, info, done, timeouts, fresh = stream.envs.step_torch(
@@ -211,7 +220,7 @@ def collect(model, stream, steps, *, compact=False):
         if compact:
             data[-1].pop("depth")
             camera.record(stream.fresh_ids)
-            if stream.engine == "mjx-warp":
+            if stream.engine != "mujoco":
                 camera.current = stream.obs["depth"]
             else:
                 stream.obs["depth"] = camera.advance(images, fresh)

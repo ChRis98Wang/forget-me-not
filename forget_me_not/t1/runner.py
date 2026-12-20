@@ -1,4 +1,4 @@
-"""T1 recurrent PPO launcher. MuJoCo or batched MJX-Warp physics with a Torch learner."""
+"""T1 recurrent PPO launcher. MuJoCo, MJX-Warp or Isaac Lab 3.1 physics with a Torch learner."""
 import argparse
 from contextlib import contextmanager, ExitStack
 import json
@@ -41,8 +41,12 @@ def training_terrain(name):
 def parser(server):
     name = "server" if server else "train"
     p = argparse.ArgumentParser(prog=f"./t1.sh {name}", description=__doc__)
-    p.add_argument("--engine", choices=("mujoco", "mjx-warp"),
+    p.add_argument("--engine", choices=("mujoco", "mjx-warp", "isaaclab"),
                    help="Default on CUDA server: mjx-warp. Use mujoco for CPU workers")
+    p.add_argument("--lab-tof", choices=("v25", "enhanced"),
+                   help="Isaac Lab only. V25 samples pixel centres. Enhanced reduces full 288x190 frames")
+    p.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=None,
+                   help="Capture the Newton physics substeps in a CUDA graph (default on CUDA)")
     p.add_argument("--profile", choices=["small", "paper"])
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--command-mode", choices=("velocity", "waypoint"),
@@ -62,7 +66,7 @@ def parser(server):
     count = p.add_mutually_exclusive_group()
     count.add_argument("--iterations", type=int, help="Additional updates (train default 10)")
     count.add_argument("--until", type=int,
-                       help="Total updates (server default 50000 for direct velocity, 10000 otherwise)")
+                       help="Total updates (server default 50000 for Isaac Lab or direct velocity, 10000 otherwise)")
     p.add_argument("--epochs", type=int)
     p.add_argument("--minibatches", type=int, help="Optimizer steps per epoch, must divide num-envs (default 1)")
     p.add_argument("--stable", action="store_true", help="Random starts, route feedback and stable curriculum")
@@ -112,6 +116,24 @@ def configure(args, ckpt, server):
     if args.init_from is not None:
         # Keep camera, gait and architecture, never the source course or optimizer settings.
         ckpt = dict(profile=ckpt["profile"], env=ckpt["env"])
+    stored = ckpt.get("training", {})
+    previous_lab = stored.get("engine") == "isaaclab"
+    if previous_lab and args.engine is None:
+        args.engine = "isaaclab"
+    if args.resume and previous_lab != (args.engine == "isaaclab"):
+        raise ValueError("Use --init-from and a new directory when switching to or from Isaac Lab")
+    if args.engine == "isaaclab":
+        previous_tof = stored.get("lab_tof", "enhanced")
+        if args.resume and args.lab_tof and args.lab_tof != previous_tof:
+            raise ValueError("Use --init-from and a new directory to change --lab-tof")
+        args.lab_tof = args.lab_tof or previous_tof
+        args.camera = args.camera or "tof_v25"
+        if args.camera != "tof_v25" or args.vision_dr not in (None, "off", "v25"):
+            raise ValueError("Isaac Lab requires --camera tof_v25 and --vision-dr v25 or off")
+        if not ckpt or args.init_from:
+            args.vision_dr = args.vision_dr or "v25"
+    elif args.lab_tof is not None or args.lab_graph is not None:
+        raise ValueError("Lab options require --engine isaaclab")
     saved = ckpt.get("curriculum")
     saved_env = ckpt.get("env", {})
     if ckpt and args.init_from is None:
@@ -162,7 +184,6 @@ def configure(args, ckpt, server):
             raise ValueError("Use --terrain for fixed difficulty, or --challenge for a curriculum")
         args.stable = args.curriculum = True
     start = ckpt.get("iteration", 0)
-    stored = ckpt.get("training", {})
     if args.stable and ckpt and args.init_from is None and not ckpt["env"].get("stable"):
         raise ValueError("Start --stable with a new training run")
     args.stable = args.stable or ckpt.get("env", {}).get("stable", False)
@@ -182,6 +203,14 @@ def configure(args, ckpt, server):
         args.batch_envs = stored.get("batch_envs", default)
     args.device = str(resolve_device(args.device))
     args.engine = args.engine or ("mjx-warp" if server and args.device.startswith("cuda") else "mujoco")
+    if args.engine == "isaaclab":
+        if args.workers:
+            raise ValueError("Isaac Lab uses a single batch. Remove --workers or use --workers 0")
+        args.workers = 0
+        if args.lab_graph is None:
+            args.lab_graph = stored.get("lab_graph", True) and args.device.startswith("cuda")
+        if args.lab_graph and not args.device.startswith("cuda"):
+            raise ValueError("--lab-graph requires CUDA")
     if args.engine == "mjx-warp":
         if args.workers:
             raise ValueError("MJX-Warp runs one batch. Remove --workers or use --workers 0")
@@ -191,7 +220,7 @@ def configure(args, ckpt, server):
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         args.workers = min(max(cpu_count - 1, 0), 8, args.num_envs) if server else 0
     if args.iterations is None and args.until is None:
-        args.until = (50000 if args.stair_velocity else 10000) if server else start + 10
+        args.until = (50000 if args.stair_velocity or args.engine == "isaaclab" else 10000) if server else start + 10
     end = start + args.iterations if args.iterations is not None else args.until
     if min(args.num_envs, args.epochs, args.threads, args.batch_envs, args.save_every, end) < 1 or args.steps < 5:
         raise ValueError("Use positive counts and at least 5 steps per rollout")
@@ -379,6 +408,16 @@ def run(args, server=False):
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
     randomization = dict(domain_randomization=domain.describe(args.dr_preset),
                          vision_randomization=vision_dr.describe(args.vision_dr))
+    options = {}
+    if args.engine == "isaaclab":
+        training.update(lab_tof=args.lab_tof, lab_graph=args.lab_graph)
+        options.update(lab_tof_mode=args.lab_tof, lab_graph=args.lab_graph)
+        if args.lab_tof == "enhanced":
+            from .lab_tof import describe
+            randomization["vision_randomization"] = describe(args.vision_dr, "warp_terrain")
+        else:
+            randomization["vision_randomization"].update(lab_tof="v25", renderer="warp_terrain",
+                                                        full_grid=False, policy_shape=[depth.HEIGHT, depth.WIDTH])
     cfg = dict(vars(args), env=env, start=start, end=end, torch=str(torch.__version__), **randomization,
                runtime=launch_metadata(args.device, torch.cuda),
                course=course.state() if course else None)
@@ -395,13 +434,13 @@ def run(args, server=False):
         metrics_path = args.out / "metrics.jsonl"
         recover_log(metrics_path, start)
         log = stack.enter_context(metrics_path.open("a", buffering=1))
-        stream = Stream.start(model, args.num_envs, env, args.seed + start * args.num_envs, args.workers, course, args.engine)
+        stream = Stream.start(model, args.num_envs, env, args.seed + start * args.num_envs, args.workers, course, args.engine, **options)
         stack.callback(stream.envs.close)
-        if args.engine == "mjx-warp":
+        if args.engine != "mujoco":
             stream.envs.fault_log = args.out / "numeric_faults.jsonl"
         stop = stack.enter_context(stop_request())
         for iteration in range(start + 1, end + 1):
-            if args.engine == "mjx-warp":
+            if args.engine != "mujoco":
                 stream.envs.iteration = iteration
             begin = time.perf_counter()
             initial, batch = collect(model, stream, args.steps, compact=args.replay == "packed")
@@ -417,7 +456,7 @@ def run(args, server=False):
             metrics.update(stream.tracker.metrics(), total_samples=samples, collect_s=collected-begin,
                            update_s=finish-collected, samples_per_s=args.num_envs * args.steps / (finish-begin))
             if args.device.startswith("cuda"):
-                if args.engine == "mjx-warp":
+                if args.engine != "mujoco":
                     free, total = torch.cuda.mem_get_info(args.device)
                     metrics["device_used_mib"] = (total - free) / 2**20
                 metrics["peak_cuda_mib"] = torch.cuda.max_memory_allocated(args.device) / 2**20
@@ -462,6 +501,11 @@ def main(argv=None):
         p.description = (f"Direct velocity training on {direct}. Defaults to paper, 1024 environments, "
                          "deploy and V25, 50000 updates.")
     args = p.parse_args(argv)
+    if args.engine == "isaaclab":
+        if shortcut:
+            p.error("Use ./t1.sh lab <task> or server --engine isaaclab for isolated outputs")
+        if args.out == p.get_default("out"):
+            args.out = Path("runs/t1_lab31_server" if server else "runs/t1_lab31")
     if direct:
         if args.terrain or args.challenge not in (None, direct) or args.command_mode == "waypoint":
             p.error(f"Use {shortcut} only with --challenge {direct} and velocity commands")
