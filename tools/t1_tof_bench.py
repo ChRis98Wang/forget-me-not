@@ -132,7 +132,7 @@ def reduce_all(images):
     return dict(center=images[:, depth.V25_ROWS[:, None], depth.V25_COLS],
                 bilinear=bilinear.numpy(), valid_mean=np.where(count, mean, FAR),
                 min=ordered[..., 0], median=median,
-                enhanced=lab_tof.reduce_depth(tensor, enhanced=True).numpy())
+                enhanced=lab_tof.reduce_depth(tensor).numpy())
 
 
 def percent(a, b):

@@ -1,6 +1,6 @@
 """GPU front ToF for T1. Optical Z, metres, 10 Hz captures on the 50 Hz clock.
 
-V25 uses the same sampled pixels and per-environment random streams as MJX.
+All modes use the full V25 pixel grid and the same reduction as MJX.
 The enhanced mode adds *uncalibrated stress tests*. It does not simulate phase,
 IR transport or physical multiple returns. Neither material nor normal data is
 passed on to the policy. Only reduce_depth() belongs in real sensor inference.
@@ -11,24 +11,24 @@ import math
 import numpy as np
 import torch
 
-from . import depth, vision_dr
+from . import depth, tof_reduce, vision_dr
 
-_RAW = (depth.V25_HEIGHT, depth.V25_WIDTH)
-_POLICY = (depth.HEIGHT, depth.WIDTH)
-_NEAR, _FAR = depth.NEAR, depth.FAR
+_RAW, _POLICY = tof_reduce.RAW_SHAPE, tof_reduce.POLICY_SHAPE
+_NEAR, _FAR = tof_reduce.NEAR, tof_reduce.FAR
 _TICKS = 5
 _RAW_CHUNK = 64  # cap full-size noise buffers, independent of the RL batch
 
 
-def describe(preset, renderer):
+def describe(preset, renderer, *, enhanced=True):
     """Keep evaluation, checkpoint and TensorBoard-run metadata consistent."""
     info = vision_dr.describe(preset)
-    info.update(lab_tof="enhanced", renderer=renderer, full_grid=True, raw_width=_RAW[1], raw_height=_RAW[0],
+    info.update(lab_tof="enhanced" if enhanced else "v25", renderer=renderer, full_grid=True,
+                raw_width=_RAW[1], raw_height=_RAW[0],
                 policy_shape=list(_POLICY), fixed_fov_deg=[depth.V25_HFOV, depth.V25_VFOV],
                 optical_z_m=[_NEAR, _FAR], invalid_m=_FAR,
                 geometry="Static terrain only, no robot occlusion",
-                resize="Non-overlapping bins, local inverse-Z slopes and supported foreground mean, v1")
-    if preset == "v25":
+                resize=tof_reduce.RESIZE)
+    if enhanced and preset == "v25":
         info.update(latency="V25 plus bounded +/-1 tick jitter on heavy episodes",
                     artifacts="Uncalibrated edge mixing, low return, corner bias and freezing",
                     material="Terrain normals and synthetic per-box reflectance",
@@ -40,20 +40,18 @@ def _valid(z):
     if z.ndim != 3 or z.shape[1:] not in (_RAW, _POLICY):
         raise ValueError("Expected optical Z in metres [B,190,288] or [B,42,72]")
     z = z.float()
-    return torch.where(torch.isfinite(z) & (z > 0), z.clamp(_NEAR, _FAR), _FAR)
+    # Reject short raw returns before synthetic noise or plane fitting.
+    valid = z >= _NEAR if z.shape[1:] == _RAW else z > 0
+    return torch.where(torch.isfinite(z) & valid, z.clamp(_NEAR, _FAR), _FAR)
 
 
 @lru_cache(maxsize=8)
 def _pixels(raw, device):
+    # Coordinates for noise counters only. Raw depth is never indexed down here.
     rows, cols = (np.arange(_RAW[0]), np.arange(_RAW[1])) if raw else (depth.V25_ROWS, depth.V25_COLS)
     y = torch.as_tensor(rows, device=device, dtype=torch.int32)[:, None]
     x = torch.as_tensor(cols, device=device, dtype=torch.int32)[None, :]
     return y, x
-
-
-def _center(z):
-    y, x = _pixels(False, z.device)
-    return z[:, y, x]
 
 
 def _neighbors(z):
@@ -64,21 +62,17 @@ def _neighbors(z):
 
 @lru_cache(maxsize=8)
 def _tiles(device):
-    # Pixel centres belong to exactly one tile. 190 rows = 20x4 + 22x5.
-    edges = np.rint(np.arange(_POLICY[0]+1) * _RAW[0] / _POLICY[0]).astype(np.int64)
-    rows = edges[:-1, None] + np.arange(5)
-    valid = rows < edges[1:, None]
-    dy = rows + .5 - ((np.arange(_POLICY[0])+.5)*_RAW[0]/_POLICY[0])[:, None]
-    return (torch.as_tensor(rows.clip(max=_RAW[0]-1).ravel(), device=device),
-            torch.as_tensor(valid, device=device)[None, :, None, :, None],
-            torch.tensor(dy, device=device, dtype=torch.float32)[None, :, None, :, None],
-            torch.arange(-1.5, 2., device=device))
+    rows, live, dy, dx = tof_reduce.tile_grid()
+    return (torch.as_tensor(rows, device=device, dtype=torch.long),
+            torch.as_tensor(live, device=device)[None],
+            torch.as_tensor(dy, device=device)[None],
+            torch.as_tensor(dx, device=device))
 
 
 def _reduce(z):
     """Plane-aware decimation without assuming the camera is level."""
     rows, live, dy, dx = _tiles(z.device)
-    t = z.index_select(1, rows).view(len(z), 42, 5, 72, 4).transpose(2, 3)
+    t = z.index_select(1, rows).view(len(z), _POLICY[0], dy.shape[-2], _POLICY[1], dx.numel()).transpose(2, 3)
     valid = live & (t < _FAR)
     inv = t.reciprocal()
 
@@ -92,7 +86,8 @@ def _reduce(z):
 
     sy = slope(inv[..., 1:, :], inv[..., :-1, :], valid[..., 1:, :] & valid[..., :-1, :])
     sx = slope(inv[..., 1:], inv[..., :-1], valid[..., 1:] & valid[..., :-1])
-    flat = (inv - sy * dy - sx * dx).clamp_min(1./_FAR).reciprocal()
+    centre = inv - sy * dy - sx * dx
+    flat = torch.where(centre == inv, t, centre.clamp_min(1./_FAR).reciprocal())
     flat = torch.where(valid, flat, _FAR)
 
     def pair(a, b):
@@ -112,15 +107,10 @@ def _reduce(z):
 
 
 def reduce_depth(z, enhanced=True):
-    """Reduce a real or simulated raw frame batch once. No synthetic corruption."""
-    if enhanced and z.shape[1:] == _RAW:
-        # Keep positive out-of-range error codes from becoming a close wall.
-        z = torch.where(z.float() >= _NEAR, z.float(), _FAR)
+    """Reduce a raw batch once. The legacy enhanced flag does not affect resizing."""
     z = _valid(z)
     if z.shape[1:] == _POLICY:
         return z
-    if not enhanced:
-        return _center(z)
     if len(z) > _RAW_CHUNK:
         return torch.cat([_reduce(x) for x in z.split(_RAW_CHUNK)])
     return _reduce(z)
@@ -251,8 +241,6 @@ class ActiveToF:
         return ticks.long()
 
     def _expose(self, z, ids, normals, reflectance, speed):
-        if not self.enhanced and z.shape[1:] == _RAW:
-            z = _center(z)
         z = _valid(z)
         raw = z.shape[1:] == _RAW
         y, x = _pixels(raw, z.device)
@@ -301,7 +289,7 @@ class ActiveToF:
             raise ValueError("Expected speed [B]")
         if not len(ids):
             return self.previous[:0]
-        if self.enhanced and z.shape[1:] == _RAW and len(ids) > _RAW_CHUNK:
+        if z.shape[1:] == _RAW and len(ids) > _RAW_CHUNK:
             out = []
             for start in range(0, len(ids), _RAW_CHUNK):
                 s = slice(start, start + _RAW_CHUNK)

@@ -13,14 +13,15 @@ class LabToFTests(unittest.TestCase):
         rng = np.random.default_rng(92)
         z = rng.uniform(.25, 6., (5, 190, 288)).astype(np.float32)
         z[:, :8, :4] = np.nan
-        sparse = z[:, depth.V25_ROWS[:, None], depth.V25_COLS]
+        z[:, -8:, -4:] = .03
+        policy = np.full((5, 42, 72), 2., np.float32)
         for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
-            for x in (z, sparse):
+            for x in (z, policy):
                 sampler = lab_tof.ActiveToF(len(x), 42, device, enhanced=False)
                 p = sampler.reset(np.ones(len(x), bool), 30_000)
                 for i in range(3):
                     got = sampler.capture(torch.as_tensor(x, device=device))
-                    want = vision_dr.corrupt(np, p, np.full(len(x), 5*i, np.int32), sparse, None)
+                    want = vision_dr.corrupt(np, p, np.full(len(x), 5*i, np.int32), x, None)
                     np.testing.assert_allclose(got.cpu().numpy(), want, atol=2.e-6)
                     np.testing.assert_array_equal(sampler.latency().cpu().numpy(), p["latency"])
 
@@ -29,11 +30,31 @@ class LabToFTests(unittest.TestCase):
         raw[:, 0:2, 0] = .8
         raw[:, 0, -1] = .5
         raw[:, -1, -1] = .5
-        self.assertTrue(lab_tof.reduce_depth(raw, enhanced=False).eq(2).all())
         reduced = lab_tof.reduce_depth(raw)
+        torch.testing.assert_close(reduced, lab_tof.reduce_depth(raw, enhanced=False))
         self.assertAlmostEqual(float(reduced[0, 0, 0]), .8, places=5)
         self.assertTrue(reduced[:, :, -1].eq(2).all())
         self.assertTrue(lab_tof.reduce_depth(torch.full_like(raw, float("nan"))).eq(6).all())
+
+    def test_same_grid_and_reduction_with_or_without_extra_artifacts(self):
+        raw = torch.full((2, 190, 288), 2.)
+        raw[:, :5, :4] = .01
+        raw[:, -2:, -1] = .8
+        for enhanced in (False, True):
+            info = lab_tof.describe("v25", "warp_terrain", enhanced=enhanced)
+            self.assertTrue(info["full_grid"])
+            self.assertEqual(info["resize"], vision_dr.describe("v25")["resize"])
+            self.assertEqual("artifacts" in info, enhanced)
+            sampler = lab_tof.ActiveToF(2, 42, "cpu", enhanced=enhanced)
+            sampler.reset([1, 1])
+            for name in ("strength", "hole_fraction", "pixel_drop", "sigma"):
+                sampler.params[name].zero_()
+            sampler.params["scale"].fill_(1.)
+            with patch.object(lab_tof, "_RAW_CHUNK", 1):
+                image = sampler.capture(raw)
+            torch.testing.assert_close(image, lab_tof.reduce_depth(raw))
+            self.assertTrue(image[:, 0, 0].eq(6.).all())
+            self.assertAlmostEqual(float(image[0, -1, -1]), .8, places=5)
 
     def test_tilted_plane_is_reconstructed_at_policy_pixel_centres(self):
         def plane(h, w):
@@ -152,8 +173,8 @@ class LabToFIntegration(unittest.TestCase):
                     again, _, _ = controller._frame(.1, raw, .1)
                 self.assertTrue(fresh)
                 self.assertTrue(torch.equal(first, again))
-                self.assertTrue(torch.equal(first, lab_tof.reduce_depth(torch.from_numpy(raw[None]), enhanced)))
-                self.assertAlmostEqual(float(first[0, 0, 0]), .8 if enhanced else 2., places=5)
+                torch.testing.assert_close(first, lab_tof.reduce_depth(torch.from_numpy(raw[None])))
+                self.assertAlmostEqual(float(first[0, 0, 0]), .8, places=5)
 
     def test_native_clean_full_grid_and_reduction(self):
         from .env import T1Env
@@ -163,8 +184,8 @@ class LabToFIntegration(unittest.TestCase):
         obs = env.reset()
         raw = depth.render(env.model, env.data, camera="tof_v25", raw=True)
         self.assertEqual(raw.shape, (190, 288))
-        nearest = depth.render(env.model, env.data, camera="tof_v25")
-        np.testing.assert_allclose(depth.preprocess_tof(raw, camera="tof_v25"), nearest, atol=1.e-6)
+        processed = depth.render(env.model, env.data, camera="tof_v25")
+        np.testing.assert_allclose(depth.preprocess_tof(raw, camera="tof_v25"), processed, atol=1.e-6)
         np.testing.assert_array_equal(obs["depth"], lab_tof.reduce_depth(torch.from_numpy(raw[None]))[0])
         # The near bottom row sees the floor. Its normal must include pitch,
         # even with no roll/yaw perturbation. The top row sees empty sky.

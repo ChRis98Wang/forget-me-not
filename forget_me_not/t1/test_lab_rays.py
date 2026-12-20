@@ -6,7 +6,7 @@ import mujoco
 import numpy as np
 import torch
 
-from . import challenges, depth
+from . import challenges, depth, lab_tof
 from .env import _layout, _scene
 
 if importlib.util.find_spec("warp"):
@@ -32,21 +32,20 @@ class RayTests(unittest.TestCase):
                                   np.array([0., -5., 15.])).astype(np.float32)
         args = [torch.as_tensor(x, device=device) for x in (pose, rotation, boxes, stone, ids)]
         z, normals, reflect = lab_rays.render(*args, challenge)
-        self.assertEqual(z.shape, (3, 42, 72))
-        self.assertEqual(normals.shape, (3, 3, 42, 72))
+        self.assertEqual(z.shape, (3, 190, 288))
+        self.assertEqual(normals.shape, (3, 3, 190, 288))
         self.assertTrue(((reflect >= 0.) & (reflect <= 1.)).all())
         torch.testing.assert_close(normals.norm(dim=1), (z < 6.).float(), atol=2.e-6, rtol=0.)
-        raw = lab_rays.render(*args, challenge, full=True)
-        self.assertEqual(raw[0].shape, (3, 190, 288))
-        for low, high in zip((z, normals, reflect), raw):
-            torch.testing.assert_close(low, high[..., depth.V25_ROWS[:, None], depth.V25_COLS])
+        policy = lab_tof.reduce_depth(z)
         for j, i in enumerate(ids):
             model = _scene(boxes[i] if challenge or stone[i] else [], challenge)
             data = mujoco.MjData(model)
             mujoco.mj_forward(model, data)
             exact = depth.render(model, data, pose=(pose[j], rotation[j]), pitch_deg=0.,
-                                 mount=np.zeros(3), camera="tof_v25")
+                                 mount=np.zeros(3), camera="tof_v25", raw=True)
             np.testing.assert_allclose(z[j].cpu().numpy(), exact, atol=2.e-5, rtol=2.e-5)
+            np.testing.assert_allclose(policy[j].cpu().numpy(), depth.preprocess_tof(exact, camera="tof_v25"),
+                                       atol=2.e-5, rtol=2.e-5)
 
     def test_mujoco_parity(self):
         for course in (None, "bridge", "toys"):
@@ -57,10 +56,18 @@ class RayTests(unittest.TestCase):
         pose, rot = torch.tensor([[0., 0., .5]]), torch.eye(3)[None]
         layout = torch.tensor([[[1., 0., .1, .2, .75]]])
         z, normal, _ = lab_rays.render(pose, rot, layout, torch.tensor([False]), torch.tensor([0]), "toys")
-        self.assertAlmostEqual(z[0, 20, 36].item(), .9, places=5)
-        torch.testing.assert_close(normal[0, :, 20, 36], torch.tensor([0., 0., -1.]))
-        torch.testing.assert_close(normal[0, :, -1, 36], torch.tensor([0., -1., 0.]))
+        self.assertAlmostEqual(z[0, 94, 144].item(), .9, places=5)
+        torch.testing.assert_close(normal[0, :, 94, 144], torch.tensor([0., 0., -1.]))
+        torch.testing.assert_close(normal[0, :, -1, 144], torch.tensor([0., -1., 0.]))
         self.assertEqual(z[0, 0, 0].item(), 6.)
+
+    def test_short_return_does_not_reveal_surface_behind_it(self):
+        eye, rot = torch.tensor([[0., 0., .5]]), torch.eye(3)[None]
+        boxes = torch.tensor([[[.2, 0., .05, .2, .75], [1., 0., .1, .2, .75]]])
+        z, normals, rho = lab_rays.render(eye, rot, boxes, torch.tensor([False]), torch.tensor([0]), "bridge")
+        self.assertEqual(z[0, 94, 144].item(), 6.)
+        self.assertEqual(normals[0, :, 94, 144].norm().item(), 0.)
+        self.assertEqual(rho[0, 94, 144].item(), 0.)
 
     def test_grid_does_not_drop_occluders(self):
         rng = np.random.default_rng(44)
@@ -72,8 +79,8 @@ class RayTests(unittest.TestCase):
         rot = torch.tensor(depth.rotation(np, 1., [11., 20., 48.], [0., 7., -10.]), dtype=torch.float32)
         mask = torch.zeros(3, dtype=torch.bool)
         ids = torch.tensor([1, 2, 0])
-        fast = lab_rays.render(eye, rot, grid, mask, ids, "toys", full=True)
-        slow = lab_rays.render(eye, rot, fallback, mask, ids, "toys", full=True)
+        fast = lab_rays.render(eye, rot, grid, mask, ids, "toys")
+        slow = lab_rays.render(eye, rot, fallback, mask, ids, "toys")
         for sample, target in zip(fast, slow):
             torch.testing.assert_close(sample, target)
 
@@ -81,7 +88,7 @@ class RayTests(unittest.TestCase):
         for b in (0, 1):
             z, _, _ = lab_rays.render(torch.zeros(b, 3), torch.eye(3).expand(b, 3, 3),
                                       torch.empty(1, 0, 5), torch.tensor([False]), torch.arange(b))
-            self.assertEqual(z.shape, (b, 42, 72))
+            self.assertEqual(z.shape, (b, 190, 288))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for Torch interop")
     def test_current_cuda_stream(self):

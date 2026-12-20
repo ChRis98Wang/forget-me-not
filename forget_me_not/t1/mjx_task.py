@@ -6,6 +6,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import challenges, depth, gait, route, stair_speed, vision_dr, waypoint
+from .tof_reduce import reduce_depth
 from .env import _BASE_TURN, _CAMERA_STEPS, _GRID, _PIT, _RADII
 
 
@@ -76,7 +77,27 @@ def camera(xyz, rotation, layout, stones, mount, rays, challenge=None, pitch_del
     else:
         z = jax.lax.cond(jnp.any(stones), lambda v: jax.lax.fori_loop(0, layout.shape[1], visit, v),
                          lambda v: v, z)
+    if rays.shape[0] == depth.V25_HEIGHT * depth.V25_WIDTH:
+        # A foreground hit below the sensor range occludes the background.
+        z = jnp.where((z >= depth.NEAR) & (z < depth.FAR), z, depth.FAR)
+        return z.reshape(-1, depth.V25_HEIGHT, depth.V25_WIDTH)
     return jnp.clip(z, depth.NEAR, depth.FAR).reshape(-1, depth.HEIGHT, depth.WIDTH)
+
+
+def _capture_due(due, cached, expose):
+    """Compact fresh world IDs on device and bound full-resolution temporaries."""
+    n = due.shape[0]
+    chunk = min(n, 32)
+    size = ((n + chunk - 1) // chunk) * chunk
+    ids = jnp.nonzero(due, size=size, fill_value=n)[0]
+
+    def capture(i, images):
+        dst = jax.lax.dynamic_slice_in_dim(ids, i * chunk, chunk)
+        # Duplicate a valid row in the partial batch. Discard its padded writes.
+        frames = expose(jnp.where(dst < n, dst, dst[0]))
+        return images.at[dst].set(frames, mode="drop")
+
+    return jax.lax.fori_loop(0, (due.sum() + chunk - 1) // chunk, capture, cached)
 
 
 def targets(phase, speed, vx, action, frequency, duty, recovery=False):
@@ -126,7 +147,7 @@ class Task:
         self.forward_cap, self.reverse_cap = spec.forward_cap, spec.reverse_cap
         self.mount, self.pitch = spec.mount, spec.pitch_deg
         self.v25 = cfg.get("vision_dr") == "v25"
-        rays, lengths = depth._rays(0. if self.v25 else self.pitch, camera=spec.camera)
+        rays, lengths = depth._rays(0. if self.v25 else self.pitch, camera=spec.camera, raw=True)
         self.rays = rays * lengths[:, None]
         joints = m.actuator_trnid[:, 0]
         self.q, self.qd = m.jnt_qposadr[joints].copy(), m.jnt_dofadr[joints].copy()
@@ -141,7 +162,7 @@ class Task:
                                    adaptive=self.adaptive_speed, upright=upright,
                                    forward_cap=self.forward_cap, reverse_cap=self.reverse_cap)
 
-    def observe(self, data, task, visual=None):
+    def observe(self, data, task, visual=None, *, reset_mask=None):
         r = data.xmat[:, self.base].reshape(-1, 3, 3)
         xyz, v = data.qpos[:, :3], data.qvel
         yaw = jnp.arctan2(r[:, 1, 0], r[:, 0, 0])
@@ -154,25 +175,34 @@ class Task:
         p = jnp.concatenate((v[:, 3:6], -r[:, 2], data.qpos[:, self.q] - _f32(gait.HOME),
                              v[:, self.qd], task["prev"], jnp.sin(phi), jnp.cos(phi)), -1)
         fresh = task["steps"] % _CAMERA_STEPS == 0
-        def expose(old):
-            mount, pitch, origin, rotation = _f32(self.mount), None, xyz, r
+
+        def expose(ids):
+            mount, pitch, origin, rotation = _f32(self.mount), None, xyz[ids], r[ids]
             optical_rotation = None
             if visual is not None:
-                # Reconstruct only at the 10 Hz exposure. All T1 obstacles are static.
-                pose = task["camera_poses"][jnp.arange(xyz.shape[0]), visual["latency"]]
+                params = jax.tree.map(lambda value: value[ids], visual)
+                # Use the world-specific pose at exposure time on the static terrain.
+                pose = task["camera_poses"][ids, params["latency"]]
                 origin, rotation = pose[:, :3], pose[:, 3:].reshape(-1, 3, 3)
-                mount = mount + visual["mount"]
-                total_pitch = jnp.clip(self.pitch + visual["pitch"], -90., 90.)
+                mount = mount + params["mount"]
+                total_pitch = jnp.clip(self.pitch + params["pitch"], -90., 90.)
                 if self.v25:
-                    optical_rotation = depth.rotation(jnp, visual["roll"], total_pitch, visual["yaw"])
+                    optical_rotation = depth.rotation(jnp, params["roll"], total_pitch, params["yaw"])
                 else:
                     pitch = total_pitch - self.pitch
-            image = camera(origin, rotation, layout, stones, mount, _f32(self.rays),
-                           self.challenge, pitch, optical_rotation)
+            elif self.v25:
+                pitch = jnp.full(ids.shape, self.pitch, jnp.float32)
+            raw = camera(origin, rotation, layout[ids], stones[ids], mount, _f32(self.rays),
+                         self.challenge, pitch, optical_rotation)
+            # V25 applies artifacts on the raw grid and reduces once in corrupt().
+            image = raw if self.v25 and visual is not None else reduce_depth(jnp, raw)
             if visual is not None:
-                image = vision_dr.corrupt(jnp, visual, task["steps"], image, old)
-            return jnp.where(fresh[:, None, None], image, old)
-        image = jax.lax.cond(fresh.any(), expose, lambda old: old, task["image"])
+                image = vision_dr.corrupt(jnp, params, task["steps"][ids], image, task["image"][ids])
+            return image
+
+        # During a partial reset the other fresh rows already exposed this tick.
+        due = fresh if reset_mask is None else fresh & reset_mask
+        image = _capture_due(due, task["image"], expose)
         if self.waypoint:
             limit = jnp.where(stones, self.limits[1], self.limits[0])
             cmd = waypoint.command(jnp, task["path"], task["wp_index"], task["stage"],

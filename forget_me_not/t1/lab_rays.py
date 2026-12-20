@@ -1,4 +1,4 @@
-"""Sparse V25 camera for T1's static, axis-aligned courses. Warp CPU/CUDA.
+"""Full-grid V25 camera for T1's static, axis-aligned courses. Warp CPU/CUDA.
 
 The input camera frame follows BASELINK (+X forward, +Y left, +Z up).
 Output normals use optical axes (right, down, forward). Reflectances are
@@ -69,11 +69,8 @@ def _trace(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.a
            heads: wp.array2d[int], links: wp.array2d[int], z: wp.array3d[float],
            normals: wp.array4d[float], reflectance: wp.array3d[float]):
     b, row, col = wp.tid()
-    # Map both resolutions into raw pixel centres, rounding half ties upward.
-    x = ((col * 2 + 1) * _RAW_W) // (2 * z.shape[2])
-    y = ((row * 2 + 1) * _RAW_H) // (2 * z.shape[1])
-    u = ((float(x) + 0.5) * (2.0 / float(_RAW_W)) - 1.0) * _X
-    v = ((float(y) + 0.5) * (2.0 / float(_RAW_H)) - 1.0) * _Y
+    u = ((float(col) + 0.5) * (2.0 / float(_RAW_W)) - 1.0) * _X
+    v = ((float(row) + 0.5) * (2.0 / float(_RAW_H)) - 1.0) * _Y
     lane = ids[b]
     if lane < wp.int64(0) or lane >= wp.int64(layout.shape[0]):
         # Avoid undefined device memory reads for a malformed scheduler ID.
@@ -122,8 +119,11 @@ def _trace(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.a
             if not challenge or layout[n, i, 4] > 0.0:
                 best, face, hit_id = _box_hit(layout, n, i, o, inv, floor_z, best, face, hit_id)
 
+    # A too-close occluder is a missing return, even if a valid surface lies behind it.
+    if best < _NEAR:
+        best, face, hit_id = float(_FAR), wp.vec3(0.0), -2
     local = wp.transpose(r) * face
-    z[b, row, col] = wp.clamp(best, _NEAR, _FAR)
+    z[b, row, col] = best
     normals[b, 0, row, col] = -local[1]
     normals[b, 1, row, col] = -local[2]
     normals[b, 2, row, col] = local[0]
@@ -133,8 +133,8 @@ def _trace(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.a
     reflectance[b, row, col] = albedo
 
 
-def render(origin, rotation, layout, stones, ids, challenge=None, *, full=False):
-    """Trace only selected rows, on Torch's current stream.
+def render(origin, rotation, layout, stones, ids, challenge=None):
+    """Trace all 190 x 288 pixels for each selected environment on the current stream.
 
     origin[B,3] and rotation[B,3,3] already include mount/extrinsics.
     ids[B] indexes layout[N,K,5] and stones[N], with valid lane IDs supplied
@@ -151,7 +151,7 @@ def render(origin, rotation, layout, stones, ids, challenge=None, *, full=False)
     if (any(t.dtype != torch.float32 for t in (origin, rotation, layout))
             or ids.dtype != torch.long or stones.dtype != torch.bool):
         raise TypeError("Use float32 geometry, int64 IDs and boolean stone masks")
-    h, w = (depth.V25_HEIGHT, depth.V25_WIDTH) if full else (depth.HEIGHT, depth.WIDTH)
+    h, w = depth.V25_HEIGHT, depth.V25_WIDTH
     z = origin.new_empty((b, h, w))
     normals = origin.new_empty((b, 3, h, w))
     reflectance = torch.empty_like(z)

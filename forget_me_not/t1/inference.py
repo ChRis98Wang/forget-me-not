@@ -109,8 +109,8 @@ class T1Controller:
         positions (rad) and velocities (rad/s), and optional axial depth.
         Supply 42×72 processed depth in metres. The tof_v25 preset also
         accepts raw (190, 288) optical Z in metres on the original pixel grid.
-        Prefer raw input for enhanced checkpoints. Preprocessed inputs must use
-        lab_tof.reduce_depth for enhanced or depth.preprocess_tof for standard.
+        Both modes use the same plane-aware reduction. For preprocessed
+        inputs use depth.preprocess_tof(raw, camera="tof_v25").
         Waypoint policies take [x_h, y_h, sin(delta_yaw), cos(delta_yaw), seconds_left]
         relative to the current heading, in metres (5 m radius). Supply the
         desired heading minus the current heading, including while reversing.

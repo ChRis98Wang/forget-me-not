@@ -176,19 +176,18 @@ class LabEnv:
             # Trace only due lanes. Bound raw buffers even on a simultaneous
             # reset of 1024+ worlds. Held frames remain immutable for replay.
             self.image = self.image.clone()
-            for ix in ids.split(64 if self.enhanced else len(ids)):
+            for ix in ids.split(lab_tof._RAW_CHUNK):
                 delay = self.visual.latency(ix) if self.visual else 0
                 pose = self.poses[ix, delay]
                 rotation = pose[:, 3:].view(-1, 3, 3)
                 origin = pose[:, :3] + (rotation @ self.mount[ix, :, None]).squeeze(-1)
                 z, normals, rho = lab_rays.render(origin, rotation @ self.optical[ix],
-                                                  s["layout"], s["stones"], ix, self.challenge,
-                                                  full=self.enhanced)
+                                                  s["layout"], s["stones"], ix, self.challenge)
                 if self.visual:
                     image = self.visual.capture(z, ix, normals=normals, reflectance=rho,
                                                 speed=data.qvel[ix, :2].norm(dim=-1))
                 else:
-                    image = lab_tof.reduce_depth(z, enhanced=self.enhanced)
+                    image = lab_tof.reduce_depth(z)
                 self.image.index_copy_(0, ix, image)
         obs["depth"] = self.image
         return obs

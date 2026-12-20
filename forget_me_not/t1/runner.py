@@ -44,7 +44,7 @@ def parser(server):
     p.add_argument("--engine", choices=("mujoco", "mjx-warp", "isaaclab"),
                    help="Default on CUDA server: mjx-warp. Use mujoco for CPU workers")
     p.add_argument("--lab-tof", choices=("v25", "enhanced"),
-                   help="Isaac Lab only. V25 samples pixel centres. Enhanced reduces full 288x190 frames")
+                   help="Isaac Lab only. Both reduce full 288x190 frames. Enhanced adds sensor artifacts")
     p.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=None,
                    help="Capture the Newton physics substeps in a CUDA graph (default on CUDA)")
     p.add_argument("--profile", choices=["small", "paper"])
@@ -265,8 +265,8 @@ def configure(args, ckpt, server):
     env.update(command_mode=args.command_mode, dr_preset=args.dr_preset, vision_dr=args.vision_dr)
     if args.stable:
         env["stable"] = True
-    if server and not ckpt:
-        env["camera"] = "tof_main"
+    if not ckpt:
+        env["camera"] = "tof_v25"
     previous = env.get("camera", "legacy")
     depth.apply_camera_args(env, args)
     if args.resume and previous != env["camera"] and "tof_v25" in (previous, env["camera"]):
@@ -406,19 +406,18 @@ def run(args, server=False):
     vision_steps = env.get("vision_steps", 0)
     del ckpt
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
+    training["tof_sampling"] = depth.sampling_info(env["camera"])
     randomization = dict(domain_randomization=domain.describe(args.dr_preset),
                          vision_randomization=vision_dr.describe(args.vision_dr))
     options = {}
     if args.engine == "isaaclab":
         training.update(lab_tof=args.lab_tof, lab_graph=args.lab_graph)
         options.update(lab_tof_mode=args.lab_tof, lab_graph=args.lab_graph)
-        if args.lab_tof == "enhanced":
-            from .lab_tof import describe
-            randomization["vision_randomization"] = describe(args.vision_dr, "warp_terrain")
-        else:
-            randomization["vision_randomization"].update(lab_tof="v25", renderer="warp_terrain",
-                                                        full_grid=False, policy_shape=[depth.HEIGHT, depth.WIDTH])
-    cfg = dict(vars(args), env=env, start=start, end=end, torch=str(torch.__version__), **randomization,
+        from .lab_tof import describe
+        randomization["vision_randomization"] = describe(
+            args.vision_dr, "warp_terrain", enhanced=args.lab_tof == "enhanced")
+    cfg = dict(vars(args), env=env, start=start, end=end, tof_sampling=training["tof_sampling"],
+               torch=str(torch.__version__), **randomization,
                runtime=launch_metadata(args.device, torch.cuda),
                course=course.state() if course else None)
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)
