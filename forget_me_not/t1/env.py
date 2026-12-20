@@ -153,7 +153,7 @@ class T1Env:
         xy = _GRID @ [[c, s], [-s, c]] + d.qpos[:2]
         fresh = self.steps % _CAMERA_STEPS == 0
         if fresh:
-            self._depth = depth.render(self.model, d, mount=self.mount, pitch_deg=self.pitch_deg)
+            self._depth = depth.render(self.model, d, camera=self.camera, mount=self.mount, pitch_deg=self.pitch_deg)
         return dict(
             proprio=gait.proprio(d.qvel[3:6], -r[2], d.qpos[self._q], d.qvel[self._qd], self.prev, self.state),
             command=(route.command(np, self.vx, d.qpos[1], yaw).astype(np.float32)

@@ -171,7 +171,7 @@ def main(argv=None):
         torch.set_num_threads(1)
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         config.update(ckpt["env"])
-        model = T1Policy(profile=ckpt["profile"]).eval()
+        model = T1Policy(profile=ckpt["profile"], camera=config.get("camera", "legacy")).eval()
         model.load_state_dict(ckpt["model"])
     if args.terrain is not None:
         config["terrain"] = args.terrain
@@ -187,7 +187,7 @@ def main(argv=None):
         previous = config.get("camera", "legacy")
         depth.apply_camera_args(config, args)
         if config["camera"] != previous:
-            config["approach_m"] = .50 if config["camera"] == "tof_main" else .30
+            config["approach_m"] = .50 if config["camera"] in ("tof_main", "tof_v25") else .30
         if args.approach_m is not None:
             config["approach_m"] = args.approach_m
         T1Env(**config)
@@ -202,6 +202,7 @@ def main(argv=None):
         rows.append({"seed": seed, **result})
     report = {
         "controller": str(args.checkpoint) if args.checkpoint else "reference",
+        "tof_sampling": depth.sampling_info(config["camera"]),
         "env": config, **options, "summary": summarize(rows), "episodes": rows,
     }
     text = json.dumps(report, indent=2, allow_nan=False)
