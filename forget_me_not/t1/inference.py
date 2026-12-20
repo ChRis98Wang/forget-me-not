@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from . import gait, route
-from .depth import FAR, HEIGHT, NEAR, WIDTH
+from .depth import CAMERAS, FAR, HEIGHT, NEAR, WIDTH, preprocess_tof
 
 
 def _vector(value, length, name):
@@ -32,6 +32,9 @@ class T1Controller:
             raise ValueError("Expected frequency [0.5,4] Hz and duty [0.5,0.85)")
         if not 0 < max_age_s < timeout_s < math.inf:
             raise ValueError("Expected 0 < max_age_s < timeout_s")
+        if policy.camera not in CAMERAS:
+            raise ValueError(f"Unknown camera {policy.camera!r}")
+        self.camera = policy.camera
         self.frequency, self.duty = frequency, duty
         self.max_age_s, self.timeout_s = max_age_s, timeout_s
         self.device = torch.device(device)
@@ -44,7 +47,7 @@ class T1Controller:
         from .policy import T1Policy
 
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
-        model = T1Policy(profile=ckpt["profile"])
+        model = T1Policy(profile=ckpt["profile"], camera=ckpt["env"].get("camera", "legacy"))
         model.load_state_dict(ckpt["model"], strict=True)
         env = ckpt["env"]
         return cls(model, device=device, frequency=env["frequency"], duty=env["duty"], stable=env.get("stable", False), **timing)
@@ -64,6 +67,8 @@ class T1Controller:
                 raise ValueError("Exposure time must be finite and no later than the control tick")
             if (self.depth_time_s is None or stamp > self.depth_time_s) and now - stamp <= self.max_age_s:
                 z = np.asarray(frame, dtype=np.float32)
+                if self.camera == "tof_v25" and z.shape != (HEIGHT, WIDTH):
+                    z = preprocess_tof(z, camera=self.camera)
                 if z.shape != (HEIGHT, WIDTH) or not ((z >= NEAR) & (z <= FAR)).all():
                     raise ValueError("Expected 42×72 optical depth in metres from preprocess_tof")
                 return torch.tensor(z[None], device=self.device), stamp, True
@@ -79,7 +84,7 @@ class T1Controller:
 
         Inputs are body gyro (rad/s), unit projected gravity, 12 actuated leg
         positions (rad) and velocities (rad/s), [vx, 0, 0] in m/s and the
-        optional preprocessed axial depth frame. Stable policies also need
+        optional processed depth (42×72) or raw V25 optical Z (190×288, metres). Stable policies also need
         route_pose=(signed lateral error in m, heading error in rad), both
         measured relative to the original outbound path even during return.
         """
