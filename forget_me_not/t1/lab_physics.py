@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import mujoco
 import mujoco_warp as mjw
+from mujoco_warp._src import collision_convex
 import newton
 import numpy as np
 import torch
@@ -21,6 +22,7 @@ from isaaclab_newton.physics.newton_backend import capture_graph
 
 from . import challenges, domain, gait, lab_task
 from .env import _PIT
+from .lab_faults import OverflowPolicy, epa_workspace
 
 SUBSTEPS = 10
 
@@ -107,9 +109,8 @@ class Physics:
         self.wm, self.d = self.solver.native.mjw_model, self.solver.native.mjw_data
         self.graph, self.capture, self.warm = None, graph and device.type == 'cuda', False
         # A reached iteration budget is not a contact-buffer overflow.
-        limits = mjw.OverflowType.ITERATIONS | mjw.OverflowType.LS_ITERATIONS
-        self.wm.opt.warn_overflow &= ~limits
-        self.capacity_bits = int(mjw.OverflowType.ALL & ~(limits | mjw.OverflowType.BADQACC))
+        self.overflow = OverflowPolicy(mjw.OverflowType)
+        self.wm.opt.warn_overflow &= ~self.overflow.limits
         self.challenge = challenge
         self.toys = challenge == "toys"
         self.constants = domain.WarpConstants(self.base, count) if dr else None
@@ -191,7 +192,8 @@ class Physics:
                                site_xpos=wp.to_torch(self.d.site_xpos))
 
     def _solve(self):
-        self.solver.step(self.state, self.state, self.ctrl, None, .002)
+        with epa_workspace(collision_convex):
+            self.solver.step(self.state, self.state, self.ctrl, None, .002)
         d = self.d
         mjw.contact_force(self.wm, d, self.contact_ids, True, self.impacts)
         wp.launch(_contacts, dim=d.naconmax, inputs=[
@@ -203,7 +205,8 @@ class Physics:
         self.loads.zero_()
         self.pit.zero_()
         failed = torch.zeros(self.count, dtype=torch.bool, device=self.device)
-        overflow = torch.zeros_like(failed)
+        # Newton clears d.overflow on each 2 ms step, including graph replays.
+        overflow = torch.empty((SUBSTEPS, self.count), dtype=torch.int32, device=self.device)
         if self.toys:
             state["peak"] = torch.zeros_like(state["peak"])
             state["events"] = torch.zeros_like(state["events"])
@@ -231,8 +234,8 @@ class Physics:
                     self.graph = capture_graph(str(self.device), self._solve)
                 wp.capture_launch(self.graph)
             bits = wp.to_torch(self.d.overflow)
-            overflow |= (bits & self.capacity_bits) != 0
-            failed |= (bits & int(mjw.OverflowType.BADQACC)) != 0
+            overflow[i].copy_(bits)
+            failed |= (bits & self.overflow.local) != 0
             if self.toys:
                 forces = wp.to_torch(self.peaks)
                 active = forces > challenges.TOY_THRESHOLD

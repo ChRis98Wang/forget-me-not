@@ -72,6 +72,47 @@ class LabRollout(unittest.TestCase):
         torch.testing.assert_close(wp.to_torch(env.physics.d.time), torch.tensor([.1, .16]))
         torch.testing.assert_close(first["depth"], original)
 
+    def test_transient_epa_ends_only_one_world_and_does_not_bootstrap(self):
+        import mujoco_warp as mjw
+        import warp as wp
+        from . import train
+        from .policy import T1Policy
+        model = T1Policy(command_mode="waypoint", camera="tof_v25")
+        cfg = dict(camera="tof_v25", command_mode="waypoint", terrain="bridge", difficulty=0.,
+                   stable=True, adaptive_speed=True)
+        stream = train.Stream.start(model, 2, cfg, 42, engine="isaaclab", lab_graph=False)
+        self.addCleanup(stream.envs.close)
+        physics = stream.envs.physics
+        from mujoco_warp._src import collision_convex, collision_driver
+        from .lab_faults import EPA_EDGES, epa_workspace
+        if hasattr(collision_convex, "MJ_MAX_EPAHORIZON"):
+            with wp.ScopedDevice("cpu"), epa_workspace(collision_convex):
+                scratch = collision_driver.prepare_collision_context(physics.wm, physics.d)
+                self.assertGreaterEqual(scratch.epa_horizon.shape[1], EPA_EDGES)
+        solve = physics._solve
+        substep = 0
+
+        def inject():
+            nonlocal substep
+            solve()
+            if substep == 3:
+                wp.to_torch(physics.d.overflow)[0] |= int(mjw.OverflowType.EPA_HORIZON)
+            substep += 1
+
+        physics._solve = inject
+        initial, batch = train.collect(model, stream, 6, compact=True)
+        self.assertEqual(batch["epa_reset"].nonzero().tolist(), [[0, 0]])
+        self.assertEqual(batch["numeric_reset"].nonzero().tolist(), [[0, 0]])
+        self.assertEqual(batch["done"].nonzero().tolist(), [[0, 0]])
+        self.assertFalse(batch["timeout"][0, 0] or batch["success"][0, 0])
+        self.assertEqual(batch["reward"][0, 0].item(), -8.)
+        self.assertEqual(batch["bootstrap"][0, 0].item(), 0.)
+        self.assertTrue(batch["fresh"][1, 0])
+        self.assertFalse(batch["target_step"][1, 0].any())
+        self.assertTrue(torch.isfinite(batch["returns"]).all())
+        metrics = train.update(model, train.make_optimizer(model, 3.e-5), initial, batch, 1, packed=True)
+        self.assertEqual((metrics["numeric_reset"], metrics["epa_reset"]), (1., 1.))
+
     def test_packed_ppo_save_and_resume(self):
         with TemporaryDirectory() as path:
             args = ["server", "--device", "cpu", "--engine", "isaaclab", "--no-tensorboard",

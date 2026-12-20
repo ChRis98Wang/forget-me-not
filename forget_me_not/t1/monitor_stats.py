@@ -6,7 +6,7 @@ from statistics import fmean
 
 WINDOWS = (20, 100, 500)
 FAILURE_RATES = (("timeouts", "timeout_rate"), ("falls", "fall_rate"), ("outside", "outside_rate"))
-COUNTS = ("falls", "outside", "timeouts", "numeric_reset", "toy_events", "toy_back_events",
+COUNTS = ("falls", "outside", "timeouts", "numeric_reset", "epa_reset", "toy_events", "toy_back_events",
           "toy_first_hits", "timeout_out", "timeout_wait", "timeout_back", "timeout_home",
           "timeout_cross", "exit_lateral", "exit_longitudinal", "exit_heading", "exit_pad",
           "exit_lat_back", "exit_out", "exit_wait", "exit_back", "toy_out_wait_events",

@@ -57,6 +57,25 @@ export T1_PYTHON="$PWD/.venv-t1-lab31/bin/python"
 ./t1.sh monitor --logdir runs --port 6007
 ```
 
+## EPA 溢出与存档恢复
+
+[MuJoCo Warp 4.1.0](https://github.com/google-deepmind/mujoco_warp/blob/v4.1.0/mujoco_warp/_src/collision_convex.py#L1288-L1300) 为每个凸碰撞对分配 EPA 边界数组。其宽度和 `nconmax`、`njmax` 分别控制不同的容量。T1 在求解和 CUDA Graph 捕获时临时把该版本的宽度从 24 提高到 64，保留更大的上游设置，退出求解后恢复模块常量。此处用到了 MJWarp 的内部接口，未修改已安装文件。若上游更换分配方式，单环境故障处理仍生效。
+
+每个控制步保留 10 个物理子步的标志。[EPA 超限时该碰撞对可能丢失接触](https://github.com/google-deepmind/mujoco_warp/blob/v4.1.0/mujoco_warp/_src/collision_gjk.py#L1475-L1532)。受影响的环境按现有数值故障规则结束回合，奖励为 −8，清空记忆并重新取帧，终止步的价值自举为零。该回合计入失败。其余环境继续运行。每轮 `epa_reset` 是 `numeric_reset` 的子集，监控器统计时只计一次。运行中的旧进程保持原逻辑。
+
+- `numeric_faults.jsonl` 记录轮次、控制步、环境号、物理子步和标志位。步号及环境号从 0 开始。只达到求解器迭代次数上限不会触发重置。
+- 1024 环境下，同一轮数值故障累计超过 10 次会停止采样。其他容量溢出或未知标志即使与 EPA 同时出现也会中止。此时先核对报错位和故障日志。
+- 新训练在第 1 轮完成时写入 `latest.pt`，之后按原周期存档。采样阶段遇到运行时或浮点异常时，程序会尝试保存上一个完整更新。断电、进程强杀和 CUDA 上下文损坏仍可能丢失尚未存盘的进度。
+
+若楼梯旧目录没有检查点，日志无法还原权重。保留旧目录，确认当前只暴露已分配的空闲卡，在新目录启动。
+
+```bash
+./t1.sh lab smoke bridge &&
+  ./t1.sh lab bridge --fresh --until 50000 --out runs/t1_lab31_bridge_epa64
+```
+
+确认正式规模下超过第 10 轮并持续更新至第 20 轮以上，同时核查新目录的指标与检查点。再次启动时，若该目录已有 `latest.pt`，保留同一 `--out` 并去掉 `--fresh`。
+
 ## 从 288×190 到 72×42
 
 相机使用光轴 Z 深度，单位米，固定水平 112°、垂直 82°，有效范围 0.25–6.0 m。代码形状按高、宽排列。相机标称位置沿用前窗估计，实机仍需核对外参。

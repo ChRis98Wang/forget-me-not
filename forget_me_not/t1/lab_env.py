@@ -1,6 +1,4 @@
 """Isaac Lab 3.1 vector environment for the original T1 recurrent PPO stream."""
-import json
-import sys
 from contextlib import contextmanager
 
 import numpy as np
@@ -128,7 +126,7 @@ class LabEnv:
         pitch = task.pitch + (v["pitch"] if v else 0.)
         r = depth.rotation(np, v["roll"] if v else 0., np.clip(pitch, -90., 90.), v["yaw"] if v else 0.)
         self.optical = self.tensor(r, torch.float32).expand(self.count, 3, 3)
-        self.mount = self.tensor(task.mount + (v["mount"] if v else 0.), torch.float32).expand(self.count, 3)
+        self.mount = self.tensor(task.mount + v["mount"] if v else task.mount, torch.float32).expand(self.count, 3)
         p = self.dr.reset(done) if self.dr else None
         self.params = None
         if p:
@@ -213,22 +211,18 @@ class LabEnv:
             fallback = -8. if key == "reward" else int(key == "done")
             metrics[key] = torch.where(bad, torch.full_like(value, fallback), value)
         metrics["numeric_reset"] = bad
-        stats = [metrics["done"], metrics["timeout"], metrics["reward"], self.state["stage"] == 2,
-                 progress.masked_fill(bad, 0.), metrics["success"], bad, overflow, bad_action]
+        metrics["epa_reset"], fatal = self.physics.overflow.masks(overflow)
+        stats = [metrics["done"], metrics["timeout"], metrics["reward"], (self.state["stage"] == 2) & ~bad,
+                 progress.masked_fill(bad, 0.), metrics["success"], bad, fatal, bad_action]
         if self.toys:
             stats.extend([metrics["arrived"], metrics["gentle"]])
         done, timeout, rewards, reverse, fraction, wins, codes, full, invalid, *toy = torch.stack(stats).cpu().numpy()
         if invalid.any():
             raise FloatingPointError("Non-finite policy action before Isaac Lab step")
-        if full.any():
-            raise RuntimeError("Newton MJWarp buffer overflow. Aborting this rollout.")
-        if codes.any():
+        if full.any() or codes.any():
+            self.physics.overflow.report(overflow, codes.astype(bool), full.astype(bool),
+                                         self.iteration, self.tick, self.fault_log)
             self.faults += int(codes.sum())
-            event = dict(iteration=self.iteration, tick=self.tick, envs=np.flatnonzero(codes).tolist())
-            print("Newton numeric fault", json.dumps(event), file=sys.stderr)
-            if self.fault_log:
-                with self.fault_log.open("a") as log:
-                    print(json.dumps(event), file=log)
             if self.faults > max(2, self.count // 100):
                 raise FloatingPointError("Too many Newton numeric faults in one rollout")
             ids = self.tensor(np.flatnonzero(codes))

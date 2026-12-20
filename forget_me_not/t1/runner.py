@@ -438,11 +438,29 @@ def run(args, server=False):
         if args.engine != "mujoco":
             stream.envs.fault_log = args.out / "numeric_faults.jsonl"
         stop = stack.enter_context(stop_request())
+
+        def checkpoint(metadata):
+            state = dict(metadata, model=model.state_dict(), optimizer=optimizer.state_dict())
+            save(latest, state)
+            return state
+
+        pending = None
         for iteration in range(start + 1, end + 1):
             if args.engine != "mujoco":
                 stream.envs.iteration = iteration
             begin = time.perf_counter()
-            initial, batch = collect(model, stream, args.steps, compact=args.replay == "packed")
+            try:
+                initial, batch = collect(model, stream, args.steps, compact=args.replay == "packed")
+            except (RuntimeError, FloatingPointError):
+                # Collection never updates the optimizer or model weights. The
+                # course may already have advanced in the incomplete rollout.
+                if pending is not None:
+                    try:
+                        checkpoint(pending)
+                        print(f"Saved completed update {iteration - 1} to {latest}", file=sys.stderr)
+                    except Exception as exc:
+                        print(f"Emergency checkpoint failed: {exc}", file=sys.stderr)
+                raise
             if args.device.startswith("cuda"):
                 # Keep pending rollout work out of the measured update time.
                 torch.cuda.synchronize(args.device)
@@ -465,14 +483,20 @@ def run(args, server=False):
             line = json.dumps(dict(iteration=iteration, **metrics), allow_nan=False)
             archive = args.archive_every and iteration % args.archive_every == 0
             stopping = bool(stop)
-            if archive or iteration % args.save_every == 0 or iteration == end or stopping:
-                saved_env = dict(env, vision_steps=vision_steps) if args.vision_dr == "v25" else env
-                state = dict(iteration=iteration, profile=model.profile, training=training, env=saved_env,
-                             total_samples=samples, curriculum=course.state() if course else None,
-                             model=model.state_dict(), optimizer=optimizer.state_dict(), **randomization)
-                save(latest, state)
-                if archive:
-                    save(args.out / f"update_{iteration:07d}.pt", state)
+            due = (archive or iteration % args.save_every == 0 or iteration == end or stopping
+                   or (args.engine == "isaaclab" and iteration == 1))
+            if due or args.engine == "isaaclab":
+                saved_env = dict(env)
+                if args.vision_dr == "v25":
+                    saved_env["vision_steps"] = vision_steps
+                pending = dict(iteration=iteration, profile=model.profile, training=training, env=saved_env,
+                               total_samples=samples, curriculum=course.state() if course else None,
+                               **randomization)
+                if due:
+                    state = checkpoint(pending)
+                    pending = None
+                    if archive:
+                        save(args.out / f"update_{iteration:07d}.pt", state)
             print(line, file=log)
             print(line, flush=True)
             if writer:

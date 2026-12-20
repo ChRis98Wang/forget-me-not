@@ -364,7 +364,7 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
     if target_kl:
         stats.update(ppo_steps=kl.new_tensor(applied), kl_stop=kl.new_tensor(int(stopped)),
                      last_minibatch_kl=kl)
-    for key in (*route.KEYS, "numeric_reset"):
+    for key in (*route.KEYS, "numeric_reset", "epa_reset"):
         if key in batch and key != "outside":
             stats[key] = batch[key].mean() if key == "abs_y" else batch[key].sum()
     if "gate_reward" in batch:

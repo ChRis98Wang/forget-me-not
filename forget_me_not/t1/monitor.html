@@ -770,7 +770,7 @@ function analyze(r,brief=false){
   }
   if(fail.label==='出界'&&a.exit_lateral)text.push(`其中横向出界 ${fmt(a.exit_lateral)} 次。`);
  }
- if(a.numeric_reset>0)text.push(`检测到 ${fmt(a.numeric_reset)} 次数值重置。`);
+ if(a.numeric_reset>0)text.push(`检测到 ${fmt(a.numeric_reset)} 次数值重置${a.epa_reset>0?`，其中 EPA 溢出 ${fmt(a.epa_reset)} 次`:''}。`);
  return text.join('');
 }
 function fields(items,tag='strong'){
@@ -1099,7 +1099,7 @@ function reportBody(r,width){
  }
  if(ok(a.iterations)&&a.iterations<width)lines.push(`该窗口只有 ${a.iterations} 条迭代记录，缺失轮次未计入。`);
  values('结束原因',[['超时率',pct(a.timeout_rate)],['摔倒率',pct(a.fall_rate)],['出界率',pct(a.outside_rate)],['平均 |y|',unit(a.abs_y,' m',4)]]);
- counts('结束计数',[['超时','timeouts'],['摔倒','falls'],['出界','outside'],['数值重置','numeric_reset']]);
+ counts('结束计数',[['超时','timeouts'],['摔倒','falls'],['出界','outside'],['数值重置','numeric_reset'],['其中 EPA 溢出','epa_reset']]);
  counts('超时阶段',[['去程','timeout_out'],['等待','timeout_wait'],['回程','timeout_back'],['其中回家时','timeout_home'],['横向超限','timeout_cross']]);
  counts('出界分类',[['横向','exit_lateral'],['纵向','exit_longitudinal'],['航向','exit_heading'],['平台','exit_pad']]);
  counts('出界阶段',[['去程','exit_out'],['等待','exit_wait'],['回程','exit_back'],['其中回程横向','exit_lat_back']]);
