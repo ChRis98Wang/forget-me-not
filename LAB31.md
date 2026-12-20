@@ -17,13 +17,19 @@ cd forget-me-not-lab31
 nvidia-smi
 read -rp '输入确认分配且空闲的 GPU 编号或 UUID ' GPU
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="$GPU"
-./t1.sh lab smoke
+./t1.sh lab smoke bridge  # 玩具五点改用 ./t1.sh lab smoke toys
 ```
 
-`smoke` 自动先运行 `./t1.sh lab probe`，检查单卡、软件版本、Torch 反向传播和 Warp 互操作。随后在临时目录从头跑 4 环境 × 16 步 × 2 轮玩具速度任务。检查最后两行的 loss、numeric_reset、camera_frames 和 ppo_steps。首轮会触发编译。若只有图捕获失败，用 `./t1.sh lab smoke --no-lab-graph` 定位问题。该选项保留 GPU 求解器。默认 CUDA Graph 捕获 Newton 物理子步和接触统计，视觉与 PPO 仍用 Torch 执行。小批测试通过后再用独立目录做容量检查。
+短测和正式训练共用任务选择逻辑。`smoke bridge` 和 `smoke toys` 分别检查五点楼梯和五点玩具。速度版可用 `smoke stairs-velocity` 或 `smoke toys-velocity`。省略任务名时沿用玩具速度版。
+
+`smoke` 先运行 `./t1.sh lab probe` 检查单卡、软件版本、Torch 反向传播和 Warp 互操作，随后在独立临时目录从头跑 4 环境 × 16 步 × 2 轮。脚本核对引擎、地形、指令、V25 输入输出尺寸、累计样本、有限 loss、零数值重置、相机帧、PPO 更新和非空检查点。五点版还要有航点命中统计，玩具版要有碰撞统计。两轮内没有命中或碰撞是允许的。通过时输出 `PASS T1 Lab`、任务、指令和临时目录。此检查只验证训练通路，无法判定策略效果或 1024 环境显存是否足够。
+
+首轮会触发编译。若只有图捕获失败，可用 `./t1.sh lab smoke bridge --no-lab-graph` 定位问题，玩具换用 `toys`。该选项保留 GPU 求解器。默认 CUDA Graph 捕获 Newton 物理子步和接触统计，视觉与 PPO 仍用 Torch 执行。小批测试通过后再用独立目录做容量检查。
 
 ```bash
-./t1.sh lab toys-velocity --num-envs 128 --iterations 5 --fresh --out runs/lab31_check_128
+./t1.sh lab bridge --num-envs 128 --iterations 5 --fresh --out runs/lab31_check_bridge_128
+# 测玩具时改用下一条
+./t1.sh lab toys --num-envs 128 --iterations 5 --fresh --out runs/lab31_check_toys_128
 ```
 
 ## 正式训练

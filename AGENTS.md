@@ -4,7 +4,18 @@
 
 当前分支为 `isaaclab-3.1`。更新本分支时用 `git pull --ff-only origin isaaclab-3.1`。下方老分支的入口、目录和分卡表只用于原有 MJX 训练。Lab 训练按 [LAB31.md](LAB31.md) 选择任务和独立目录，先核对用户分配、当前占用及同名任务。不要复用 MJX 输出目录，不改系统驱动。
 
-执行 `./t1.sh lab doctor`。Linux x86_64 驱动低于 595.58.03 时仅允许在 580.65.06 及以上用 `install --experimental-580` 测试。将 CUDA_VISIBLE_DEVICES 限定到已分配的空闲 GPU 后，用 `./t1.sh lab smoke` 验证实际训练。预检失败时记录驱动版本、报错和任务参数。训练运行中只读查看指标。比较采样方案时，分别记录 lab_tof、vision_ramp、课程等级、成功率、触碰、吞吐和显存。
+执行 `./t1.sh lab doctor`。Linux x86_64 驱动低于 595.58.03 时仅允许在 580.65.06 及以上用 `install --experimental-580` 测试。将 CUDA_VISIBLE_DEVICES 限定到已分配的空闲 GPU 后，按下表分别验证目标任务。预检失败时记录驱动版本、报错和任务参数。训练运行中只读查看指标。比较采样方案时，分别记录 lab_tof、vision_ramp、课程等级、成功率、触碰、吞吐和显存。
+
+### 五点航点对照实验
+
+在独立的 Lab 检出目录中操作。以下分配供已获授权的启动任务使用。按 GPU UUID 核实物理卡号和占用，每个进程只暴露表中对应的一张卡。已有 MJX-Warp 任务继续运行，更新代码不会转换它们的引擎。
+
+| 物理 GPU | 五点任务 | 短测 | 首次正式训练 |
+| --- | --- | --- | --- |
+| 2 | 连续上下楼往返 | `./t1.sh lab smoke bridge` | `./t1.sh lab bridge --fresh --until 50000` |
+| 7 | 玩具往返 | `./t1.sh lab smoke toys` | `./t1.sh lab toys --fresh --until 50000` |
+
+每项先看对应的 `PASS T1 Lab` 和 `waypoint`，再确认正式规模的显存余量。两路默认各 1024 环境，使用 V25 增强扰动，输出分别为 `runs/t1_lab31_bridge`、`runs/t1_lab31_toys`。如短测用了 `--no-lab-graph`，正式命令也要带上。首次对照从随机权重开始，已有同配置 Lab 检查点时去掉 `--fresh` 续训。旧 MJX 权重只可用 `--init-from` 迁移到新目录。保留初始权重来源、课程等级、总样本数和视觉模式，区分玩具到达率与无碰撞往返成功率。
 
 ## 原有 MJX 训练
 

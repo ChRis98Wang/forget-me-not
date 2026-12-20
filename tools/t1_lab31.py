@@ -4,6 +4,8 @@ See https://isaac-sim.github.io/IsaacLab/release/3.1.0/source/isaaclab/installat
 and https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html
 """
 import argparse
+import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -152,6 +154,32 @@ def gpu_probe():
           f"MuJoCo Warp {version('mujoco-warp')}")
 
 
+def check_smoke(task, out):
+    """Validate the actual task and both updates before reporting a passing probe."""
+    cfg = json.loads((out / "config_0.json").read_text())
+    terrain = "bridge" if task in ("stairs-velocity", "bridge") else "toys"
+    mode = "velocity" if task.endswith("-velocity") else "waypoint"
+    env = cfg["env"]
+    if (cfg["engine"], env["terrain"], env["command_mode"], env["camera"], env["vision_dr"]) != (
+            "isaaclab", terrain, mode, "tof_v25", "v25"):
+        raise ValueError(f"Unexpected environment for {task} in {out}")
+    tof = cfg["tof_sampling"]
+    if tof["raw_shape"] != [190, 288] or tof["policy_shape"] != [42, 72]:
+        raise ValueError(f"Unexpected ToF dimensions in {out}")
+    rows = [json.loads(line) for line in (out / "metrics.jsonl").read_text().splitlines()]
+    checkpoint = out / "latest.pt"
+    if len(rows) != 2 or not checkpoint.is_file() or not checkpoint.stat().st_size:
+        raise ValueError(f"Incomplete two-update smoke run in {out}")
+    for i, row in enumerate(rows, 1):
+        if (row["iteration"] != i or row["total_samples"] != i * cfg["num_envs"] * cfg["steps"]
+                or not math.isfinite(row["loss"]) or row["numeric_reset"] != 0
+                or row["ppo_steps"] <= 0 or row["camera_frames"] <= 0
+                or (mode == "waypoint" and "waypoint_hits" not in row)
+                or (terrain == "toys" and "toy_events" not in row)):
+            raise ValueError(f"Failed {task} smoke metrics at update {i} in {out}")
+    print(f"PASS T1 Lab | {terrain} | {mode} | 2 updates | {out}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -160,7 +188,13 @@ def main():
     installer.add_argument("--experimental-580", action="store_true",
                            help="allow testing drivers 580.65.06 through versions below 595.58.03")
     commands.add_parser("probe", help="execute Torch and Warp on one selected GPU")
+    check = commands.add_parser("check-smoke", help="validate an isolated T1 smoke run")
+    check.add_argument("task", choices=("bridge", "toys", "stairs-velocity", "toys-velocity"))
+    check.add_argument("out", type=Path)
     args = parser.parse_args()
+    if args.command == "check-smoke":
+        check_smoke(args.task, args.out)
+        return
     mode = inspect_host()
     if args.command == "install":
         install(mode, args.experimental_580)
@@ -176,5 +210,5 @@ if __name__ == "__main__":
     else:
         try:
             main()
-        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as exc:
             sys.exit(f"T1 Lab 3.1: {exc}")
