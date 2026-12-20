@@ -143,7 +143,7 @@ class WarpEnv:
             else:
                 poses = jnp.where(reset_mask[:, None, None], current[:, None], poses)
             state = dict(state, camera_poses=poses)
-        obs = self.task.observe(data, state, visual)
+        obs = self.task.observe(data, state, visual, reset_mask=reset_mask)
         if params is not None:
             proprio, sample = domain.feedback(jnp, params, state["steps"], obs["proprio"], state["sensor"])
             if reset_mask is not None:
@@ -152,8 +152,6 @@ class WarpEnv:
                 proprio = proprio.at[:, :30].set(jnp.where(reset_mask[:, None], proprio[:, :30], state["delivered"]))
             state = dict(state, sensor=sample, delivered=proprio[:, :30])
             obs["proprio"] = proprio
-        if visual is not None and reset_mask is not None:
-            obs["depth"] = jnp.where(reset_mask[:, None, None], obs["depth"], state["image"])
         if self.task.waypoint:
             state = dict(state, wp_command=obs["command"])
             if self.task.adaptive_speed:

@@ -328,6 +328,7 @@ def main(argv=None):
         rows.append({"seed": seed, **result})
     report = {
         "controller": str(args.checkpoint) if args.checkpoint else "reference",
+        "tof_sampling": depth.sampling_info(config["camera"]),
         "env": config, "domain_randomization": domain.describe(config["dr_preset"]),
         "vision_randomization": vision_dr.describe(config["vision_dr"]),
         **options, "summary": summarize(rows), "episodes": rows,

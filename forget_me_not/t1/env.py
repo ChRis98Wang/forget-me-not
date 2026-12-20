@@ -237,12 +237,13 @@ class T1Env:
                 if self.visual.preset == "v25":
                     roll, camera_yaw = self.visual_state["roll"][0], self.visual_state["yaw"][0]
                 capture = self._poses[int(self.visual_state["latency"][0])]
+            raw_v25 = self.visual is not None and self.visual.preset == "v25"
             frame = depth.render(self.model, d, mount=mount, pitch_deg=pitch, pose=capture,
-                                 camera=self.camera, roll_deg=roll, yaw_deg=camera_yaw)
+                                 camera=self.camera, roll_deg=roll, yaw_deg=camera_yaw, raw=raw_v25)
             if self.visual is not None:
                 previous = self._depth if self.steps else frame
                 frame = vision.corrupt(np, self.visual_state, np.array([self.steps], np.int32),
-                                       frame[None], previous[None])[0]
+                                       frame[None], None if raw_v25 else previous[None])[0]
             self._depth = frame
         proprio = gait.proprio(d.qvel[3:6], -r[2], d.qpos[self._q], d.qvel[self._qd], self.prev, self.state)
         if self.dr is not None:

@@ -236,8 +236,8 @@ def configure(args, ckpt, server):
     env.update(command_mode=args.command_mode, dr_preset=args.dr_preset, vision_dr=args.vision_dr)
     if args.stable:
         env["stable"] = True
-    if server and not ckpt:
-        env["camera"] = "tof_main"
+    if not ckpt:
+        env["camera"] = "tof_v25"
     previous = env.get("camera", "legacy")
     depth.apply_camera_args(env, args)
     if args.resume and previous != env["camera"] and "tof_v25" in (previous, env["camera"]):
@@ -377,9 +377,11 @@ def run(args, server=False):
     vision_steps = env.get("vision_steps", 0)
     del ckpt
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
+    training["tof_sampling"] = depth.sampling_info(env["camera"])
     randomization = dict(domain_randomization=domain.describe(args.dr_preset),
                          vision_randomization=vision_dr.describe(args.vision_dr))
-    cfg = dict(vars(args), env=env, start=start, end=end, torch=str(torch.__version__), **randomization,
+    cfg = dict(vars(args), env=env, start=start, end=end, tof_sampling=training["tof_sampling"],
+               torch=str(torch.__version__), **randomization,
                runtime=launch_metadata(args.device, torch.cuda),
                course=course.state() if course else None)
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)

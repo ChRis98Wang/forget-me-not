@@ -13,9 +13,9 @@ import math
 
 import numpy as np
 
+from .tof_reduce import FAR, NEAR, POLICY_SHAPE, RAW_SHAPE, RESIZE, reduce_depth
 
-HEIGHT, WIDTH = 42, 72
-NEAR, FAR = 0.25, 6.0
+HEIGHT, WIDTH = POLICY_SHAPE
 MOUNT = (0.2306492334, 0.0009002243, 0.0833819215)
 PITCH_DEG = 25.0
 _FRONT = ((.286, 0., -.014), 7.5)
@@ -26,21 +26,19 @@ CAMERAS = {
 }
 _X = math.tan(math.radians(87 / 2))
 _Y = math.tan(math.radians(58 / 2))
-_U, _V = np.meshgrid(
-    ((np.arange(WIDTH) + 0.5) * (2 / WIDTH) - 1) * _X,
-    ((np.arange(HEIGHT) + 0.5) * (2 / HEIGHT) - 1) * _Y,
-)
-V25_HEIGHT, V25_WIDTH = 190, 288
+V25_HEIGHT, V25_WIDTH = RAW_SHAPE
 V25_HFOV, V25_VFOV = 112., 82.
-# Nearest raw pixel at each output pixel centre. On a tie choose the higher
-# index. These samples define both the hardware crop and the simulated rays.
+# Representative raw coordinates for already reduced input diagnostics only.
 V25_ROWS = ((np.arange(HEIGHT) + .5) * V25_HEIGHT / HEIGHT).astype(np.intp)
 V25_COLS = ((np.arange(WIDTH) + .5) * V25_WIDTH / WIDTH).astype(np.intp)
-_V25_U, _V25_V = np.meshgrid(
-    ((V25_COLS + .5) * (2 / V25_WIDTH) - 1) * math.tan(math.radians(V25_HFOV / 2)),
-    ((V25_ROWS + .5) * (2 / V25_HEIGHT) - 1) * math.tan(math.radians(V25_VFOV / 2)),
-)
 _TERRAIN = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8)
+
+
+def sampling_info(camera):
+    """Log the deterministic sensor contract separately from the noise preset."""
+    fov = [V25_HFOV, V25_VFOV] if camera == "tof_v25" else [87., 58.]
+    return dict(resize=RESIZE, raw_shape=list(RAW_SHAPE), policy_shape=list(POLICY_SHAPE),
+                optical_z_m=[NEAR, FAR], invalid_m=FAR, fixed_fov_deg=fov)
 
 
 def camera_pose(camera="legacy", mount=None, pitch_deg=None):
@@ -86,8 +84,9 @@ def apply_camera_args(config, args):
 
 
 def _depth(z):
-    # A missing observation is never encoded as a very close obstacle.
-    return np.clip(np.where(np.isfinite(z) & (z > 0), z, FAR), NEAR, FAR).astype(np.float32)
+    # Mask invalid raw returns before any simulated noise or spatial processing.
+    z = np.asarray(z, dtype=np.float32)
+    return np.where((z >= NEAR) & (z < FAR), z, FAR)
 
 
 def rotation(xp, roll_deg, pitch_deg, yaw_deg):
@@ -104,11 +103,16 @@ def rotation(xp, roll_deg, pitch_deg, yaw_deg):
 
 
 @lru_cache(maxsize=16)
-def _rays(pitch_deg, camera="legacy"):
+def _rays(pitch_deg, camera="legacy", raw=False):
     # Camera (right, down, forward) -> BASELINK (forward, left, up).
     if camera not in CAMERAS:
         raise ValueError(f"Unknown camera {camera!r}")
-    u, v = (_V25_U, _V25_V) if camera == "tof_v25" else (_U, _V)
+    h, w = RAW_SHAPE if raw else POLICY_SHAPE
+    fov = sampling_info(camera)["fixed_fov_deg"]
+    u, v = np.meshgrid(
+        ((np.arange(w) + .5) * (2 / w) - 1) * math.tan(math.radians(fov[0] / 2)),
+        ((np.arange(h) + .5) * (2 / h) - 1) * math.tan(math.radians(fov[1] / 2)),
+    )
     a = math.radians(pitch_deg)
     c, s = math.cos(a), math.sin(a)
     rays = np.stack((c - s * v, -u, -s - c * v), axis=-1).reshape(-1, 3)
@@ -116,13 +120,17 @@ def _rays(pitch_deg, camera="legacy"):
     return rays / lengths[:, None], lengths
 
 
-def render(model, data, *, pitch_deg=None, mount=None, pose=None, camera="legacy", roll_deg=0., yaw_deg=0.):
+def render(model, data, *, pitch_deg=None, mount=None, pose=None, camera="legacy", roll_deg=0., yaw_deg=0.,
+           raw=False, reflectance=None):
     """Raycast visible terrain after mj_forward; robot geoms belong to group 1.
 
     The first surface hit in group 0 occludes all surfaces behind it. Keep
     the full BASELINK rotation, including pitch and roll at exposure time.
     For delayed captures on static terrain, pose is the historical BASELINK
-    (position, rotation matrix) in world coordinates.
+    (position, rotation matrix) in world coordinates. Always cast the complete
+    sensor grid. raw=True defers reduction so DR can operate on raw pixels.
+    Supplying per-geom reflectance in raw mode also returns right/down/forward unit
+    normals (3,H,W) and the hit material proxy (H,W), for simulation only.
     """
     import mujoco  # Keep preprocessing and online inference independent of the simulator.
 
@@ -134,57 +142,75 @@ def render(model, data, *, pitch_deg=None, mount=None, pose=None, camera="legacy
         pitch_deg = pitch_default if pitch_deg is None else pitch_deg
     if not all(map(math.isfinite, (roll_deg, pitch_deg, yaw_deg))):
         raise ValueError("Expected finite camera angles in degrees")
+    if reflectance is not None and not raw:
+        raise ValueError("Per-pixel reflectance requires raw=True")
     base = data.body("BASELINK")
     xyz, body = (base.xpos, base.xmat.reshape(3, 3)) if pose is None else pose
     origin = xyz + body @ mount
-    if roll_deg or yaw_deg:
-        directions, lengths = _rays(0., camera)
+    if roll_deg or yaw_deg or reflectance is not None:
+        directions, lengths = _rays(0., camera, raw=True)
         body = body @ rotation(np, roll_deg, pitch_deg, yaw_deg)
     else:
-        directions, lengths = _rays(pitch_deg, camera)
+        directions, lengths = _rays(pitch_deg, camera, raw=True)
     n = len(directions)
     distance = np.empty(n)
+    geom = np.empty(n, dtype=np.int32)
+    normal = np.zeros(3*n) if reflectance is not None else None
     mujoco.mj_multiRay(
         model, data, origin, (directions @ body.T).ravel(), _TERRAIN, 1, base.id,
-        np.empty(n, dtype=np.int32), distance, None, n, FAR * lengths.max(),
+        geom, distance, normal, n, FAR * lengths.max(),
     )
-    return _depth((distance / lengths).reshape(HEIGHT, WIDTH))
+    z = _depth((distance / lengths).reshape(RAW_SHAPE))
+    if normal is None:
+        return z if raw else reduce_depth(np, z)
+    # body includes the optical rotation but still uses forward/left/up axes.
+    local = normal.reshape(n, 3) @ body
+    optical = np.stack((-local[:, 1], -local[:, 2], local[:, 0])).astype(np.float32)
+    valid = (geom >= 0) & (z.ravel() < FAR)
+    optical[:, ~valid] = 0.
+    signal = np.where(valid, reflectance[geom], 0.)
+    return z, optical.reshape(3, *RAW_SHAPE), signal.reshape(RAW_SHAPE)
 
 
 def preprocess_tof(raw, *, scale=1.0, radial=False, intrinsics=None, camera="legacy"):
-    """Sample a rectified H×W depth frame at the same rays used by render().
+    """Reduce a rectified optical-Z frame to the policy grid, without adding DR.
 
-    tof_v25 takes a (190, 288) optical Z frame in metres at 112°×82°.
-    For legacy and tof_main, use scale=0.001 for millimetres.
-    Pass raw (fx, fy, cx, cy) in pixel-centre coordinates when calibrated.
-    If omitted, assume the full nominal FOV and centred principal point.
-    Set radial=True for Euclidean range instead of axial depth. Non-positive,
-    non-finite or out-of-frame returns become FAR. Clip positive returns to
-    [NEAR, FAR]. Replace device-specific invalid sentinels with zero first.
+    V25 requires a fixed 112°×82° sensor, 190 rows by 288 columns, in metres.
+    Legacy cameras additionally support millimetres (scale=.001), radial range
+    and calibrated input (fx, fy, cx, cy in pixel-centre coordinates). Reproject
+    these to a full nominal sensor grid first. Map device error codes to 0.
     """
     raw = np.asarray(raw)
     if camera not in CAMERAS:
         raise ValueError(f"Unknown camera {camera!r}")
     if camera == "tof_v25":
-        if raw.shape != (V25_HEIGHT, V25_WIDTH) or scale != 1.0 or radial or intrinsics is not None:
+        if raw.shape != RAW_SHAPE or scale != 1.0 or radial or intrinsics is not None:
             raise ValueError("tof_v25 requires (190, 288) optical Z in metres with fixed intrinsics")
-        return _depth(raw[V25_ROWS[:, None], V25_COLS])
+        return reduce_depth(np, raw)
     if raw.ndim != 2 or not raw.size:
         raise ValueError("Expected a non-empty H×W depth frame")
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("Expected positive metres per depth unit")
+    if intrinsics is None and not radial:
+        if raw.shape == RAW_SHAPE:
+            return reduce_depth(np, raw if scale == 1. else raw.astype(np.float64) * scale)
+        if raw.shape == POLICY_SHAPE:
+            # Legacy callers can supply an already reduced depth map.
+            z = raw.astype(np.float32) * scale
+            return np.where(np.isfinite(z) & (z > 0), z.clip(NEAR, FAR), FAR)
     h, w = raw.shape
     if intrinsics is None:
         intrinsics = (w / (2 * _X), h / (2 * _Y), (w - 1) / 2, (h - 1) / 2)
     fx, fy, cx, cy = intrinsics
     if not np.isfinite(intrinsics).all() or min(fx, fy) <= 0:
         raise ValueError("Expected finite camera intrinsics and positive focal lengths")
-    # Nearest-neighbour sampling avoids blending the lip of a stone with the pit.
-    u = np.floor(fx * _U + cx + 0.5).astype(np.intp)
-    v = np.floor(fy * _V + cy + 0.5).astype(np.intp)
+    rays, lengths = _rays(0., camera, raw=True)
+    xy = -(rays[:, 1:] * lengths[:, None])
+    u = np.floor(fx * xy[:, 0] + cx + .5).astype(np.intp)
+    v = np.floor(fy * xy[:, 1] + cy + .5).astype(np.intp)
     valid = (u >= 0) & (u < w) & (v >= 0) & (v < h)
-    z = np.zeros_like(_U)
+    z = np.zeros(len(u))
     z[valid] = raw[v[valid], u[valid]].astype(np.float64) * scale
     if radial:
         z /= np.sqrt(1 + ((u - cx) / fx) ** 2 + ((v - cy) / fy) ** 2)
-    return _depth(z)
+    return reduce_depth(np, z.reshape(RAW_SHAPE))
