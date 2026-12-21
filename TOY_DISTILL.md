@@ -10,7 +10,7 @@
 git clone -b experiment/isaaclab-3.1-toy-distill https://github.com/ChRis98Wang/forget-me-not.git fmn-distill
 git clone -b experiment/isaaclab-3.1-cat-c-dr https://github.com/ChRis98Wang/toy.git toy-cat-lab
 export TOY_ROOT="$PWD/toy-cat-lab"
-git -C "$TOY_ROOT" checkout --detach 21ff739725e33038ae4e4b3ed364b51370f50de3
+git -C "$TOY_ROOT" checkout --detach d3f4b63a37921a6188216f80ac68be7498426eab
 cd fmn-distill
 # 新检出缺少 XML 时，放入教师使用的资产。现有文件保留。
 cp -n /path/to/teacher/assets/t1.xml "$TOY_ROOT/assets/t1.xml"
@@ -37,12 +37,22 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 
 `evaluation.json` 记录各场景及总计。排序优先减少首回合数值故障，然后依次比较无碰到达、轻碰达标、到达、平均事件次数、平均峰值力。轻碰达标要求到达、事件 ≤ 2 次、峰力 ≤ 60 N，包含零碰到达。故障和样本量需要单独检查。保留所选快照及 SHA-256，别把训练器持续改写的 latest.pt 当作固定教师。
 
+## 学生从 L0 开始
+
+**正式蒸馏请省略 `--toys`。** 即便冻结教师来自 64 玩具，学生也从 4 玩具开始。保留 `--toys N` 可做固定难度实验，旧固定难度存档恢复时维持原设置。教师和学生的独立评估仍默认固定为 64 个玩具。
+
+* L0 到 L10 依次为 4、6、8、12、16、20、24、32、48、64、96 个玩具。
+* 每个窗口至少 2048 个完整的学生独立回合，同级跨图累计。教师控制的回合用于训练，不计入升档。到达率 ≥80%、轻碰达标率 ≥65% 且学生回合没有数值故障时通过一窗。两项都以全部学生独立回合为分母。未通过时保留难度，清空连续达标数。连续通过两窗后升一级并重建场景与视觉记忆。满级通过记为 `complete`，继续训练至指定轮次。
+* 升级后下一轮新回合的教师接管概率下限为 25%，在 50 轮内线性回落到 0，与原全局退火概率取较大值。每回合保持同一控制方。教师始终为学生实际经历的状态提供角度标签。
+* 24 玩具以上（含 24）的难度可以选用 `--teacher-reference runs/teacher_selection/evaluation.json`，多个难度分别传入。只使用同一教师文件在对应玩具数、deploy、无数值故障评估中的到达率和轻碰率，分别与默认门槛取较小值。优先用多个留出布局和充分的样本。没有报告就保持默认值。报告随课程状态保存，恢复时可以为尚未开始的难度补充。不要用不同难度的训练窗口代替评估。
+* 日志中 `level`、`toys` 是采样时的难度，`next_level`、`next_toys` 是下一轮难度。`course_decision` 显示窗口决策。用 `window_episodes`、`window_goal_rate`、`window_gentle_rate`、`window_faults`、`course_goal_min`、`course_gentle_min` 和 `course_streak` 看样本量、表现、门槛和连续达标数。窗口结算时会另存一次最新进度。
+
 ## 训练与独立验证
 
 ```bash
 export TEACHER="$C_TEACHER"  # 可换为上一步选出的冻结存档
 ./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --teacher "$TEACHER" \
-  --num-envs 256 --steps 32 --batch-envs 32 --toys 64 --until 5000 \
+  --num-envs 256 --steps 32 --batch-envs 32 --until 50000 \
   --out runs/cat_student
 ```
 
@@ -50,11 +60,11 @@ export TEACHER="$C_TEACHER"  # 可换为上一步选出的冻结存档
 
 - `dr_resolved.json` 记录首个场景的物理参数读回、相机随机域和资产指纹。
 - `metrics.jsonl` 和 TensorBoard 记录角度 MAE/RMSE、里程计损失、实际教师控制比例。角度误差涵盖所有有效带标签状态。`student_only` 只计学生独立完成的回合，分母为零时不显示成功率。
-- `latest.pt` 含学生和优化器。`student.pt` 供独立推理。两者均无教师网络参数。重新启动会重建当前地图的仿真状态和记忆，保留轮次、优化器和接管进度。续训沿用同一配置、XML 和教师文件。
+- `latest.pt` 含学生和优化器。`student.pt` 供独立推理。两者均无教师网络参数。重新启动会重建当前地图的仿真状态和记忆，保留轮次、优化器、课程等级、未结算样本、连续达标数、换图和接管进度。续训沿用同一配置、XML 和教师文件。
 
 ```bash
 ./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --teacher "$TEACHER" \
-  --resume runs/cat_student/latest.pt --until 10000
+  --resume runs/cat_student/latest.pt --until 50000
 ./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --eval-student runs/cat_student/student.pt \
   --seed 980001 --layouts 3 --toys 64 --num-envs 256 --out runs/student_holdout
 ./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --eval-teacher --teacher "$TEACHER" \

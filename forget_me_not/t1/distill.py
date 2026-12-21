@@ -1,5 +1,6 @@
 """Register the single-traverse Toy teacher/student experiment on the T1 Lab CLI."""
 import argparse
+from dataclasses import asdict
 import gc
 import hashlib
 import importlib
@@ -30,7 +31,9 @@ def options(argv=None):
     parser.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
     parser.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--toys", type=int, default=64)
+    parser.add_argument("--toys", type=int, help="Fixed toy count. Omit to train from 4 to 96 or evaluate at 64.")
+    parser.add_argument("--teacher-reference", type=Path, action="append", default=[],
+                        help="Optional --eval-teacher evaluation.json to cap thresholds at 24+ toys. Repeat per level.")
     parser.add_argument("--layouts", type=int, default=3, help="Holdout layouts per evaluation")
     parser.add_argument("--layout-iters", type=int, default=100, help="Training updates per map")
     parser.add_argument("--num-envs", type=int)
@@ -44,6 +47,11 @@ def options(argv=None):
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
     args.eval = args.eval_teacher or args.eval_student is not None
+    args.curriculum = args.toys is None and not args.eval
+    if args.teacher_reference and not args.curriculum:
+        parser.error("--teacher-reference requires curriculum training without --toys")
+    if args.toys is None:
+        args.toys = 4 if args.curriculum else 64
     if args.eval_student:
         if args.teacher:
             parser.error("--eval-student takes no --teacher")
@@ -192,6 +200,7 @@ def evaluate(args):
 def train(args, root):
     import torch
     from .distill_env import scene
+    from .distill_course import Course
     from .distill_loss import update_student
     from .distill_policy import FORMAT, JointStudent
     from .distill_rollout import Stream
@@ -205,31 +214,51 @@ def train(args, root):
                   teacher_iteration=teacher.iteration, robot_sha256=digest(root / "assets/t1.xml"))
     model = optimizer = writer = env = stream = None
     start = 0
+    course = Course() if args.curriculum else None
+    if course:
+        config["curriculum"] = "student_v1"
+        config["toys"] = course.toys
     if args.resume:
         model, ck = read_student(args.resume)
-        if config != ck.get("config"):
+        saved = ck.get("config", {})
+        if course and "curriculum" not in saved:
+            # Pre-curriculum and explicit --toys checkpoints stay fixed.
+            course = None
+            config.pop("curriculum")
+            args.toys = config["toys"] = saved["toys"]
+        if config != saved:
             raise ValueError("Teacher, robot, schedule or training configuration changed. Use a new directory")
         start = ck["iteration"]
+        if course:
+            course = Course(**ck["course"])
+            if course.layout_steps >= args.layout_iters or course.promoted_at > start:
+                raise ValueError("Invalid saved course timing")
         if start >= args.until:
             raise ValueError("Set --until above the saved iteration")
         model.to(args.device)
         optimizer = make_optimizer(model, args.lr)
         optimizer.load_state_dict(ck.pop("optimizer"))
+    if args.teacher_reference and not course:
+        raise ValueError("Teacher references require a curriculum checkpoint")
+    for path in args.teacher_reference:
+        course.add_reference(path, teacher.sha256)
     if args.tensorboard:
         from torch.utils.tensorboard import SummaryWriter
         writer = SummaryWriter(str(args.out), purge_step=start + 1 if start else None)
-    print(json.dumps(dict(out=str(args.out), **config)), flush=True)
+    print(json.dumps(dict(out=str(args.out), **config, course=asdict(course) if course else None)), flush=True)
     try:
         for iteration in range(start + 1, args.until + 1):
-            layout = (iteration - 1) // args.layout_iters
+            layout = course.layout if course else (iteration - 1) // args.layout_iters
+            toys = course.toys if course else args.toys
             seed = args.seed + layout
-            if stream is None or (iteration - 1) % args.layout_iters == 0:
+            new_map = course.layout_steps == 0 if course else (iteration - 1) % args.layout_iters == 0
+            if stream is None or new_map:
                 if env is not None:
                     stream = None
                     _close(env)
                     env = None
                 torch.manual_seed(seed)
-                env = scene(args, seed, args.toys, teacher)
+                env = scene(args, seed, toys, teacher)
                 if model is None:
                     model = JointStudent(args.profile, env.legs.lo, env.legs.hi).to(args.device)
                     optimizer = make_optimizer(model, args.lr)
@@ -238,6 +267,8 @@ def train(args, root):
 
             env.begin_rollout(iteration)
             beta = probability(args, iteration)
+            if course:
+                beta = max(beta, course.teacher_floor(iteration))
             model.eval()
             before = env.sim.replays
             t0 = time.perf_counter()
@@ -253,7 +284,9 @@ def train(args, root):
                 torch.cuda.current_stream().synchronize()
             t2 = time.perf_counter()
             fraction = scores.pop("teacher_fraction")
-            record = dict(iteration=iteration, seed=seed, toys=args.toys, teacher_probability=beta,
+            window = course.advance(scores, iteration, args.layout_iters) if course else {}
+            record = dict(iteration=iteration, seed=seed, toys=toys, teacher_probability=beta,
+                          **window,
                           student_only=scores, teacher_fraction=fraction,
                           physics_graph_replays=env.sim.replays, physics_replays_this_iter=env.sim.replays - before,
                           sample_s=round(t1 - t0, 5), update_s=round(t2 - t1, 5),
@@ -269,10 +302,14 @@ def train(args, root):
                     for name, value in entries.items():
                         if isinstance(value, (int, float)):
                             writer.add_scalar(f"{group}/{name}", value, iteration)
-            if iteration == args.until or iteration % args.save_every == 0 or iteration == 1:
+            decided = course and window["course_decision"] != "collect"
+            if decided or iteration == args.until or iteration % args.save_every == 0 or iteration == 1:
                 payload = dict(format=FORMAT, profile=args.profile, frequency=teacher.frequency, iteration=iteration,
                                config=config, student=model.state_dict())
-                save(args.out / "latest.pt", dict(**payload, optimizer=optimizer.state_dict()))
+                resume = dict(**payload, optimizer=optimizer.state_dict())
+                if course:
+                    resume["course"] = asdict(course)
+                save(args.out / "latest.pt", resume)
                 save(args.out / "student.pt", payload)
         if args.smoke:
             from .distill_policy import JointController

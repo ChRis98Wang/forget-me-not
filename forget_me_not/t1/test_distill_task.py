@@ -19,9 +19,13 @@ class CliTest(unittest.TestCase):
             self.assertIn("--eval-student", result)
         args = options(["--toy-root", ".", "--teacher", "frozen.pt"])
         self.assertEqual([probability(args, i) for i in (1, 250, 875, 1500, 2000)], [1., 1., .5, 0., 0.])
-        self.assertEqual((args.toys, args.vision_dr), (64, "v25"))
+        self.assertEqual((args.toys, args.vision_dr), (4, "v25"))
+        self.assertTrue(args.curriculum)
+        fixed = options(["--toy-root", ".", "--teacher", "frozen.pt", "--toys", "64"])
+        self.assertEqual((fixed.toys, fixed.curriculum), (64, False))
         test = options(["--toy-root", ".", "--eval-student", "student.pt"])
         self.assertFalse(test.teacher)
+        self.assertEqual((test.toys, test.curriculum), (64, False))
         self.assertNotEqual(test.seed, args.seed)
 
 

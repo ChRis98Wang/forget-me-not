@@ -1,0 +1,111 @@
+"""Progression for the single-traverse Cat student, independent of teacher level."""
+from dataclasses import dataclass, field
+import json
+
+from .challenges import COUNTS
+
+
+WINDOW = 2048
+GOAL_PERCENT = 80
+GENTLE_PERCENT = 65
+STREAK = 2
+BOOST_ITERS = 50
+
+
+@dataclass
+class Course:
+    level: int = 0
+    episodes: int = 0
+    goals: int = 0
+    gentle_goals: int = 0
+    faults: int = 0
+    streak: int = 0
+    layout: int = 0
+    layout_steps: int = 0
+    promoted_at: int = 0
+    references: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not (0 <= self.level < len(COUNTS) and 0 <= self.streak < STREAK
+                and 0 <= self.gentle_goals <= self.goals <= self.episodes < WINDOW
+                and 0 <= self.faults <= self.episodes
+                and min(self.layout, self.layout_steps, self.promoted_at) >= 0):
+            raise ValueError("Invalid saved student curriculum")
+
+    @property
+    def toys(self):
+        return COUNTS[self.level]
+
+    def add_reference(self, path, teacher_sha):
+        """Cap hard-level targets only with an explicit, matched teacher evaluation."""
+        report = json.loads(path.read_text())
+        toys = report.get("toys")
+        if (report.get("task") != "toys-distill" or report.get("mode") != "teacher"
+                or report.get("dr") != "deploy" or toys not in COUNTS or toys < 24):
+            raise ValueError("Expected a deploy teacher evaluation at a course level of 24+ toys")
+        matches = [r["summary"] for r in report["results"] if r["sha256"] == teacher_sha]
+        if len(matches) != 1:
+            raise ValueError("Evaluation must contain the frozen teacher exactly once")
+        result = matches[0]
+        n, g, q = result["episodes"], result["goals"], result["gentle_goals"]
+        if result["faults"] or not 0 < q <= g <= n:
+            raise ValueError("Teacher evaluation needs valid, fault-free episodes and gentle goals")
+        if toys in self.references and self.references[toys] == (n, g, q):
+            return
+        if toys < self.toys or (toys == self.toys and (self.episodes or self.streak)):
+            raise ValueError("Cannot change thresholds for an earlier or active course window")
+        self.references[toys] = (n, g, q)
+
+    def thresholds(self):
+        if self.toys in self.references:
+            n, g, q = self.references[self.toys]
+            return min(GOAL_PERCENT / 100, g / n), min(GENTLE_PERCENT / 100, q / n)
+        return GOAL_PERCENT / 100, GENTLE_PERCENT / 100
+
+    def observe(self, scores):
+        """Only student-controlled completions vote, across maps at this level."""
+        self.episodes += scores["episodes"]
+        self.goals += scores["goals"]
+        self.gentle_goals += scores["gentle_goals"]
+        self.faults += scores["faults"]
+        if self.episodes < WINDOW:
+            return "collect"
+        goal, gentle = self.thresholds()
+        passed = (not self.faults and self.goals / self.episodes >= goal
+                  and self.gentle_goals / self.episodes >= gentle)
+        self.episodes = self.goals = self.gentle_goals = self.faults = 0
+        self.streak = self.streak + 1 if passed else 0
+        if self.streak < STREAK:
+            return "pass" if passed else "hold"
+        self.streak = 0
+        if self.level == len(COUNTS) - 1:
+            return "complete"
+        self.level += 1
+        return "promote"
+
+    def teacher_floor(self, iteration):
+        if not self.promoted_at:
+            return 0.
+        age = iteration - self.promoted_at - 1
+        return .25 * max(0., 1. - age / BOOST_ITERS)
+
+    def advance(self, scores, iteration, layout_iters):
+        # Log the window that actually produced this decision, even if observe
+        # clears it. The checkpoint always describes the next rollout.
+        level = self.level
+        goal_min, gentle_min = self.thresholds()
+        n = self.episodes + scores["episodes"]
+        goals = self.goals + scores["goals"]
+        gentle = self.gentle_goals + scores["gentle_goals"]
+        faults = self.faults + scores["faults"]
+        decision = self.observe(scores)
+        if decision == "promote":
+            self.promoted_at = iteration
+        self.layout_steps += 1
+        if decision == "promote" or self.layout_steps >= layout_iters:
+            self.layout += 1
+            self.layout_steps = 0
+        return dict(level=level, next_toys=self.toys, next_level=self.level, course_decision=decision,
+                    course_goal_min=goal_min, course_gentle_min=gentle_min,
+                    course_streak=self.streak, window_episodes=n, window_goal_rate=goals / n if n else None,
+                    window_gentle_rate=gentle / n if n else None, window_faults=faults)
