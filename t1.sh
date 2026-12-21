@@ -15,8 +15,8 @@ if [[ "$command" == lab ]]; then
         task=toys-velocity  # Preserve the original no-argument probe.
         if [[ $# -gt 0 && "$1" != -* ]]; then
             case "$1" in
-                bridge|toys|toys-velocity|stairs-velocity) task="$1"; shift ;;
-                *) echo "Expected smoke bridge, toys, stairs-velocity or toys-velocity" >&2; exit 2 ;;
+                bridge|toys|toys-distill|toys-velocity|stairs-velocity) task="$1"; shift ;;
+                *) echo "Expected smoke bridge, toys, toys-distill, stairs-velocity or toys-velocity" >&2; exit 2 ;;
             esac
         fi
     fi
@@ -26,12 +26,22 @@ if [[ "$command" == lab ]]; then
             python="$root/.venv-t1-lab31/bin/python"
             if [[ ! -x "$python" ]]; then echo "Run ./t1.sh lab install first" >&2; exit 2; fi
             exec "$python" -I "$root/tools/t1_tof_bench.py" "$@" ;;
+        toys-distill)
+            if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+                exec python3 -I "$root/forget_me_not/t1/distill.py" --help
+            fi
+            export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
+            python3 -I "$root/tools/t1_lab31.py" probe
+            export PYTHONPATH="$root" OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
+            if (( smoke )); then set -- "$@" --smoke; fi
+            exec "$root/.venv-t1-lab31/bin/python" -m forget_me_not.t1.distill "$@" --device cuda:0 ;;
         toys-velocity) course=(--challenge toys --direct-velocity) ;;
         stairs-velocity) course=(--challenge bridge --direct-velocity) ;;
         toys|bridge) course=(--challenge "$task" --waypoint) ;;
         stones) course=() ;;
         *)
-            echo "Usage: $0 lab {doctor|install [--experimental-580]|probe|bench|smoke [bridge|toys]|stairs-velocity|toys-velocity|bridge|toys|stones} [options]"
+            echo "Usage: $0 lab {doctor|install [--experimental-580]|probe|bench|smoke [bridge|toys|toys-distill]|toys-distill|stairs-velocity|toys-velocity|bridge|toys|stones} [options]"
+            echo "Direct joint student and teacher comparison: see TOY_DISTILL.md"
             case "$task" in help|-h|--help) exit 0 ;; *) exit 2 ;; esac ;;
     esac
     export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"

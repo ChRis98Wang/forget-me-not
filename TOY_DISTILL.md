@@ -1,0 +1,89 @@
+# T1 · Toy 关节角蒸馏
+
+在 Forget-Me-Not 分支 `experiment/isaaclab-3.1-toy-distill` 使用 `./t1.sh lab toys-distill`。训练沿用 Toy 的单程扇形航点、地面、玩具碰撞和重置规则。与旧的 `lab toys` 五点往返独立，起点、终点和成功率不可混用。此任务不更新 TGI 或 PPO。学生的输出是 12 个关节目标角，部署时只需学生权重和传感器输入。
+
+## 安装与验收
+
+在新目录检出以下两个仓库。已有 Toy Lab C 检出时可直接设置 `TOY_ROOT`。使用训练 C 时的 T1 模型和可信的已保存教师快照。不要在训练中的目录内切换分支。
+
+```bash
+git clone -b experiment/isaaclab-3.1-toy-distill https://github.com/ChRis98Wang/forget-me-not.git fmn-distill
+git clone -b experiment/isaaclab-3.1-cat-c-dr https://github.com/ChRis98Wang/toy.git toy-cat-lab
+export TOY_ROOT="$PWD/toy-cat-lab"
+git -C "$TOY_ROOT" checkout --detach 21ff739725e33038ae4e4b3ed364b51370f50de3
+cd fmn-distill
+# 新检出缺少 XML 时，放入教师使用的资产。现有文件保留。
+cp -n /path/to/teacher/assets/t1.xml "$TOY_ROOT/assets/t1.xml"
+export C_TEACHER=/path/to/frozen-C.pt
+export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
+./t1.sh lab doctor
+./t1.sh lab install
+./t1.sh lab smoke toys-distill --toy-root "$TOY_ROOT" --teacher "$C_TEACHER"
+```
+
+按 [Lab 环境说明](LAB31.md) 处理 580 驱动的实验安装。训练在 FMN 的独立环境中运行，Toy 提供源代码和资产。物理图默认开启，先核对 `PASS T1 Lab toys-distill`、`physics_replays_this_iter`、`valid_samples` 和 `numeric_reset`。短测为 4 个环境的两轮更新，包含换场、教师控制、学生控制、存档和加载，每轮 12 个控制步。不会覆盖正式训练目录。小规模短测不代表大批量显存验收。
+
+## 先选教师
+
+支持完成 WM/FPM 预热且 FPM 已工作的 Waypoint Cat 快照。要求 `world_ik_v1`、`cat-smooth`、9×9、扇形航点、deploy、0.5 N 触碰后继续。只加载并冻结 Policy 和 FPM，保留原始教师的选点、IK 和动作修正。C 是候选。A、B 或其他同接口 Cat 存档也可比较。严格首碰终止的 Trot、直接关节动作分支和预热权重会被拒绝。
+
+```bash
+./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --eval-teacher \
+  --teacher "$C_TEACHER" --teacher /path/to/frozen-A.pt \
+  --seed 890001 --layouts 3 --num-envs 256 --toys 64 --out runs/teacher_selection
+```
+
+只有一份权重时删去第二个 `--teacher`。每个种子、每个环境只记第一条完整轨迹，最长 900 步，超时算失败。默认三个布局共 768 个回合。教师和学生使用相同的初始相位采样和静态站姿延迟队列。与原 TGI 训练的相位参考初始化略有差别。多份存档在相同场景种子和随机域设置下评测，轨迹分叉后噪声序列不保证逐点相同。
+
+`evaluation.json` 记录各场景及总计。排序优先减少首回合数值故障，然后依次比较无碰到达、轻碰达标、到达、平均事件次数、平均峰值力。轻碰达标要求到达、事件 ≤ 2 次、峰力 ≤ 60 N，包含零碰到达。故障和样本量需要单独检查。保留所选快照及 SHA-256，别把训练器持续改写的 latest.pt 当作固定教师。
+
+## 训练与独立验证
+
+```bash
+export TEACHER="$C_TEACHER"  # 可换为上一步选出的冻结存档
+./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --teacher "$TEACHER" \
+  --num-envs 256 --steps 32 --batch-envs 32 --toys 64 --until 5000 \
+  --out runs/cat_student
+```
+
+默认 paper 模型、Adam 1e-4、每 100 轮换地图并重置记忆，种子从 31517 开始，每 100 轮及首末轮存盘。前 250 轮由教师执行。之后 1250 轮线性降低新回合选择教师的概率，每回合只由一方控制。学生接管后教师仍在学生实际访问的状态上给出监督。初始参数是试验起点，未在目标 GPU 调优。显存紧张先减小 `--batch-envs`，保留完整时序。吞吐看 `sample_s`、`update_s`、`steps_per_second`，计时不含建场与存盘。CUDA Graph 用于物理，学生更新走 FMN 的 packed 序列回放。
+
+- `dr_resolved.json` 记录首个场景的物理参数读回、相机随机域和资产指纹。
+- `metrics.jsonl` 和 TensorBoard 记录角度 MAE/RMSE、里程计损失、实际教师控制比例。角度误差涵盖所有有效带标签状态。`student_only` 只计学生独立完成的回合，分母为零时不显示成功率。
+- `latest.pt` 含学生和优化器。`student.pt` 供独立推理。两者均无教师网络参数。重新启动会重建当前地图的仿真状态和记忆，保留轮次、优化器和接管进度。续训沿用同一配置、XML 和教师文件。
+
+```bash
+./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --teacher "$TEACHER" \
+  --resume runs/cat_student/latest.pt --until 10000
+./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --eval-student runs/cat_student/student.pt \
+  --seed 980001 --layouts 3 --toys 64 --num-envs 256 --out runs/student_holdout
+./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --eval-teacher --teacher "$TEACHER" \
+  --seed 980001 --layouts 3 --toys 64 --num-envs 256 --out runs/teacher_holdout
+```
+
+最终对比用独立于选教师的种子。再换 16、32 个玩具分别测试，给每次评估一个新目录。检查碰撞指标的同时看摔倒、出界、超时和总体到达率，防止学生靠停步减少触碰。
+
+## 从观测到执行
+
+| 数据 | 用途 |
+| --- | --- |
+| 10 Hz 前向 ToF | 在同一 Toy 地图上对地面、箱、球、圆柱求交，288×190 光轴深度降到 72×42。仅新帧更新视觉 token |
+| 50 Hz 本体 44 维 | 机身角速度、投影重力、12 关节角相对站姿、12 关节速度、上次下发的 12 个归一化目标、相位正弦和余弦 |
+| 5 维航点 | 航向坐标中的 x、y，航向误差的正弦和余弦，剩余秒数。部署时须由上层提供 |
+| 学生 | FMN CNN、GRU 里程计、40 个近时和 160 个旧记忆位置。只保留固定姿态偏置和常数缩放，输出受关节和执行器限位保护的角度 |
+| 教师 | 同一次传感器采样、教师专用地形与落点计划。用下一控制时刻的最终目标角做标签，取在指令延迟之前 |
+| 优化 | 角度 Smooth L1 在限幅前计算，避免超限丢失纠正梯度。里程计另用真实相邻位姿变化和累计轨迹误差监督。真实位姿只用于渲染、命令生成和监督，不拼入学生本体输入。重置切断记忆，数值异常环境整段剔除 |
+
+控制顺序为 FL、FR、RL、RR，每腿 HIP_ROLL、HIP_PITCH、KNEE，单位 rad。后轮被动。仿真每个控制周期执行 5 个 4 ms 物理步。沿用 Toy deploy 的连杆质量惯量、附加载荷、质心、摩擦、PD、关节被动项、初始化、扰动、反馈噪声和延时。指令延时为 0、8、12、16、20 ms，反馈延时为 0 或 20 ms。V25 相机每回合采样外参偏差、尺度、噪声、延迟和缺失，重扰动在每环境 30,000 个控制步内升满，评估用完整强度。`--vision-dr off` 只关相机扰动。随机域为仿真假设，尚未做硬件标定。
+
+独立控制器使用 FMN 包，不需要 Toy 源码、WM、FPM、特权地形或 IK。以下仅计算目标角，不连接执行器。
+
+```python
+from forget_me_not.t1.distill_policy import JointController
+ctrl = JointController.from_checkpoint("runs/cat_student/student.pt", device="cpu")
+ctrl.reset(phase=0.)
+# 每 20 ms 调用。只在新深度帧到达时传入图像和同一时钟的采集时间。
+angles_rad = ctrl.step(time_s=now, omega=gyro_body, gravity=projected_gravity,
+                       q=leg_q, qd=leg_qd, command=waypoint_5,
+                       depth_m=frame_or_none, depth_time_s=exposure_or_none)
+```

@@ -1,0 +1,119 @@
+"""Frozen Toy Waypoint Cat teacher. Only the training runner needs the Toy checkout."""
+
+import hashlib
+
+import torch
+
+
+def _load_network(model, weights, name):
+    if not isinstance(weights, dict):
+        raise ValueError(f"Missing Toy teacher {name} weights")
+    try:
+        model.load_state_dict(weights, strict=True)
+    except RuntimeError as exc:
+        raise ValueError(f"Incompatible Toy teacher {name} weights: {exc}") from exc
+    for key, value in model.state_dict().items():
+        if not torch.isfinite(value).all() or (key.endswith(".var") and (value < 0).any()):
+            raise ValueError(f"Invalid Toy teacher {name}.{key}")
+    return model.eval().requires_grad_(False)
+
+
+def load_teacher(path):
+    """Validate the inference contract before allocating a Lab scene or GPU weights."""
+    from t1.domain import check_checkpoint
+    from t1.gait import gait_settings
+
+    # Use the same open inode if a running trainer replaces latest.pt.
+    with open(path, "rb") as source:
+        fingerprint = hashlib.file_digest(source, "sha256").hexdigest()
+        source.seek(0)
+        ck = torch.load(source, map_location="cpu", weights_only=True)
+    if not isinstance(ck, dict) or ck.get("format") != "qyro_t1_tgi_v1":
+        raise ValueError("Expected a Toy qyro_t1_tgi_v1 checkpoint")
+    check_checkpoint(ck, "deploy")
+    task, learner, record = ck.get("task"), ck.get("learner"), ck.get("record", {})
+    if not all(isinstance(section, dict) for section in (task, learner, record)):
+        raise ValueError("Incomplete Toy teacher checkpoint")
+    if learner.get("action_contract") != "world_ik_v1":
+        raise ValueError("Expected a Toy world_ik_v1 teacher")
+    if any(task.get(k) != v for k, v in gait_settings("cat-smooth").items()):
+        raise ValueError("Expected the cat-smooth gait preset, including its timing")
+    if (ck.get("waypoint_mode") != "fan" or ck.get("continue_on_contact") is not True
+            or ck.get("wheel_kd") != .5 or ck.get("toy_limit_n") != .5):
+        raise ValueError("Expected continuing fan waypoints, 0.5 wheel damping and a 0.5 N contact limit")
+    warmup = ck.get("warmup")
+    iteration = ck.get("iteration")
+    if (not isinstance(warmup, dict) or type(iteration) is not int
+            or any(type(warmup.get(k)) is not int or not 0 <= warmup[k] < iteration
+                   for k in ("wm_only_iters", "fpm_bootstrap"))
+            or learner.get("fpm_active") is not True
+            or record.get("training_phase", "learned_scan") != "learned_scan"):
+        raise ValueError("Teacher must have finished WM and FPM warm-up with learned scans active")
+    return Teacher(iteration, task, learner, record, fingerprint)
+
+
+class Teacher:
+    """Carry the two frozen networks across layouts. Each scene owns its own planner state."""
+
+    def __init__(self, iteration, task, learner, record, fingerprint):
+        from t1.eth.foothold import FootholdPredictor
+        from t1.eth.networks import Policy
+
+        self.sha256 = fingerprint
+        self.iteration = iteration
+        self.settings = dict(task)
+        self.frequency = task["frequency"]
+        self.event_weight = record.get("event_weight", 2.5)
+        self.risk_feedback = record.get("risk_feedback", "on")
+        self.physics_mode = learner.get("physics_mode", "baseline")
+        # For world_ik_v1, SmoothPolicy.forward uses Policy directly. Its legacy
+        # lift term only applies to old 54D observations. Extra = 4*9*9 + 16.
+        # Do not consume student RNG state or restore WM, critic or optimizers.
+        with torch.random.fork_rng(devices=[]):
+            self.policy = _load_network(Policy(56, 340, (512, 256, 128)), learner.get("policy"), "policy")
+            self.fpm = _load_network(FootholdPredictor(56, (128, 128)), learner.get("fpm"), "fpm")
+
+    def bind(self, legs):
+        from t1.gait import gait_key
+        from t1.learner import Learner
+
+        if (gait_key(legs.settings) != gait_key(self.settings) or legs.task.waypoint_mode != "fan"
+                or legs.task.patch.shape != (81, 2)):
+            raise ValueError("Toy scene differs from teacher gait, waypoint or 9x9 scan contract")
+
+        class FrozenActor(Learner):
+            """Use Toy's original act, proprio and scan functions without a training learner."""
+
+            def __init__(self, task, policy, fpm):
+                self.task, self.policy, self.fpm = task, policy, fpm
+                self.world_ik = self.fpm_active = True
+                self.legacy = self.coarse_scan = False
+
+        legs.agent = FrozenActor(legs.task, self.policy.to(legs.device), self.fpm.to(legs.device))
+
+    @torch.no_grad()
+    def angles(self, legs, measured):
+        """Label the cached (possibly delayed) observation with the pre-actuator-delay command."""
+        from t1.world_reference import limit_action
+
+        if getattr(legs.agent, "policy", None) is not self.policy or legs.agent.task is not legs.task:
+            raise RuntimeError("Bind the teacher to this Toy scene before requesting labels")
+        encoded = legs.agent.act(measured, legs.prev, legs.phase, legs.held,
+                                 route=legs.route, remaining=legs.remaining, noise_std=0.)
+        task = legs.task
+        phase = task.advance(legs.phase)
+        target = task.targets(phase, limit_action(task, phase, encoded)).clamp(legs.lo, legs.hi)
+        # Mirror LegControl.process_actions, including its explicit emergency hold.
+        hold = legs.qpos[:, 7:].index_select(1, legs.actuated)
+        return torch.where(legs.external_block[:, None], hold, target)
+
+
+@torch.no_grad()
+def encode_command(legs, q_command):
+    """Re-encode the executed 12D command for Toy history before advancing the phase."""
+    if q_command.shape != legs.prev.shape or q_command.shape[-1] != 12:
+        raise ValueError("Expected a batch of 12 commanded joint angles in FL/FR/RL/RR order")
+    task = legs.task
+    nominal = task.gait.reference(task.advance(legs.phase))
+    # The IK contribution can take the combined action outside the unit box.
+    return (q_command - nominal) / task.scale

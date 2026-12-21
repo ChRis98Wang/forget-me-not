@@ -1,0 +1,321 @@
+"""Register the single-traverse Toy teacher/student experiment on the T1 Lab CLI."""
+import argparse
+import gc
+import hashlib
+import importlib
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+
+TASK = "toys-distill"
+
+
+def options(argv=None):
+    parser = argparse.ArgumentParser(prog="./t1.sh lab toys-distill", description=__doc__)
+    parser.add_argument("--toy-root", required=True, type=Path, help="Toy Cat C Lab checkout with assets/t1.xml")
+    parser.add_argument("--teacher", action="append", type=Path, default=[],
+                        help="Frozen Waypoint Cat checkpoint. Repeat only with --eval-teacher.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--resume", type=Path, help="Resume a student latest.pt in its own directory")
+    mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
+    mode.add_argument("--eval-teacher", action="store_true", help="Score teachers on equal first-episode budgets")
+    mode.add_argument("--smoke", action="store_true", help="Two short updates in an isolated directory")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--profile", choices=("small", "paper"), default="paper")
+    parser.add_argument("--vision-dr", choices=("v25", "off"), default="v25")
+    parser.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
+    parser.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--toys", type=int, default=64)
+    parser.add_argument("--layouts", type=int, default=3, help="Holdout layouts per evaluation")
+    parser.add_argument("--layout-iters", type=int, default=100, help="Training updates per map")
+    parser.add_argument("--num-envs", type=int)
+    parser.add_argument("--until", type=int, default=5000, help="Total student iterations")
+    parser.add_argument("--steps", type=int, default=32)
+    parser.add_argument("--batch-envs", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--save-every", type=int, default=100)
+    parser.add_argument("--teacher-only-iters", type=int, default=250)
+    parser.add_argument("--anneal-iters", type=int, default=1250)
+    parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
+    args = parser.parse_args(argv)
+    args.eval = args.eval_teacher or args.eval_student is not None
+    if args.eval_student:
+        if args.teacher:
+            parser.error("--eval-student takes no --teacher")
+    elif not args.teacher or (not args.eval_teacher and len(args.teacher) != 1):
+        parser.error("provide exactly one --teacher for distillation or one or more for --eval-teacher")
+    if args.seed is None:
+        args.seed = 890001 if args.eval else 31517
+    if args.num_envs is None:
+        args.num_envs = 4 if args.smoke else 256
+    if args.smoke:
+        args.until, args.layout_iters, args.steps, args.batch_envs = 2, 1, 12, 4
+        args.teacher_only_iters, args.anneal_iters, args.tensorboard = 1, 1, False
+        args.out = Path(tempfile.mkdtemp(prefix="t1-toys-distill-"))
+    if args.device == "cpu":
+        args.lab_graph = False
+    if (not 1 <= args.toys <= 128 or args.seed < 0 or args.teacher_only_iters < 0 or
+            min(args.num_envs, args.steps, args.batch_envs, args.until, args.save_every,
+                args.anneal_iters, args.layout_iters, args.layouts) < 1 or not math.isfinite(args.lr)
+            or args.lr <= 0 or (args.steps < 2 and args.lab_graph)):
+        parser.error("Invalid size, schedule, seed, learning rate or toy count")
+    if args.resume:
+        args.resume = args.resume.resolve(strict=True)
+        if args.resume.name != "latest.pt" or (args.out and args.out.resolve() != args.resume.parent):
+            parser.error("Resume from the original training directory's latest.pt")
+        args.out = args.resume.parent
+    if args.out is None:
+        args.out = Path("runs") / ("t1_lab31_toys_eval_" + time.strftime("%Y%m%d_%H%M%S") if args.eval
+                                   else "t1_lab31_toys_distill")
+    return args
+
+
+def resolve_toy(root):
+    root = root.expanduser().resolve(strict=True)
+    for path in ("t1/learner.py", "qyro_t1/lab_env.py", "assets/t1.xml"):
+        if not (root / path).is_file():
+            raise FileNotFoundError(f"Missing {root / path}. Use Toy experiment/isaaclab-3.1-cat-c-dr")
+    sys.path.insert(0, str(root))
+    for name in ("t1", "qyro_t1"):
+        module = importlib.import_module(name)
+        if Path(module.__file__).resolve().parent != root / name:
+            raise ImportError(f"Different checkout already owns {name}")
+    return root
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def save(path, payload):
+    import torch
+    tmp = path.with_suffix(".pt.tmp")
+    torch.save(payload, tmp)
+    tmp.replace(path)
+
+
+def read_student(path):
+    import torch
+    from .distill_policy import FORMAT, JointStudent
+
+    with path.open("rb") as source:
+        fingerprint = hashlib.file_digest(source, "sha256").hexdigest()
+        source.seek(0)
+        ck = torch.load(source, map_location="cpu", weights_only=True)
+    ck["sha256"] = fingerprint
+    if ck.get("format") != FORMAT or ck["frequency"] != .86:
+        raise ValueError("Expected a Cat joint student checkpoint")
+    model = JointStudent(ck["profile"])
+    model.load_state_dict(ck.pop("student"), strict=True)
+    model.validate_limits()
+    return model, ck
+
+
+def probability(args, iteration):
+    return max(0., 1. - max(iteration - args.teacher_only_iters, 0) / args.anneal_iters)
+
+
+def _model_limits(model, legs):
+    import torch
+    if not torch.equal(model.lo, legs.lo) or not torch.equal(model.hi, legs.hi):
+        raise ValueError("Joint limits differ from the student's saved actuator contract")
+
+
+def _close(env):
+    from qyro_t1.lab_env import _release_cuda_pools
+    env.close()
+    gc.collect()
+    if env.device.startswith("cuda"):
+        _release_cuda_pools(env.device)
+
+
+def _verify_graph(env, enabled):
+    if enabled and env.sim.replays != max(0, env.sim.ticks - env.sim.graph_warmup_ticks):
+        raise RuntimeError("Unexpected Toy physics CUDA graph replay count")
+
+
+def evaluate(args):
+    import torch
+    from .distill_env import scene
+    from .distill_teacher import load_teacher
+    from .distill_rollout import Stream, report
+
+    results = []
+    for path in args.teacher or [args.eval_student]:
+        model, teacher = None, None
+        if args.eval_teacher:
+            teacher = load_teacher(path)
+            iteration, sha = teacher.iteration, teacher.sha256
+        else:
+            model, ck = read_student(path)
+            iteration, sha = ck["iteration"], ck["sha256"]
+            model.to(args.device).eval()
+        rows, total = [], None
+        for i in range(args.layouts):
+            seed = args.seed + i
+            torch.manual_seed(seed)
+            env = scene(args, seed, args.toys, teacher)
+            try:
+                env.begin_rollout(i + 1)
+                if model is not None:
+                    _model_limits(model, env.legs)
+                totals = Stream(env, teacher, model, seed, args.vision_dr).evaluate().cpu()
+                _verify_graph(env, args.lab_graph)
+                total = totals if total is None else total + totals
+                row = dict(seed=seed, **report(totals), **env.fault_stats())
+                rows.append(row)
+                print(json.dumps(dict(iteration=iteration, **row)), flush=True)
+            finally:
+                _close(env)
+        results.append(dict(checkpoint=str(path), sha256=sha, iteration=iteration,
+                            summary=report(total), layouts=rows))
+    # Never promote a run with invalid physics ahead of a fault-free run.
+    def rank(entry):
+        s = entry["summary"]
+        return (s["faults"], -s["clean_goals"], -s["gentle_goals"], -s["goals"],
+                s["events_per_episode"], s["mean_peak_n"])
+    results.sort(key=rank)
+    summary = dict(task=TASK, mode="teacher" if args.eval_teacher else "student",
+                   toys=args.toys, num_envs=args.num_envs, dr="deploy", vision_dr=args.vision_dr,
+                   results=results)
+    (args.out / "evaluation.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
+    for item in results:
+        print(item["checkpoint"], json.dumps(item["summary"]), flush=True)
+
+
+def train(args, root):
+    import torch
+    from .distill_env import scene
+    from .distill_loss import update_student
+    from .distill_policy import FORMAT, JointStudent
+    from .distill_rollout import Stream
+    from .distill_teacher import load_teacher
+    from .train import make_optimizer
+
+    teacher = load_teacher(args.teacher[0])
+    config = {k: getattr(args, k) for k in ("profile", "num_envs", "steps", "seed", "toys", "layout_iters",
+                                            "lr", "teacher_only_iters", "anneal_iters", "vision_dr")}
+    config.update(task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
+                  teacher_iteration=teacher.iteration, robot_sha256=digest(root / "assets/t1.xml"))
+    model = optimizer = writer = env = stream = None
+    start = 0
+    if args.resume:
+        model, ck = read_student(args.resume)
+        if config != ck.get("config"):
+            raise ValueError("Teacher, robot, schedule or training configuration changed. Use a new directory")
+        start = ck["iteration"]
+        if start >= args.until:
+            raise ValueError("Set --until above the saved iteration")
+        model.to(args.device)
+        optimizer = make_optimizer(model, args.lr)
+        optimizer.load_state_dict(ck.pop("optimizer"))
+    if args.tensorboard:
+        from torch.utils.tensorboard import SummaryWriter
+        writer = SummaryWriter(str(args.out), purge_step=start + 1 if start else None)
+    print(json.dumps(dict(out=str(args.out), **config)), flush=True)
+    try:
+        for iteration in range(start + 1, args.until + 1):
+            layout = (iteration - 1) // args.layout_iters
+            seed = args.seed + layout
+            if stream is None or (iteration - 1) % args.layout_iters == 0:
+                if env is not None:
+                    stream = None
+                    _close(env)
+                    env = None
+                torch.manual_seed(seed)
+                env = scene(args, seed, args.toys, teacher)
+                if model is None:
+                    model = JointStudent(args.profile, env.legs.lo, env.legs.hi).to(args.device)
+                    optimizer = make_optimizer(model, args.lr)
+                _model_limits(model, env.legs)
+                stream = Stream(env, teacher, model, seed, args.vision_dr)
+
+            env.begin_rollout(iteration)
+            beta = probability(args, iteration)
+            model.eval()
+            before = env.sim.replays
+            t0 = time.perf_counter()
+            initial, batch, scores = stream.collect(args.steps, (iteration - 1) * args.steps, beta)
+            _verify_graph(env, args.lab_graph)
+            t1 = time.perf_counter()
+            model.train()
+            metrics = update_student(model, optimizer, initial, batch, args.batch_envs)
+            del batch, initial
+            if not metrics["student_updates"]:
+                raise RuntimeError("No valid teacher samples in rollout")
+            if args.device.startswith("cuda"):
+                torch.cuda.current_stream().synchronize()
+            t2 = time.perf_counter()
+            fraction = scores.pop("teacher_fraction")
+            record = dict(iteration=iteration, seed=seed, toys=args.toys, teacher_probability=beta,
+                          student_only=scores, teacher_fraction=fraction,
+                          physics_graph_replays=env.sim.replays, physics_replays_this_iter=env.sim.replays - before,
+                          sample_s=round(t1 - t0, 5), update_s=round(t2 - t1, 5),
+                          steps_per_second=round(args.num_envs * args.steps / (t2 - t0)),
+                          steps=iteration * args.num_envs * args.steps,
+                          **env.fault_stats(), **metrics)
+            line = json.dumps(record, allow_nan=False)
+            with (args.out / "metrics.jsonl").open("a") as f:
+                print(line, file=f)
+            print(line, flush=True)
+            if writer:
+                for group, entries in (("train", record), ("student_only", scores)):
+                    for name, value in entries.items():
+                        if isinstance(value, (int, float)):
+                            writer.add_scalar(f"{group}/{name}", value, iteration)
+            if iteration == args.until or iteration % args.save_every == 0 or iteration == 1:
+                payload = dict(format=FORMAT, profile=args.profile, frequency=teacher.frequency, iteration=iteration,
+                               config=config, student=model.state_dict())
+                save(args.out / "latest.pt", dict(**payload, optimizer=optimizer.state_dict()))
+                save(args.out / "student.pt", payload)
+        if args.smoke:
+            from .distill_policy import JointController
+            JointController.from_checkpoint(args.out / "student.pt")
+            print(f"PASS T1 Lab toys-distill | {args.device} | {args.out}", flush=True)
+    finally:
+        if writer:
+            writer.close()
+        if env is not None:
+            stream = None
+            _close(env)
+
+
+def main(argv=None):
+    args = options(argv)
+    root = resolve_toy(args.toy_root)
+    import torch
+    import warp as wp
+
+    if args.device.startswith("cuda") and (not torch.cuda.is_available() or torch.cuda.device_count() != 1):
+        raise RuntimeError("Expose one assigned CUDA GPU before running the Lab task")
+    args.out.mkdir(parents=True, exist_ok=True)
+    if not args.resume and any(args.out.iterdir()):
+        raise FileExistsError("Choose an empty output directory, or --resume its latest.pt")
+    print(f"{TASK} | {args.out}", flush=True)
+    wp.init()
+
+    def run():
+        if args.eval:
+            evaluate(args)
+        else:
+            train(args, root)
+
+    if args.device.startswith("cuda"):
+        with torch.cuda.device(args.device):
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream), wp.ScopedStream(wp.stream_from_torch(stream)):
+                run()
+                stream.synchronize()
+    else:
+        run()
+
+
+if __name__ == "__main__":
+    main()

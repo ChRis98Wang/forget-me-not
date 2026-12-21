@@ -1,0 +1,139 @@
+"""Forget-Me-Not student for Toy, with direct joint positions at 50 Hz.
+
+The 12 outputs are normalized about ONE constant stance. They never use
+a per-phase reference, IK, wheel command, simulator state or teacher code.
+"""
+from functools import lru_cache
+import math
+
+import numpy as np
+import torch
+
+from . import gait, waypoint
+from .inference import T1Controller, _vector
+from .policy import T1Policy
+
+FORMAT = "fmn_toy_joint_v1"
+
+
+@lru_cache(maxsize=8)
+@torch.inference_mode(False)
+def _normalization(device, dtype):
+    return (torch.tensor(gait.HOME, device=device, dtype=dtype),
+            torch.tensor(gait.SCALE, device=device, dtype=dtype))
+
+
+def student_observation(ang_vel_local, gravity_projected, joint_q, joint_qd, previous_q_command, phase):
+    """Build 44 sensor/clock features. Phase in cycles, previous target in radians.
+
+    On reset, set previous_q_command to the home stance. At following
+    ticks use the last issued command, including teacher takeovers during
+    training. The simulated actuator delay happens downstream of this.
+    """
+    home, scale = _normalization(joint_q.device, joint_q.dtype)
+    angle = phase * (2 * math.pi)
+    return torch.cat((ang_vel_local, gravity_projected, joint_q - home, joint_qd,
+                      (previous_q_command - home) / scale, angle.sin()[..., None],
+                      angle.cos()[..., None]), dim=-1)
+
+
+class JointStudent(T1Policy):
+    """Keep the FMN act/packed-replay API. Decode its raw means to radians."""
+
+    action_contract = FORMAT
+
+    def __init__(self, profile="small", lo=None, hi=None):
+        super().__init__(profile=profile, command_mode="waypoint", camera="tof_v25")
+        self.critic.requires_grad_(False)
+        self.log_std.requires_grad_(False)
+        home, scale = _normalization(self.scale.device, self.scale.dtype)
+        self.register_buffer("home", home.clone(), persistent=False)
+        self.register_buffer("joint_scale", scale.clone(), persistent=False)
+        if (lo is None) != (hi is None):
+            raise ValueError("Supply both lower and upper actuator limits")
+        if lo is None:
+            lo, hi = gait.LIMITS.T
+        for name, limits in (("lo", lo), ("hi", hi)):
+            bound = torch.as_tensor(limits, device=home.device, dtype=home.dtype)
+            if bound.shape not in ((12,), (4, 3)):
+                raise ValueError("Expected 12 leg limits in FL, FR, RL, RR order")
+            self.register_buffer(name, bound.detach().reshape(12).clone())
+        self.validate_limits()
+
+    def validate_limits(self):
+        ok = (torch.isfinite(self.lo) & torch.isfinite(self.hi) &
+              (self.lo < self.hi) & (self.lo <= self.home) & (self.home <= self.hi))
+        if not ok.all():
+            raise ValueError("Expected finite leg command limits containing the home pose")
+
+    def decode(self, mean, *, clamp=True):
+        """12 absolute joint angles in radians. Use clamp=False only for regression."""
+        angles = self.home + self.joint_scale * mean
+        return angles.clamp(self.lo, self.hi) if clamp else angles
+
+
+class JointController(T1Controller):
+    """Single-robot inference, reusing only the FMN camera and timing interface."""
+
+    action_contract = FORMAT
+
+    def __init__(self, policy, *, frequency, device="cpu", max_age_s=.15, timeout_s=.50):
+        super().__init__(policy, device=device, frequency=frequency, enhanced_tof=True,
+                         max_age_s=max_age_s, timeout_s=timeout_s)
+        self.policy.validate_limits()
+
+    @classmethod
+    def from_checkpoint(cls, path, *, device="cpu", **timing):
+        ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        if ckpt.get("format") != FORMAT:
+            raise ValueError(f"Expected a distilled {FORMAT} checkpoint")
+        policy = JointStudent(ckpt["profile"])
+        policy.load_state_dict(ckpt["student"], strict=True)
+        return cls(policy, frequency=ckpt["frequency"], device=device, **timing)
+
+    @torch.inference_mode()
+    def reset(self, phase=0.):
+        """Clear all history. Toy rollouts normally start at phase 0 or 0.5."""
+        if not 0. <= phase < 1.:
+            raise ValueError("Expected initial phase in [0,1)")
+        self.phase = self.policy.home.new_full((1,), phase)
+        self.memory = self.policy.initial(1)
+        self.previous_q_command = self.policy.home[None]
+        self.time_s = self.depth_time_s = self._depth = None
+
+    @torch.inference_mode()
+    def step(self, *, time_s, omega, gravity, q, qd, command, depth_m=None, depth_time_s=None):
+        """Return a NumPy vector of 12 absolute angles (radians) in gait.MOTORS order.
+
+        Supply body gyro, unit projected gravity, leg q/qd and heading-frame
+        [x_h, y_h, sin(yaw_error), cos(yaw_error), remaining_seconds]. Use a
+        common monotonic clock for ticks and new optical-Z depth exposures
+        (190×288 V25 raw or 42×72 processed, metres). No actuator I/O.
+        """
+        if not math.isfinite(time_s) or (
+            self.time_s is not None and abs(time_s - self.time_s - gait.DT) > gait.DT / 2
+        ):
+            raise ValueError("Expected consecutive 50 Hz ticks. Reset after a discontinuity")
+        gravity = _vector(gravity, 3, "gravity")
+        if abs(np.linalg.norm(gravity) - 1.) > .05:
+            raise ValueError("Expected unit projected gravity")
+        command = _vector(command, 5, "waypoint command")
+        if (math.hypot(*command[:2]) > waypoint.MAX_DISTANCE + 1.e-6 or
+                abs(math.hypot(*command[2:4]) - 1.) > 1.e-4 or
+                not 0. <= command[4] <= np.finfo(np.float32).max):
+            raise ValueError("Expected a waypoint within 5 m, a unit heading pair and nonnegative time")
+        values = np.concatenate((_vector(omega, 3, "omega"), gravity, _vector(q, 12, "q"),
+                                 _vector(qd, 12, "qd"), command))
+        inputs = torch.as_tensor(values[None], dtype=torch.float32, device=self.device)
+        gyro, g, pos, vel, cmd = inputs.split((3, 3, 12, 12, 5), dim=-1)
+        x = student_observation(gyro, g, pos, vel, self.previous_q_command, self.phase)
+        depth, stamp, fresh = self._frame(time_s, depth_m, depth_time_s)
+        mean, memory, _ = self.policy.act(x, cmd, depth, torch.tensor([fresh], device=self.device), self.memory)
+        angles = self.policy.decode(mean)
+        result = angles[0].cpu().numpy().copy()
+        if not np.isfinite(result).all():
+            raise FloatingPointError("Non-finite student command")
+        self.phase = (self.phase + gait.DT * self.frequency) % 1.
+        self.previous_q_command, self.memory = angles, memory
+        self._depth, self.depth_time_s, self.time_s = depth, stamp, time_s
+        return result

@@ -1,0 +1,100 @@
+"""Task registration, Toy Lab wiring, and teacher-free student evaluation."""
+from importlib.util import find_spec
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from .distill import options, probability
+
+
+class CliTest(unittest.TestCase):
+    def test_registration_and_schedule(self):
+        root = Path(__file__).resolve().parents[2]
+        for prefix in (["lab"], ["lab", "smoke"]):
+            result = subprocess.check_output(
+                ["bash", root / "t1.sh", *prefix, "toys-distill", "--help"], text=True)
+            self.assertIn("--eval-student", result)
+        args = options(["--toy-root", ".", "--teacher", "frozen.pt"])
+        self.assertEqual([probability(args, i) for i in (1, 250, 875, 1500, 2000)], [1., 1., .5, 0., 0.])
+        self.assertEqual((args.toys, args.vision_dr), (64, "v25"))
+        test = options(["--toy-root", ".", "--eval-student", "student.pt"])
+        self.assertFalse(test.teacher)
+        self.assertNotEqual(test.seed, args.seed)
+
+
+@unittest.skipUnless(find_spec("t1") and find_spec("qyro_t1") and find_spec("isaaclab"),
+                     "Requires the Toy Lab checkout and Lab runtime")
+class DirectTaskTest(unittest.TestCase):
+    def test_no_ik_on_student_rollout_or_reset(self):
+        from t1 import world_reference
+        from .distill_env import scene
+        from .distill_policy import JointStudent
+        from .distill_rollout import Stream, report
+
+        args = options(["--toy-root", ".", "--eval-student", "demo.pt", "--device", "cpu",
+                        "--num-envs", "3", "--toys", "8"])
+        args.out = None
+        env = scene(args, 72, 8, None)
+        self.addCleanup(env.close)
+        env.begin_rollout(1)
+        env.max_episode_length = 4
+        legs = env.legs
+        model = JointStudent("small", legs.lo, legs.hi).eval()
+        stream = Stream(env, None, model, 72, "v25")
+        with patch.object(world_reference, "prepare", side_effect=AssertionError("teacher queried")), \
+                patch.object(legs.task.gait, "reference", side_effect=AssertionError("used IK")):
+            scores = report(stream.evaluate())
+            self.assertEqual(scores["episodes"], 3)
+            self.assertEqual(scores["faults"], 0)
+            self.assertEqual(scores["timeouts"], 3)
+            self.assertTrue(stream.reset.all())
+            self.assertFalse(stream.state.any())
+            torch.testing.assert_close(stream.previous_q, model.home.expand(3, 12))
+            self.assertTrue(legs.feedback.intensity.gt(0).any())
+
+    def test_takeover_is_per_episode_and_only_student_scores_count(self):
+        from .distill_env import scene
+        from .distill_policy import JointStudent
+        from .distill_rollout import Stream
+
+        class FixedTeacher:
+            def bind(self, legs):
+                pass
+
+            def angles(self, legs, measured):
+                self.seen = measured
+                self.command = legs.feedback.home.expand(legs.n, 12).clone()
+                self.command[:, 0] += .08
+                return self.command
+
+        teacher = FixedTeacher()
+        args = options(["--toy-root", ".", "--teacher", "demo.pt", "--num-envs", "3",
+                        "--device", "cpu", "--toys", "8"])
+        args.out = None
+        env = scene(args, 77, 8, teacher)
+        self.addCleanup(env.close)
+        env.begin_rollout(1)
+        env.max_episode_length = 3
+        legs = env.legs
+        stream = Stream(env, teacher, JointStudent("small", legs.lo, legs.hi), 77, "off")
+        measured = legs.policy_state()
+        initial, batch, stats = stream.collect(1, 0, 1.)
+        self.assertIs(measured, teacher.seen)
+        torch.testing.assert_close(legs.target, teacher.command)
+        torch.testing.assert_close(batch["teacher"][0], teacher.command)
+        self.assertEqual(stats["teacher_fraction"], 1.)
+        _, batch, stats = stream.collect(5, 1, 0.)
+        self.assertAlmostEqual(stats["teacher_fraction"], .4)
+        self.assertEqual(stats["episodes"], 3)
+        self.assertEqual(batch["done"][:, 0].tolist(), [False, True, False, False, True])
+        self.assertTrue(batch["fresh"][2].all())
+        self.assertFalse(batch["motion"][2].any())
+        self.assertTrue(batch["valid"].all())
+        self.assertFalse(initial.any())
+
+
+if __name__ == "__main__":
+    unittest.main()

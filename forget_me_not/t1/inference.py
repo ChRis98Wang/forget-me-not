@@ -25,9 +25,13 @@ class T1Controller:
     assumptions. A timing fault raises before producing joint angles.
     """
 
+    action_contract = None  # Legacy phase-IK residual
+
     def __init__(self, policy, *, device="cpu", frequency=1.65, duty=0.60,
                  max_age_s=0.15, timeout_s=0.50, stable=False, speed=0.2, stair_velocity=False,
                  adaptive_speed=False, enhanced_tof=False):
+        if getattr(policy, "action_contract", None) != self.action_contract:
+            raise ValueError("Policy action contract mismatch. Use JointController for distilled joint commands")
         self.stable = stable
         self.command_mode = policy.command_mode
         if stair_velocity and self.command_mode != "velocity":
@@ -59,6 +63,8 @@ class T1Controller:
         from .policy import T1Policy
 
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        if ckpt.get("format") == "fmn_toy_joint_v1":
+            raise ValueError("Distilled joint commands require distill_policy.JointController")
         env = ckpt["env"]
         model = T1Policy(profile=ckpt["profile"], command_mode=env.get("command_mode", "velocity"),
                          camera=env.get("camera", "legacy"))
