@@ -6,7 +6,10 @@ MAX_STAIR_LEVEL = 18
 MAX_STAIR_DIFFICULTY = MAX_STAIR_LEVEL / 10.
 TASKS = (*STAIRS, "toys")
 COUNTS = (4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 96)
-TOY_KEYS = ("toy_events", "toy_back_events", "toy_peak_n", "arrived", "gentle", "toy_first_hit")
+TOY_OBJECTIVE = "footprint_v1"
+TOY_REWARD_KEYS = ("toy_near_cost", "toy_lookahead_cost", "toy_contact_cost", "toy_clean_gate")
+TOY_KEYS = ("toy_events", "toy_back_events", "toy_peak_n", "arrived", "gentle", "toy_first_hit",
+            *TOY_REWARD_KEYS)
 TOY_THRESHOLD = .5
 ROUTE_KEYS = ("gate_reward", "target_vx_abs", "measured_vx_abs")
 
@@ -85,22 +88,73 @@ def contact_events(xp, cooldown, forces, substeps):
     return xp.where(active, substeps, xp.maximum(0, cooldown-1)), events
 
 
-def toy_cost(xp, soles, boxes, events, peak, first_hit=False):
-    """Discourage low feet near toys, impacts, and pushing through an obstacle."""
-    # Expand by sole footprint (rear wheels are narrow in Y). Only close
-    # passes with the bottom of the foot near the toy's top incur a cost.
-    rx = xp.asarray([.022, .022, .070, .070])
-    ry = xp.asarray([.022, .022, .015, .015])
-    dx = xp.abs(soles[..., 0, None] - boxes[..., None, :, 0]) - boxes[..., None, :, 2] - rx[:, None]
-    dy = xp.abs(soles[..., 1, None] - boxes[..., None, :, 1]) - boxes[..., None, :, 3] - ry[:, None]
-    dz = soles[..., 2, None] - rx[:, None] - boxes[..., None, :, 4]
-    # Warn earlier about low landings, but stop charging a foot that
-    # already clears the toy top by 12 mm. Hidden boxes have negative tops.
-    gap = xp.maximum(xp.maximum(dx, dy)/.045, dz/.012)
-    gap = xp.where(boxes[..., None, :, 4] > 0., gap, 1.)
-    near = xp.clip(1. - xp.min(gap, axis=-1), 0., 1.).sum(axis=-1)
-    return (.16*near + 2.*events + 6.*first_hit + .5*(peak > TOY_THRESHOLD)
-            + .6*xp.minimum(peak/60., 2.))
+def toy_cost(xp, soles, boxes, events, peak, first_hit=False, *, heading=None, direction=None):
+    """Training-only per-world costs for the four low soles and actual impacts.
+
+    Positions and axis-aligned toy half-sizes are in world metres. The projected
+    body X axis sets the wheel orientation. The pre-step travel sign (+1, 0, -1)
+    selects the preview side even if the robot has slowed or stopped.
+    """
+    # Approximate the soles by small rectangles in the body heading frame.
+    # Use separating axes of both rectangles so a turning wheel retains its
+    # 15 mm half-width instead of sweeping a 70 mm radius in all directions.
+    rx = xp.asarray([.022, .022, .070, .070])[:, None]
+    ry = xp.asarray([.022, .022, .015, .015])[:, None]
+    if heading is None:
+        c, s = xp.asarray(1.), xp.asarray(0.)
+    else:
+        heading = xp.asarray(heading, dtype=soles.dtype)
+        norm = xp.maximum(xp.linalg.norm(heading, axis=-1), 1.e-6)
+        c = (heading[..., 0] / norm)[..., None, None]
+        s = (heading[..., 1] / norm)[..., None, None]
+    cos_abs, sin_abs = xp.abs(c), xp.abs(s)
+    dx = boxes[..., None, :, 0] - soles[..., 0, None]
+    dy = boxes[..., None, :, 1] - soles[..., 1, None]
+    hx, hy, top = (boxes[..., None, :, i] for i in (2, 3, 4))
+    along, across = c*dx + s*dy, c*dy - s*dx
+    length, width = rx + cos_abs*hx + sin_abs*hy, ry + sin_abs*hx + cos_abs*hy
+    body_gap = xp.maximum(xp.abs(along) - length, xp.abs(across) - width)
+    world_gap = xp.maximum(xp.abs(dx) - hx - (cos_abs*rx + sin_abs*ry),
+                           xp.abs(dy) - hy - (sin_abs*rx + cos_abs*ry))
+    # Fade to zero within 45 mm of lateral clearance or 12 mm above the top.
+    # Once clear, further lifting earns nothing.
+    dz = soles[..., 2, None] - rx - top
+    gap = xp.maximum(xp.maximum(body_gap, world_gap)/.045, dz/.012)
+    near = xp.clip(1. - xp.min(xp.where(top > 0., gap, 1.), axis=-1), 0., 1.)
+    near_cost = .75 * near.sum(axis=-1)
+    preview_cost = 0. * near_cost
+    if heading is not None and direction is not None:
+        # Extend the footprint 12 cm in the travel direction. The lateral
+        # taper makes a foot shift useful before it clears the edge entirely.
+        ahead = xp.asarray(direction)[..., None, None] * along
+        reach = xp.clip(ahead/length, 0., 1.) * xp.clip((length+.12-ahead)/.06, 0., 1.)
+        lateral = xp.clip(1. - (across/(width+.045))**2, 0., 1.)
+        warning = reach * lateral * xp.clip(1. - dz/.012, 0., 1.)
+        preview = 1. - xp.min(xp.where(top > 0., 1. - warning, 1.), axis=-1)
+        preview_cost = .375 * ((1. - near) * preview).sum(axis=-1)
+
+    # Only the largest risk per foot contributes. Saturate the combined
+    # shaping cost below 1.6/tick even with all four feet in a dense field.
+    scale = 1. / (1. + .4*xp.maximum(near_cost + preview_cost - .75, 0.))
+    peak = xp.asarray(peak)
+    sustained = (peak > TOY_THRESHOLD) * (.75 + .75*xp.minimum(peak/60., 2.))
+    return dict(toy_near_cost=near_cost*scale, toy_lookahead_cost=preview_cost*scale,
+                toy_contact_cost=4.*events + 15.*first_hit + sustained)
+
+
+def toy_reward(xp, soles, boxes, events, peak, first_hit, heading, stage, total, arrived, gate):
+    """Additional reward relative to the shared locomotion and route terms.
+
+    The base finish credit compensates for ending a long positive-reward
+    episode. Keep it even after a hit so the robot still learns to return.
+    Pay the clean-route premium only on one-shot gates and on completion.
+    """
+    costs = toy_cost(xp, soles, boxes, events, peak, first_hit,
+                     heading=heading, direction=1-stage)
+    clean = total == 0
+    premium = xp.where(clean, .75*xp.maximum(gate, 0.), 0.)
+    finish = 64.*arrived*clean
+    return premium + finish - sum(costs.values()), dict(**costs, toy_clean_gate=premium)
 
 
 def dwell(xp, waited, waiting, required, world_v):

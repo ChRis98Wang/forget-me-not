@@ -51,11 +51,11 @@ class RouteRewardTests(unittest.TestCase):
     def test_toy_first_hit_and_foot_clearance(self):
         boxes = np.array([[0., 0., .035, .03, .065]])
         soles = np.array([[0., 0., .022+.065+.013], [1., 0., .022], [1., 1., .07], [1., -1., .07]])
-        self.assertEqual(ch.toy_cost(np, soles, boxes, 0, 0.), 0.)
+        self.assertEqual(ch.toy_cost(np, soles, boxes, 0, 0.)["toy_near_cost"], 0.)
         soles[0, 2] -= .01
-        self.assertGreater(ch.toy_cost(np, soles, boxes, 0, 0.), 0.)
-        impact = ch.toy_cost(np, soles, boxes, 2, 65.)
-        self.assertAlmostEqual(ch.toy_cost(np, soles, boxes, 2, 65., True) - impact, 6.)
+        self.assertGreater(ch.toy_cost(np, soles, boxes, 0, 0.)["toy_near_cost"], 0.)
+        impact = ch.toy_cost(np, soles, boxes, 2, 65.)["toy_contact_cost"]
+        self.assertAlmostEqual(ch.toy_cost(np, soles, boxes, 2, 65., True)["toy_contact_cost"] - impact, 15.)
 
     def test_waypoint_cruise_and_controller(self):
         commands = np.array([[.7, 0., 0., 1., 8.], [-.7, 0., 0., 1., 8.], [.1, 0., 0., 1., 8.],

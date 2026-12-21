@@ -8,6 +8,7 @@ import math
 
 import torch
 
+from .toy_map import toy_heights
 from . import challenges, gait, route, stair_speed, waypoint
 from .env import T1Env, _BASE_TURN, _CAMERA_STEPS, _GRID, _PIT, _RADII
 
@@ -173,11 +174,15 @@ class Task:
         r = data.xmat[:, self.base].reshape(-1, 3, 3)
         xyz, v = data.qpos[:, :3], data.qvel
         yaw = torch.atan2(r[:, 1, 0], r[:, 0, 0])
-        c, s = torch.cos(yaw)[:, None], torch.sin(yaw)[:, None]
-        gx, gy = self.grid.T
-        xy = torch.stack((c*gx - s*gy, s*gx + c*gy), -1) + xyz[:, None, :2]
         layout, stones = task["layout"], task["stones"]
-        height = ground(xy, layout, stones, self.challenge) + .4 - xyz[:, 2:3]
+        if self.challenge == "toys":
+            surface = toy_heights(self.xp, xyz, yaw, layout)
+        else:
+            c, s = torch.cos(yaw)[:, None], torch.sin(yaw)[:, None]
+            gx, gy = self.grid.T
+            xy = torch.stack((c*gx - s*gy, s*gx + c*gy), -1) + xyz[:, None, :2]
+            surface = ground(xy, layout, stones, self.challenge)
+        height = surface + .4 - xyz[:, 2:3]
         phi = (2 * math.pi * task["phase"])[:, None]
         p = torch.cat((v[:, 3:6], -r[:, 2], data.qpos[:, self.q] - self.home,
                        v[:, self.qd], task["prev"], torch.sin(phi), torch.cos(phi)), -1)
@@ -279,9 +284,11 @@ class Task:
             arrived = success
             success = arrived & (total == 0)
             first_hit = (events > 0) & (task["total"] == 0)
-            reward -= challenges.toy_cost(self.xp, soles, task["layout"], events, peak, first_hit)
-            extra["toy_first_hit"] = first_hit
-            reward += 20.*success
+            adjustment, terms = challenges.toy_reward(
+                self.xp, soles, task["layout"], events, peak, first_hit, r[:, :2, 0],
+                task["stage"], total, arrived, extra.get("gate_reward", 0.*peak))
+            reward += adjustment
+            extra.update(terms, toy_first_hit=first_hit)
             extra.update(arrived=arrived, gentle=arrived & (total <= 2) & (worst <= 60.),
                          toy_events=events, toy_back_events=events*(task["stage"] == 2), toy_peak_n=peak)
             task = dict(task, total=total, worst=worst)

@@ -12,7 +12,7 @@ import time
 import torch
 
 from . import depth, domain, vision_dr
-from .challenges import MAX_STAIR_DIFFICULTY, MAX_STAIR_LEVEL
+from .challenges import MAX_STAIR_DIFFICULTY, MAX_STAIR_LEVEL, TOY_OBJECTIVE
 from .curriculum import Curriculum
 from .doctor import resolve_device
 from .env import T1Env
@@ -388,6 +388,9 @@ def run(args, server=False):
         raise ValueError(f"Missing checkpoint {source}")
     ckpt = torch.load(source, weights_only=True, map_location="cpu") if source else {}
     start, end, env, course = configure(args, ckpt, server)
+    if (args.resume and env["terrain"] == "toys"
+            and ckpt.get("training", {}).get("toy_objective") != TOY_OBJECTIVE):
+        raise ValueError(f"Toy reward and map targets changed. Use --init-from {source} with a new --out directory")
     if start >= end:
         print(f"Already at update {start}, target {end}. Use --until or --iterations to extend.")
         return
@@ -420,6 +423,8 @@ def run(args, server=False):
                torch=str(torch.__version__), **randomization,
                runtime=launch_metadata(args.device, torch.cuda),
                course=course.state() if course else None)
+    if env["terrain"] == "toys":
+        cfg["toy_objective"] = training["toy_objective"] = TOY_OBJECTIVE
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)
     (args.out / f"config_{start}.json").write_text(json.dumps(cfg, default=str, indent=2) + "\n")
     with ExitStack() as stack:

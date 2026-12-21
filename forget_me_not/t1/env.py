@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 import mujoco
 import numpy as np
 
+from .toy_map import toy_heights
 from . import challenges, depth, domain, gait, route, stair_speed, waypoint, vision_dr as vision
 
 _CAMERA_STEPS = 5
@@ -242,8 +243,11 @@ class T1Env:
         d = self.data
         r = d.xmat[self._base].reshape(3, 3)
         yaw = math.atan2(r[1, 0], r[0, 0])
-        c, s = math.cos(yaw), math.sin(yaw)
-        xy = _GRID @ [[c, s], [-s, c]] + d.qpos[:2]
+        if self._toys:
+            surface = toy_heights(np, d.qpos[:3], yaw, self.boxes)
+        else:
+            c, s = math.cos(yaw), math.sin(yaw)
+            surface = self.height_at(_GRID @ [[c, s], [-s, c]] + d.qpos[:2])
         fresh = self.steps % _CAMERA_STEPS == 0
         if self.visual is not None:
             pose = (d.xpos[self._base].copy(), r.copy())
@@ -298,7 +302,7 @@ class T1Env:
                      if self.stable else np.array([self.vx, 0, 0], dtype=np.float32)),
             depth=self._depth.copy(),
             fresh=fresh,
-            height=(self.height_at(xy) + 0.4 - d.qpos[2]).astype(np.float32),
+            height=(surface + 0.4 - d.qpos[2]).astype(np.float32),
             pose=np.array([*d.qpos[:3], yaw], dtype=np.float32),
             velocity=(r.T @ d.qvel[:3]).astype(np.float32),
         )
@@ -360,8 +364,9 @@ class T1Env:
         a = gait.clipped_action(action)
         d = self.data
         wp = self.command_mode == "waypoint"
+        stage = _STAGES.index(self.stage)
         if wp or self.stair_velocity:
-            before, stage = d.qpos[:2].copy(), _STAGES.index(self.stage)
+            before = d.qpos[:2].copy()
         if wp:
             index = self.wp_index
         if self.stair_velocity:
@@ -448,9 +453,12 @@ class T1Env:
         arrived = success
         first_hit = self.tick_events > 0 and self.tick_events == self.toy_count
         if self._toys:
-            reward -= challenges.toy_cost(np, soles, self.boxes, self.tick_events, self.tick_peak, first_hit)
+            adjustment, terms = challenges.toy_reward(
+                np, soles, self.boxes, self.tick_events, self.tick_peak, first_hit, R[:2, 0],
+                stage, self.toy_count, arrived, route_metrics.get("gate_reward", 0.))
+            reward += adjustment
+            route_metrics.update(terms)
             success = arrived and self.toy_count == 0
-            reward += 20.*success
         self.prev = a
         if self.stage == "back":
             progress = 1 + max(0, self.turn - x) / (self.turn - 0.08)

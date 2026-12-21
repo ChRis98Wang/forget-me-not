@@ -7,7 +7,8 @@ from statistics import fmean
 WINDOWS = (20, 100, 500)
 FAILURE_RATES = (("timeouts", "timeout_rate"), ("falls", "fall_rate"), ("outside", "outside_rate"))
 COUNTS = ("falls", "outside", "timeouts", "numeric_reset", "epa_reset", "toy_events", "toy_back_events",
-          "toy_first_hits", "timeout_out", "timeout_wait", "timeout_back", "timeout_home",
+          "toy_first_hits", "toy_first_back_hits", "toy_first_out_wait_hits",
+          "timeout_out", "timeout_wait", "timeout_back", "timeout_home",
           "timeout_cross", "exit_lateral", "exit_longitudinal", "exit_heading", "exit_pad",
           "exit_lat_back", "exit_out", "exit_wait", "exit_back", "toy_out_wait_events",
           "waypoint_hits", "waypoint_switches", "gates_paid")
@@ -16,6 +17,10 @@ MEANS = ("reward", "gait_match", "samples_per_s", "collect_s", "update_s", "appr
          "critic", "policy", "loss", "abs_y", "clip_fraction", "kl_stop", "ppo_steps",
          "last_minibatch_kl", "mean_abs_cmd_vx", "mean_abs_cmd_vy", "mean_abs_cmd_wz",
          "height_loss", "velocity_loss", "standing_loss", "odometer_loss")
+# Per-update means, independent of how many episodes happened to end.
+# Precision/recall are reported per update, not pooled confusion counts.
+TOY_MEANS = ("toy_near_cost", "toy_lookahead_cost", "toy_contact_cost", "toy_clean_gate",
+             "toy_map_loss", "toy_map_precision", "toy_map_recall", "toy_map_positive_rate")
 LATEST = ("level", "promotion_threshold", "promotion_streak", "last_window_rate",
           "window_episodes", "window_wins", "stair_height_cm", "total_samples",
           "peak_cuda_mib", "device_used_mib", "vision_ramp")
@@ -106,6 +111,10 @@ def _window(rows, previous):
         if observed:
             stats[key] = int(sum(observed))
     stats.update({k: _mean(rows, k) for k in MEANS})
+    for key in TOY_MEANS:
+        value = _mean(rows, key)
+        if value is not None:
+            stats[key] = value
     for key in ("episode_steps", "episode_return", "progress"):
         stats[key] = _weighted_mean(rows, key, "episodes")
     stats["mean_waypoint_hit_error_m"] = _weighted_mean(rows, "mean_waypoint_hit_error_m", "waypoint_hits")
@@ -219,7 +228,8 @@ def summarize(rows, config, fallback_target=None):
     # selected iteration must never substitute an older rollout's counters.
     row = rows.get(step, {})
     cutoff = {k: row[k] for k in ("episodes", "reward", "timeouts", "falls", "outside",
-                                  "level", "toy_events", "approx_kl") if k in row}
+                                  "level", "toy_events", "approx_kl", "toy_first_back_hits",
+                                  "toy_first_out_wait_hits", *TOY_MEANS) if k in row}
     event = _event(row, "successes", "success_rate")
     if event:
         cutoff.update(successes=event[0], success_rate=ratio(*event))

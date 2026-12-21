@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .toy_map import toy_heights
 from . import challenges, depth, gait, route, stair_speed, vision_dr, waypoint
 from .tof_reduce import reduce_depth
 from .env import _BASE_TURN, _CAMERA_STEPS, _GRID, _PIT, _RADII
@@ -166,11 +167,15 @@ class Task:
         r = data.xmat[:, self.base].reshape(-1, 3, 3)
         xyz, v = data.qpos[:, :3], data.qvel
         yaw = jnp.arctan2(r[:, 1, 0], r[:, 0, 0])
-        c, s = jnp.cos(yaw)[:, None], jnp.sin(yaw)[:, None]
-        gx, gy = _f32(_GRID).T
-        xy = jnp.stack((c*gx - s*gy, s*gx + c*gy), -1) + xyz[:, None, :2]
         layout, stones = task["layout"], task["stones"]
-        height = ground(xy, layout, stones, self.challenge) + .4 - xyz[:, 2:3]
+        if self.challenge == "toys":
+            surface = toy_heights(jnp, xyz, yaw, layout)
+        else:
+            c, s = jnp.cos(yaw)[:, None], jnp.sin(yaw)[:, None]
+            gx, gy = _f32(_GRID).T
+            xy = jnp.stack((c*gx - s*gy, s*gx + c*gy), -1) + xyz[:, None, :2]
+            surface = ground(xy, layout, stones, self.challenge)
+        height = surface + .4 - xyz[:, 2:3]
         phi = (2 * jnp.pi * task["phase"])[:, None]
         p = jnp.concatenate((v[:, 3:6], -r[:, 2], data.qpos[:, self.q] - _f32(gait.HOME),
                              v[:, self.qd], task["prev"], jnp.sin(phi), jnp.cos(phi)), -1)
@@ -293,9 +298,11 @@ class Task:
             arrived = success
             success = arrived & (total == 0)
             first_hit = (events > 0) & (task["total"] == 0)
-            reward -= challenges.toy_cost(jnp, soles, task["layout"], events, peak, first_hit)
-            extra["toy_first_hit"] = first_hit
-            reward += 20.*success
+            adjustment, terms = challenges.toy_reward(
+                jnp, soles, task["layout"], events, peak, first_hit, r[:, :2, 0],
+                task["stage"], total, arrived, extra.get("gate_reward", 0.*peak))
+            reward += adjustment
+            extra.update(terms, toy_first_hit=first_hit)
             extra.update(arrived=arrived, gentle=arrived & (total <= 2) & (worst <= 60.),
                          toy_events=events, toy_back_events=events*(task["stage"] == 2), toy_peak_n=peak)
             task = dict(task, total=total, worst=worst)

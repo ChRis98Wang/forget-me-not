@@ -287,6 +287,37 @@ def odometer_loss(prediction, target, done, *, packed=False):
     return delta + 10 * torch.stack(errors).square().mean()
 
 
+def toy_map_loss(pred, target, pose, fresh):
+    """Balanced local relief on each fresh camera frame, in metres.
+
+    The usual all-tick height loss still constrains absolute base height.
+    Remove the common vertical error here, so raising the whole prediction
+    cannot substitute for locating a toy. No new inputs to policy.act().
+    """
+    floor = .4 - pose[..., 2:3]
+    occupied = target - floor > .0125  # halfway to the shortest 25 mm toy
+    residual = pred - target
+    relief = residual - residual.mean(-1, keepdim=True)
+    err = F.smooth_l1_loss(relief, torch.zeros_like(relief), beta=.02, reduction="none")
+
+    def group(mask):
+        count = mask.sum(-1)
+        return (err*mask).sum(-1)/count.clamp_min(1), (count > 0).float()
+
+    toy, has_toy = group(occupied)
+    free, has_free = group(~occupied)
+    per_frame = (toy + free)/(has_toy + has_free)
+    # Equal weight per trajectory, independent of microbatch splits and resets.
+    loss = ((per_frame*fresh).sum(0)/fresh.sum(0).clamp_min(1)).mean()
+    valid = fresh[..., None]
+    found = (pred.detach() - floor > .0125) & valid
+    actual = occupied & valid
+    # Aggregate fractions before taking ratios across unequal microbatches.
+    return loss, dict(toy_map_loss=loss, map_tp=(found & actual).float().mean(),
+                      map_found=found.float().mean(), map_true=actual.float().mean(),
+                      map_valid=fresh.float().mean())
+
+
 def _loss(model, initial, batch, *, frames=None, cuts=None):
     if frames is None:
         out = replay(model, initial, batch)
@@ -308,6 +339,10 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
     stats = dict(loss=loss, policy=policy, critic=critic, height_loss=height, velocity_loss=velocity,
                  odometer_loss=odo, standing_loss=stationary, approx_kl=(ratio-1-logratio).mean(),
                  clip_fraction=((ratio - 1).abs() > .1).float().mean(), entropy=entropy)
+    if "toy_events" in batch:
+        aux, metrics = toy_map_loss(out["height"], batch["height"], batch["pose"], batch["fresh"])
+        loss = loss + 6.*aux
+        stats.update(metrics, loss=loss)
     return loss, {k: v.detach() for k, v in stats.items()}
 
 
@@ -383,7 +418,17 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
                      mean_waypoint_hit_error_m=(batch["waypoint_error_m"] * batch["waypoint_hit"]).sum()
                      / hits.clamp_min(1))
     if "toy_events" in batch:
-        stats.update(toy_first_hits=batch["toy_first_hit"].sum(),
+        tp, actual = stats.pop("map_tp"), stats.pop("map_true")
+        stats.update(toy_map_precision=tp/stats.pop("map_found").clamp_min(1.e-9),
+                     toy_map_recall=tp/actual.clamp_min(1.e-9),
+                     toy_map_positive_rate=actual/stats.pop("map_valid").clamp_min(1.e-9))
+        stats.update({k: batch[k].float().mean() for k in challenges.TOY_REWARD_KEYS})
+        # A rollout includes unfinished episodes. Count only the first
+        # transition to a dirty trip and attribute it to that tick's stage.
+        first = batch["toy_first_hit"].bool()
+        back = batch["toy_back_events"] > 0
+        stats.update(toy_first_hits=first.sum(), toy_first_back_hits=(first & back).sum(),
+                     toy_first_out_wait_hits=(first & ~back).sum(),
                      toy_events=batch["toy_events"].sum(), toy_back_events=batch["toy_back_events"].sum(),
                      toy_out_wait_events=(batch["toy_events"] - batch["toy_back_events"]).sum(),
                      toy_peak_n=batch["toy_peak_n"].max(), arrivals=batch["arrived"].sum(),

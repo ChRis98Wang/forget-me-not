@@ -17,6 +17,25 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(summarize(rows, {})["cutoff"], dict(episodes=0, reward=2.))
         self.assertEqual(summarize({}, {})["cutoff"], {})
 
+    def test_toy_diagnostics_average_available_updates_and_keep_exact_cutoff(self):
+        current = dict(toy_first_out_wait_hits=2, toy_first_back_hits=1,
+                       toy_near_cost=.04, toy_lookahead_cost=.008, toy_contact_cost=.03,
+                       toy_clean_gate=.005, toy_map_loss=.0009, toy_map_precision=.6,
+                       toy_map_recall=.4, toy_map_positive_rate=.08)
+        rows = {1: dict(episodes=5, toy_events=7),
+                2: dict(episodes=1, toy_events=1, toy_map_recall=0., toy_contact_cost=.01),
+                3: dict(episodes=0, **current)}
+        legacy = summarize({1: rows[1]}, {"challenge": "toys"})
+        self.assertFalse(current.keys() & legacy["windows"]["20"].keys())
+        self.assertFalse(current.keys() & legacy["cutoff"].keys())
+        view = summarize(rows, {"challenge": "toys"})
+        self.assertEqual(view["cutoff"], dict(episodes=0, **current))
+        for window in view["windows"].values():
+            for key, expected in dict(current, toy_map_recall=.2, toy_contact_cost=.02).items():
+                self.assertAlmostEqual(window[key], expected)
+        rows[4] = dict(episodes=0, toy_clean_gate=0.)
+        self.assertEqual(summarize(rows, {})["cutoff"], rows[4])
+
     def test_setup_only_exposes_supported_scalar_options(self):
         config = dict(engine="mjx-warp", profile="paper", steps=64, epochs=3, minibatches=8,
                       lr=3e-5, target_kl=.015, seed=0, adaptive_speed=False, speed=None,
