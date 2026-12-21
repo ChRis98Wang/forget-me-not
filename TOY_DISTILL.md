@@ -23,6 +23,8 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 
 按 [Lab 环境说明](LAB31.md) 处理 580 驱动的实验安装。训练在 FMN 的独立环境中运行，Toy 提供源代码和资产。物理图默认开启，先核对 `PASS T1 Lab toys-distill`、`physics_replays_this_iter`、`valid_samples` 和 `numeric_reset`。短测为 4 个环境的两轮更新，包含换场、教师控制、学生控制、存档和加载，每轮 12 个控制步。不会覆盖正式训练目录。小规模短测不代表大批量显存验收。
 
+若旧版在 `wp.capture_begin` 报 `Warp error: unknown stream`，更新本蒸馏分支并用新进程重跑上面的短测。相机构建 BVH 和渲染深度图都复用物理仿真已绑定的 Warp 流。默认 GPU 短测在两张地图上分别验证物理图，当前 Toy 版本每张地图执行 60 个物理步，其中 5 步预热，`physics_replays_this_iter` 应为 55。请保持 `--lab-graph` 开启。
+
 ## 先选教师
 
 支持完成 WM/FPM 预热且 FPM 已工作的 Waypoint Cat 快照。要求 `world_ik_v1`、`cat-smooth`、9×9、扇形航点、deploy、0.5 N 触碰后继续。只加载并冻结 Policy 和 FPM，保留原始教师的选点、IK 和动作修正。C 是候选。A、B 或其他同接口 Cat 存档也可比较。严格首碰终止的 Trot、直接关节动作分支和预热权重会被拒绝。

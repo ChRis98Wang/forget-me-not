@@ -98,6 +98,7 @@ class ToyCamera:
             raise ValueError("Expected v25 or off for camera randomization")
         wp.init()
         self.device = torch.device(device)
+        self._external_streams = {}
         self.visual = lab_tof.ActiveToF(count, seed, device, enhanced=True) if vision_dr == "v25" else None
         self.ticks = np.full(count, -1, np.int64)
         self.fresh_ids = []
@@ -120,8 +121,20 @@ class ToyCamera:
                                   wp.array(upper, dtype=wp.vec3, device=str(device)))
 
     def _stream(self):
-        if self.device.type == "cuda":
-            return wp.stream_from_torch(torch.cuda.current_stream(self.device))
+        if self.device.type != "cuda":
+            return None
+        current = torch.cuda.current_stream(self.device)
+        bound = wp.get_stream(str(current.device))
+        # distill.main owns this registration across camera and map lifetimes.
+        # In Warp 1.20.1 a second wrapper's destructor unregisters the same
+        # native handle, breaking the next ToyPhysics.capture().
+        if (bound.cuda_stream or 0) == current.cuda_stream:
+            return bound
+        # Standalone renderers may select a Torch stream without binding Warp.
+        # Retain their wrappers and still follow changes of the current stream.
+        if current not in self._external_streams:
+            self._external_streams[current] = wp.stream_from_torch(current)
+        return self._external_streams[current]
 
     def _render(self, origin, optical, ids):
         z = origin.new_empty((len(ids), depth.V25_HEIGHT, depth.V25_WIDTH))

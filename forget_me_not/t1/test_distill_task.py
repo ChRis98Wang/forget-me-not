@@ -2,15 +2,25 @@
 from importlib.util import find_spec
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import torch
 
-from .distill import options, probability
+from .distill import _verify_graph, options, probability
 
 
 class CliTest(unittest.TestCase):
+    def test_graph_smoke_requires_replay_on_each_new_layout(self):
+        sim = SimpleNamespace(ticks=60, graph_warmup_ticks=5, replays=55)
+        env = SimpleNamespace(sim=sim, cfg=SimpleNamespace(decimation=5))
+        _verify_graph(env, True, smoke_steps=12)
+        for sim.ticks, sim.replays in ((5, 0), (55, 50), (60, 54)):
+            with self.assertRaises(RuntimeError):
+                _verify_graph(env, True, smoke_steps=12)
+        _verify_graph(env, False, smoke_steps=12)
+
     def test_registration_and_schedule(self):
         root = Path(__file__).resolve().parents[2]
         for prefix in (["lab"], ["lab", "smoke"]):

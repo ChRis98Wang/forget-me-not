@@ -143,9 +143,16 @@ def _close(env):
         _release_cuda_pools(env.device)
 
 
-def _verify_graph(env, enabled):
-    if enabled and env.sim.replays != max(0, env.sim.ticks - env.sim.graph_warmup_ticks):
+def _verify_graph(env, enabled, *, smoke_steps=None):
+    if not enabled:
+        return
+    sim = env.sim
+    if sim.replays != max(0, sim.ticks - sim.graph_warmup_ticks):
         raise RuntimeError("Unexpected Toy physics CUDA graph replay count")
+    # Each smoke iteration starts a fresh layout, including a new camera.
+    # A zero-length or uncaptured run must not produce a misleading PASS.
+    if smoke_steps is not None and (sim.ticks != smoke_steps * env.cfg.decimation or not sim.replays):
+        raise RuntimeError(f"Toy smoke did not exercise the full physics graph: {sim.ticks} ticks, {sim.replays} replays")
 
 
 def evaluate(args):
@@ -273,7 +280,7 @@ def train(args, root):
             before = env.sim.replays
             t0 = time.perf_counter()
             initial, batch, scores = stream.collect(args.steps, (iteration - 1) * args.steps, beta)
-            _verify_graph(env, args.lab_graph)
+            _verify_graph(env, args.lab_graph, smoke_steps=args.steps if args.smoke else None)
             t1 = time.perf_counter()
             model.train()
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs)

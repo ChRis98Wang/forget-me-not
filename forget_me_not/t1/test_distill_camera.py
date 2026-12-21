@@ -1,7 +1,9 @@
 """Toy teacher geometry and student 10 Hz V25 observation contract."""
+import gc
 import importlib.util
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import mujoco
 import numpy as np
@@ -10,6 +12,8 @@ import torch
 from . import depth, lab_tof
 
 if importlib.util.find_spec("warp"):
+    import warp as wp
+
     from .distill_camera import ToyCamera
 else:
     ToyCamera = None
@@ -47,10 +51,47 @@ class ToyCameraTest(unittest.TestCase):
     def test_teacher_field_parity(self):
         self.reference("cpu")
 
+    def test_shared_stream_is_borrowed_and_standalone_stream_is_retained(self):
+        camera = ToyCamera([], 1, "cpu", 17, "off")
+        camera.device = torch.device("cuda:0")
+        shared = Mock(device=camera.device, cuda_stream=123)
+        other = Mock(device=camera.device, cuda_stream=456)
+        bound = SimpleNamespace(cuda_stream=123)
+        with patch.object(wp, "get_stream", return_value=bound), \
+                patch.object(torch.cuda, "current_stream", side_effect=[shared, other, shared, other]), \
+                patch.object(wp, "stream_from_torch") as wrap:
+            self.assertIs(camera._stream(), bound)
+            wrap.assert_not_called()
+            self.assertIs(camera._stream(), wrap.return_value)
+            self.assertIs(camera._stream(), bound)
+            self.assertIs(camera._stream(), wrap.return_value)
+            wrap.assert_called_once_with(other)
+
     @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
     def test_teacher_field_torch_stream(self):
         with torch.cuda.stream(torch.cuda.Stream()):
             self.reference("cuda:0")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "Requires CUDA")
+    def test_capture_after_render_and_layout_rebuild(self):
+        wp.init()
+        stream = torch.cuda.Stream(device="cuda:0")
+        shared = wp.stream_from_torch(stream)
+        with torch.cuda.stream(stream), wp.ScopedStream(shared):
+            src = torch.zeros(1, device="cuda:0")
+            dst = torch.empty_like(src)
+            x, y = wp.from_torch(src), wp.from_torch(dst)
+            for layout in (1, 2):
+                # Build the BVH, render, and release the old camera before
+                # capturing again on the stream held by the training loop.
+                self.reference("cuda:0")
+                gc.collect()
+                self.assertIs(wp.get_stream("cuda:0"), shared)
+                with wp.ScopedCapture(stream=shared, capture_mode=wp.CaptureMode.THREAD_LOCAL) as capture:
+                    wp.copy(y, x)
+                src.fill_(layout)
+                wp.capture_launch(capture.graph)
+                self.assertEqual(dst.item(), layout)
 
     def test_cadence_reset_and_snapshot(self):
         camera = ToyCamera([], 2, "cpu", 17, "off")
