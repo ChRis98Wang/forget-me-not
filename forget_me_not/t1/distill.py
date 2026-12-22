@@ -7,6 +7,7 @@ import importlib
 import json
 import math
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import time
@@ -14,18 +15,29 @@ import time
 
 TASK = "toys-distill"
 DEFAULT_AUX = dict(terrain_weight=.02, risk_weight=.05)
+# Numeric event tags for readers that cannot recover strings from scalars.
+TB_STATES = dict(task=(TASK,), curriculum=("fixed", "progressive"),
+                 course_decision=("collect", "hold", "pass", "promote", "complete"),
+                 profile=("small", "paper"), vision_dr=("off", "v25"))
 
 
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="./t1.sh lab toys-distill", description=__doc__)
     parser.add_argument("--toy-root", required=True, type=Path, help="Toy Cat C Lab checkout with assets/t1.xml")
     parser.add_argument("--teacher", action="append", type=Path, default=[],
-                        help="Frozen Waypoint Cat checkpoint. Repeat only with --eval-teacher.")
+                        help="Frozen Waypoint Cat checkpoint. Repeat with --eval-teacher or --select-teacher.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", type=Path, help="Resume a student latest.pt in its own directory")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
     mode.add_argument("--eval-teacher", action="store_true", help="Score teachers on equal first-episode budgets")
     mode.add_argument("--smoke", action="store_true", help="Two short updates in an isolated directory")
+    mode.add_argument("--select-teacher", action="store_true",
+                      help="Freeze and compare two or more teachers on matched 4/16/64/80-toy layouts")
+    parser.add_argument("--teacher-selection", type=Path, help="Use the verified winner in selection.json")
+    parser.add_argument("--demo-fraction", type=float,
+                        help="Fraction of lanes reserved for whole teacher episodes per map (new runs: 0.125)")
+    parser.add_argument("--swing-weight", type=float,
+                        help="Relative swing/stance joint imitation weight, normalized per step (new runs: 2)")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--profile", choices=("small", "paper"), default="paper")
     parser.add_argument("--vision-dr", choices=("v25", "off"), default="v25")
@@ -49,7 +61,26 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int, default=1250)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.select_teacher:
+        if args.toys is not None or args.layouts < 2 or len(args.teacher) < 2:
+            parser.error("--select-teacher requires multiple --teacher files, >=2 layouts and no --toys")
+        args.eval_teacher = True
     args.eval = args.eval_teacher or args.eval_student is not None
+    args.expected_sha = None
+    if args.teacher_selection:
+        if args.teacher or args.eval:
+            parser.error("--teacher-selection supplies the teacher for training. Do not mix with --teacher or eval")
+        choice = json.loads(args.teacher_selection.read_text())
+        winner = choice.get("winner")
+        if (choice.get("task") != TASK or not winner or not winner.get("eligible")
+                or not winner.get("sha256") or not winner.get("checkpoint")):
+            parser.error("No qualified frozen teacher in selection report")
+        args.teacher = [Path(winner["checkpoint"])]
+        args.expected_sha = winner["sha256"]
+    if args.demo_fraction is not None and not 0 <= args.demo_fraction < 1:
+        parser.error("--demo-fraction must be in [0,1)")
+    if args.swing_weight is not None and (not math.isfinite(args.swing_weight) or args.swing_weight <= 0):
+        parser.error("--swing-weight must be finite and positive")
     for key, default in DEFAULT_AUX.items():
         value = getattr(args, key)
         if value is not None and (not math.isfinite(value) or value < 0):
@@ -83,6 +114,8 @@ def options(argv=None):
                 args.anneal_iters, args.layout_iters, args.layouts) < 1 or not math.isfinite(args.lr)
             or args.lr <= 0 or (args.steps < 2 and args.lab_graph)):
         parser.error("Invalid size, schedule, seed, learning rate or toy count")
+    if not args.eval and not args.curriculum:
+        print("Fixed difficulty (--toys). Omit --toys on a new run for the student curriculum.", flush=True)
     if args.resume:
         args.resume = args.resume.resolve(strict=True)
         if args.resume.name != "latest.pt" or (args.out and args.out.resolve() != args.resume.parent):
@@ -213,6 +246,57 @@ def evaluate(args):
     (args.out / "evaluation.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
     for item in results:
         print(item["checkpoint"], json.dumps(item["summary"]), flush=True)
+    return summary
+
+
+def select(args):
+    """Snapshot each input once, including a latest.pt updated by atomic rename."""
+    from .distill_select import select_teacher
+
+    copies = []
+    seen = set()
+    for index, source in enumerate(args.teacher):
+        path = args.out.resolve() / f"candidate_{index}.pt"
+        with source.open("rb") as src, path.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+        sha = digest(path)
+        if sha in seen:
+            raise ValueError("Repeated teacher checkpoint. Supply distinct snapshots")
+        seen.add(sha)
+        copies.append(path)
+    reports = []
+    for toys in (4, 16, 64, 80):
+        level = argparse.Namespace(**vars(args))
+        level.toys, level.teacher = toys, copies
+        level.out = args.out / f"toys-{toys}"
+        level.out.mkdir()
+        reports.append(evaluate(level))
+    result = dict(task=TASK, **select_teacher(reports))
+    (args.out / "selection.json").write_text(json.dumps(result, indent=2, allow_nan=False))
+    print(json.dumps(result, allow_nan=False), flush=True)
+    if not result["winner"]:
+        raise RuntimeError(result["reason"])
+
+
+def _imitation_config(args, saved):
+    # A legacy resume must reproduce its objective and controller schedule.
+    for name, baseline, new in (("demo_fraction", 0., .125), ("swing_weight", 1., 2.)):
+        if getattr(args, name) is None:
+            setattr(args, name, saved.get(name, baseline) if args.resume else new)
+    if args.smoke:
+        args.demo_fraction = 0.  # exercise autonomous control on the second smoke map
+    return {k: getattr(args, k) for k, old in (("demo_fraction", 0.), ("swing_weight", 1.))
+            if getattr(args, k) != old}
+
+
+def _progress(out, start, through, status, error=None):
+    data = dict(status=status, start=start, through=through)
+    if error:
+        data["error"] = type(error).__name__
+    path = out / "progress.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, allow_nan=False) + "\n")
+    tmp.replace(path)
 
 
 def _aux_config(args, saved):
@@ -249,7 +333,7 @@ def _training_modules(model, args, teacher, checkpoint=None):
 def train(args, root):
     import torch
     from .distill_env import scene
-    from .distill_course import Course
+    from .distill_course import Course, STREAK, WINDOW
     from .distill_loss import update_student
     from .distill_policy import FORMAT, JointStudent
     from .distill_rollout import Stream
@@ -258,10 +342,13 @@ def train(args, root):
     model, ck = read_student(args.resume) if args.resume else (None, {})
     saved = ck.get("config", {})
     auxiliary = _aux_config(args, saved)
+    imitation = _imitation_config(args, saved)
     teacher = load_teacher(args.teacher[0], risk=args.risk_weight > 0)
+    if args.expected_sha is not None and teacher.sha256 != args.expected_sha:
+        raise ValueError("Selected teacher file changed after evaluation")
     config = {k: getattr(args, k) for k in ("profile", "num_envs", "steps", "seed", "toys", "layout_iters",
                                             "lr", "teacher_only_iters", "anneal_iters", "vision_dr")}
-    config.update(auxiliary, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
+    config.update(auxiliary, **imitation, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
                   teacher_iteration=teacher.iteration, robot_sha256=digest(root / "assets/t1.xml"))
     optimizer = heads = writer = env = stream = None
     start = 0
@@ -294,7 +381,9 @@ def train(args, root):
         from torch.utils.tensorboard import SummaryWriter
         writer = SummaryWriter(str(args.out), purge_step=start + 1 if start else None)
     print(json.dumps(dict(out=str(args.out), **config, course=asdict(course) if course else None)), flush=True)
+    through = start or None
     try:
+        _progress(args.out, start, through, "starting")
         for iteration in range(start + 1, args.until + 1):
             layout = course.layout if course else (iteration - 1) // args.layout_iters
             toys = course.toys if course else args.toys
@@ -311,7 +400,8 @@ def train(args, root):
                     model = JointStudent(args.profile, env.legs.lo, env.legs.hi).to(args.device)
                     optimizer, heads = _training_modules(model, args, teacher)
                 _model_limits(model, env.legs)
-                stream = Stream(env, teacher, model, seed, args.vision_dr)
+                stream = Stream(env, teacher, model, seed, args.vision_dr,
+                                demo_fraction=args.demo_fraction)
 
             env.begin_rollout(iteration)
             beta = probability(args, iteration)
@@ -324,7 +414,8 @@ def train(args, root):
             _verify_graph(env, args.lab_graph, smoke_steps=args.steps if args.smoke else None)
             t1 = time.perf_counter()
             model.train()
-            metrics = update_student(model, optimizer, initial, batch, args.batch_envs, heads=heads)
+            metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
+                                     heads=heads, swing_weight=args.swing_weight)
             del batch, initial
             if not metrics["student_updates"]:
                 raise RuntimeError("No valid teacher samples in rollout")
@@ -332,9 +423,18 @@ def train(args, root):
                 torch.cuda.current_stream().synchronize()
             t2 = time.perf_counter()
             fraction = scores.pop("teacher_fraction")
+            demos = scores.pop("teacher_only")
             window = course.advance(scores, iteration, args.layout_iters) if course else {}
+            if course:
+                window.update(course_window=WINDOW, course_required_streak=STREAK)
             record = dict(iteration=iteration, seed=seed, toys=toys, teacher_probability=beta,
-                          **window,
+                          task=TASK, curriculum="progressive" if course else "fixed", **window,
+                          teacher_iteration=teacher.iteration, teacher_only_iters=args.teacher_only_iters,
+                          anneal_iters=args.anneal_iters, teacher_demo_lanes=stream.demo_count,
+                          demo_fraction=args.demo_fraction, swing_weight=args.swing_weight, teacher_only=demos,
+                          profile=args.profile, vision_dr=args.vision_dr, dr_profile="deploy",
+                          terrain_weight=args.terrain_weight, risk_weight=args.risk_weight,
+                          num_envs=args.num_envs, rollout=args.steps, elapsed_s=round(t2 - t0, 5),
                           student_only=scores, teacher_fraction=fraction,
                           physics_graph_replays=env.sim.replays, physics_replays_this_iter=env.sim.replays - before,
                           sample_s=round(t1 - t0, 5), update_s=round(t2 - t1, 5),
@@ -346,10 +446,12 @@ def train(args, root):
                 print(line, file=f)
             print(line, flush=True)
             if writer:
-                for group, entries in (("train", record), ("student_only", scores)):
+                for group, entries in (("train", record), ("student_only", scores), ("teacher_only", demos)):
                     for name, value in entries.items():
                         if isinstance(value, (int, float)):
                             writer.add_scalar(f"{group}/{name}", value, iteration)
+                        elif group == "train" and name in TB_STATES:
+                            writer.add_scalar(f"ToyState/{name}", TB_STATES[name].index(value), iteration)
             decided = course and window["course_decision"] != "collect"
             if decided or iteration == args.until or iteration % args.save_every == 0 or iteration == 1:
                 payload = dict(format=FORMAT, profile=args.profile, frequency=teacher.frequency, iteration=iteration,
@@ -361,10 +463,16 @@ def train(args, root):
                     resume["course"] = asdict(course)
                 save(args.out / "latest.pt", resume)
                 save(args.out / "student.pt", payload)
+                through = iteration
+                _progress(args.out, start, through, "running")
         if args.smoke:
             from .distill_policy import JointController
             JointController.from_checkpoint(args.out / "student.pt")
             print(f"PASS T1 Lab toys-distill | {args.device} | {args.out}", flush=True)
+        _progress(args.out, start, through, "finished")
+    except Exception as error:
+        _progress(args.out, start, through, "error", error)
+        raise
     finally:
         if writer:
             writer.close()
@@ -388,7 +496,9 @@ def main(argv=None):
     wp.init()
 
     def run():
-        if args.eval:
+        if args.select_teacher:
+            select(args)
+        elif args.eval:
             evaluate(args)
         else:
             train(args, root)

@@ -10,7 +10,7 @@
 git clone -b experiment/isaaclab-3.1-toy-distill https://github.com/ChRis98Wang/forget-me-not.git fmn-distill
 git clone -b experiment/isaaclab-3.1-cat-c-dr https://github.com/ChRis98Wang/toy.git toy-cat-lab
 export TOY_ROOT="$PWD/toy-cat-lab"
-git -C "$TOY_ROOT" checkout --detach d3f4b63a37921a6188216f80ac68be7498426eab
+git -C "$TOY_ROOT" checkout --detach 1bfeb69f4ee754d8e4ad36e61b31fa17042d3a93
 cd fmn-distill
 # 新检出缺少 XML 时，放入教师使用的资产。现有文件保留。
 cp -n /path/to/teacher/assets/t1.xml "$TOY_ROOT/assets/t1.xml"
@@ -25,7 +25,31 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 
 若旧版在 `wp.capture_begin` 报 `Warp error: unknown stream`，更新本蒸馏分支并用新进程重跑上面的短测。相机构建 BVH 和渲染深度图都复用物理仿真已绑定的 Warp 流。默认 GPU 短测在两张地图上分别验证物理图，当前 Toy 版本每张地图执行 60 个物理步，其中 5 步预热，`physics_replays_this_iter` 应为 55。请保持 `--lab-graph` 开启。
 
-## 先选教师
+## 先比较两份 C-DR，再用胜出的教师蒸馏
+
+在本分支已可运行的 Lab 环境执行。设置 `TOY_ROOT` 为含 `assets/t1.xml` 的 Toy C-DR 检出，`FRESH_PT` 和 `TRANSFER_PT` 指向两份真实的教师权重，按分配只暴露一张空闲卡。训练日志的末轮可能晚于最近权重，候选的轮次和 SHA-256 以实际读到的文件为准。选择前会在新目录中复制每份权重一次，后续同一路径的原子换档不会改变对比。
+
+```bash
+run="runs/cat-compare-$(date +%s)"
+./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --select-teacher \
+  --teacher "$FRESH_PT" --teacher "$TRANSFER_PT" \
+  --seed 890001 --layouts 3 --num-envs 256 --out "$run" &&
+./t1.sh lab smoke toys-distill --toy-root "$TOY_ROOT" --teacher-selection "$run/selection.json" &&
+./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --teacher-selection "$run/selection.json" \
+  --num-envs 256 --steps 32 --batch-envs 32 --until 50000 --out "${run}-student"
+```
+
+每份教师在 4、16、64、80 玩具各测 3 个相同布局，每个布局 256 个首回合。先排除数值故障及未达到学生首档门槛的教师，再按四档轻碰达标率等权平均排序，同分比较无碰到达和到达。80 只参与选师，学生课程档位保持原样。分档结果在 `toys-*/evaluation.json`。若均未达标，保留 `selection.json` 诊断结果，停止自动串联。也可直接用下文的 `--teacher` 指定一份已验证权重。选师目录要保留在原位置，正式训练或续训前会校验所选快照的 SHA-256。
+
+### 观察学生是否学到了摆腿和前进
+
+- 新训练每张地图随机保留约 12.5% 的环境做整回合教师示范，始终至少留一个非固定环境。其余环境按原来的接管概率退火。每回合只由一方控制，双方经历的状态都有教师动作标签。短测第二张图专测学生接管，关闭保留示范。
+- 新训练按教师目标时刻的四足时钟给摆动腿 2 倍、支撑腿 1 倍的关节模仿权重。每个控制步除以四腿权重之和。对照用 `--demo-fraction 0 --swing-weight 1`。两项均为待验证的训练参数，旧存档续训沿用旧值。与权重不同的教师比较时从新目录开始。
+- 学生实际接管状态的误差看 `student_mae_rad`，教师示范状态看 `teacher_mae_rad`。摆动和支撑看 `swing_mae_rad`、`stance_mae_rad`。将总体 `joint_mae_rad` 和照抄上次关节指令的 `copy_mae_rad` 在同一批有效样本上比较。只有误差下降且纯学生到达、轻碰改善，才支持替换基线。
+- `teacher_only` 与 `student_only` 分开记录。示范环境与学生环境不同，在线统计用来诊断，正式比较仍需同种子的独立评估。首档先用下方的独立验证命令并将两侧都设为 `--toys 4`。新目录训练时切勿传 `--toys 4`。
+- 监控器读取 `metrics.jsonl` 或 TensorBoard。仅当两份权重都写完时更新 `progress.json` 的 `through`。若接管退火后反复超时，先核对复制上帧基线、摆腿误差与学生落地表现。高程和风险仅作训练监督，不会增加学生输入。
+
+## 单档评估教师
 
 支持完成 WM/FPM 预热且 FPM 已工作的 Waypoint Cat 快照。要求 `world_ik_v1`、`cat-smooth`、9×9、扇形航点、deploy、0.5 N 触碰后继续。教师评估只加载并冻结 Policy 和 FPM，保留原始教师的选点、IK 和动作修正。蒸馏开启风险监督时还会尝试加载冻结的 ContactRisk。C 是候选。A、B 或其他同接口 Cat 存档也可比较。严格首碰终止的 Trot、直接关节动作分支和预热权重会被拒绝。
 
@@ -75,7 +99,7 @@ export TEACHER="$C_TEACHER"  # 可换为上一步选出的冻结存档
   --out runs/cat_student
 ```
 
-默认 paper 模型、Adam 1e-4、每 100 轮换地图并重置记忆，种子从 31517 开始，每 100 轮及首末轮存盘。前 250 轮由教师执行。之后 1250 轮线性降低新回合选择教师的概率，每回合只由一方控制。学生接管后教师仍在学生实际访问的状态上给出监督。初始参数是试验起点，未在目标 GPU 调优。显存紧张先减小 `--batch-envs`，保留完整时序。吞吐看 `sample_s`、`update_s`、`steps_per_second`，计时不含建场与存盘。CUDA Graph 用于物理，学生更新走 FMN 的 packed 序列回放。
+默认 paper 模型、Adam 1e-4、每 100 轮换地图并重置记忆，种子从 31517 开始，每 100 轮及首末轮存盘。前 250 轮由教师执行。之后 1250 轮线性降低非固定环境中新回合选择教师的概率，每回合只由一方控制。学生接管后教师仍在学生实际访问的状态上给出监督。初始参数是试验起点，未在目标 GPU 调优。显存紧张先减小 `--batch-envs`，保留完整时序。吞吐看 `sample_s`、`update_s`、`steps_per_second`，计时不含建场与存盘。CUDA Graph 用于物理，学生更新走 FMN 的 packed 序列回放。
 
 - `dr_resolved.json` 记录首个场景的物理参数读回、相机随机域和资产指纹。
 - `metrics.jsonl` 和 TensorBoard 记录角度 MAE/RMSE、里程计损失、实际教师控制比例。角度误差涵盖所有有效带标签状态。`student_only` 只计学生独立完成的回合，分母为零时不显示成功率。

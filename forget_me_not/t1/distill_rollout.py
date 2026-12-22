@@ -29,13 +29,19 @@ def report(totals):
 class Stream:
     """Keep memories and control authority across truncations, never across episodes."""
 
-    def __init__(self, env, teacher, model, seed, vision_dr):
+    def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0.):
         self.env, self.teacher, self.model = env, teacher, model
         n = env.num_envs
         self.reset = torch.ones(n, device=env.device, dtype=torch.bool)
         self.no_reset = np.zeros(n, dtype=bool)
         self.takeover = torch.zeros_like(self.reset)
         self.rng = torch.Generator(device=env.device).manual_seed(seed + 301)
+        # A fixed subset per layout keeps whole demonstration trajectories in
+        # the data even after the hand-off. Never replace a student mid-episode.
+        self.demo_count = min(n - 1, round(n * demo_fraction))
+        self.demo = torch.zeros_like(self.reset)
+        if self.demo_count:
+            self.demo[torch.randperm(n, device=env.device, generator=self.rng)[:self.demo_count]] = True
         self.previous_pose = None
         if model is not None:
             self.state = model.initial(n)
@@ -79,9 +85,12 @@ class Stream:
                 # states with the teacher too, without switching mid-stride.
                 if legs.did_reset:
                     use = torch.rand(self.reset.shape, device=self.env.device, generator=self.rng) < beta
-                    self.takeover = torch.where(self.reset, use, self.takeover)
+                    self.takeover = torch.where(self.reset, use | self.demo, self.takeover)
                 command = torch.where(self.takeover[:, None], expert, command)
-                row.update(teacher=expert, valid=~legs.external_block & torch.isfinite(expert).all(-1))
+                # Only supervision consumes the phase mask. Align with the
+                # next-phase target computed by Teacher.angles.
+                stance, _, _ = legs.task.gait.clock(legs.task.advance(legs.phase))
+                row.update(swing=~stance, takeover=self.takeover, teacher=expert, valid=~legs.external_block & torch.isfinite(expert).all(-1))
         self.env.step(command)
         self.reset = row["done"] = legs.transition["done"]
         if self.model is not None and self.teacher is not None:
@@ -101,17 +110,19 @@ class Stream:
     def collect(self, steps, control_steps, beta):
         initial = self.state.detach()
         rows = []
-        summaries, controls = [], []
+        summaries, demos = [], []
         for tick in range(steps):
             rows.append(self._step(control_steps + tick, beta))
             # Separate student-only episodes even during the hand-off.
             summaries.append(episode_totals(self.env.legs.info, self.reset & ~self.takeover))
-            controls.append(self.takeover)
+            demos.append(episode_totals(self.env.legs.info, self.reset & self.takeover))
         batch = {k: torch.stack([r[k] for r in rows]) for k in rows[0]}
         if self.env.rejected:
             batch["valid"][:, sorted(self.env.rejected)] = False
-        stats = report(torch.stack(summaries).sum(0))
-        stats["teacher_fraction"] = torch.stack(controls).float().mean().item()
+        totals = torch.stack((torch.stack(summaries).sum(0), torch.stack(demos).sum(0)))
+        stats = report(totals[0])
+        stats["teacher_only"] = report(totals[1])
+        stats["teacher_fraction"] = batch["takeover"].float().mean().item()
         return initial, batch, stats
 
     @torch.no_grad()

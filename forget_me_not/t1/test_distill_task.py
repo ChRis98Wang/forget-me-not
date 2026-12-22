@@ -107,11 +107,22 @@ class DirectTaskTest(unittest.TestCase):
         self.assertEqual(batch["contact_target"].shape, (5, 3))
         self.assertNotIn("teacher_risk", batch)
         self.assertEqual(stats["episodes"], 3)
+        self.assertEqual(stats["teacher_only"]["episodes"], 3)
+        self.assertEqual(batch["takeover"][:, 0].tolist(), [True, True, False, False, False])
         self.assertEqual(batch["done"][:, 0].tolist(), [False, True, False, False, True])
         self.assertTrue(batch["fresh"][2].all())
         self.assertFalse(batch["motion"][2].any())
         self.assertTrue(batch["valid"].all())
         self.assertFalse(initial.any())
+
+        env.reset()
+        stream = Stream(env, teacher, JointStudent("small", legs.lo, legs.hi), 77, "off", demo_fraction=1/3)
+        _, batch, stats = stream.collect(6, 0, 0.)
+        self.assertEqual(stream.demo_count, 1)
+        self.assertTrue((batch["takeover"] == stream.demo).all())
+        self.assertEqual((stats["episodes"], stats["teacher_only"]["episodes"]), (4, 2))
+        self.assertEqual(stats["timeouts"], 4)
+        self.assertEqual(batch["swing"].shape, (6, 3, 4))
 
 
 if __name__ == "__main__":
