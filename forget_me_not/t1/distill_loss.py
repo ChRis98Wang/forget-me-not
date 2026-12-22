@@ -1,14 +1,16 @@
-"""Supervised replay of the T1 direct-angle student on teacher-labelled rollouts."""
+"""Teacher-labelled recurrent replay, optionally combined with on-policy PPO."""
 import math
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
+from . import distill_ppo
 from .packed import integrated_steps, packed_replay
 
 
-def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.):
+def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
+               *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1.):
     # Keep privileged tensors outside the actor, including during replay.
     inputs = {k: batch[k] for k in ("proprio", "command", "depth", "fresh", "done", "choice")}
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
@@ -26,8 +28,12 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         joint = joint.sum()
     else:
         joint = joint.mean(-1).sum()
+    # Compare adjacent bounded commands. Each pair uses two predictions from
+    # this replay, so both ends get gradients, including on demonstration lanes.
+    mean = out["mean"] if delta_weight else out["mean"].detach()
+    command = torch.where(valid, model.decode(mean), 0.)
     with torch.no_grad():
-        error = torch.where(valid, model.decode(out["mean"]), 0.) - target
+        error = command - target
         mae = error.abs().mean(-1).sum()
         mse = error.square().mean(-1).sum()
         diagnostics = {}
@@ -56,72 +62,123 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     odometer = torch.where(valid, odometer, 0.).mean(-1).sum()
     total = joint + odometer
     stats = dict(joint_loss=joint.detach(), odometer_loss=odometer.detach(), joint_mae_rad=mae, mse=mse, **diagnostics)
+    if delta_weight:
+        diff = command.diff(dim=0) - target.diff(dim=0)
+        diff = torch.where(batch["delta_pair"][..., None], diff, 0.)
+        delta = F.smooth_l1_loss(diff, torch.zeros_like(diff), beta=.05, reduction="none")
+        delta = delta.mean(-1).sum() * delta_scale
+        total = total + delta_weight * delta
+        stats.update(delta_loss=delta.detach(), delta_mae_rad=diff.detach().abs().mean(-1).sum() * delta_scale)
     if heads is not None:
         predictions = heads(out["memory"], inputs["proprio"] * model.scale)
         cost, metrics = heads.loss_sums(predictions, batch, frame_scale)
         total = total + cost
         stats.update(metrics)
+    if ppo is not None:
+        cost, metrics = distill_ppo.loss_sums(model, out["mean"], batch, ppo)
+        total = total + cost * ppo_scale
+        stats.update({k: v * ppo_scale for k, v in metrics.items()})
     return total, dict(stats, loss=total.detach())
 
 
-def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.):
-    """One update across all valid teacher ticks. Preserve each lane's full history.
+def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
+                   delta_weight=0., ppo=None):
+    """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
     yaw frame, zero at episode start. done[t] resets memory after action t.
+    PPO uses only autonomous samples. With none, keep one supervised update.
     """
     if batch_envs < 1:
         raise ValueError("batch_envs must be positive")
     shape = batch["valid"].shape
     if not math.isfinite(swing_weight) or swing_weight <= 0:
         raise ValueError("swing_weight must be positive and finite")
+    if not math.isfinite(delta_weight) or delta_weight < 0:
+        raise ValueError("delta_weight must be non-negative and finite")
     if "swing" in batch or swing_weight != 1.:
         if ("swing" not in batch or batch["swing"].dtype != torch.bool
                 or batch["swing"].shape != (*shape, 4)):
             raise ValueError("Expected a boolean swing mask per time, lane and leg")
     if (len(shape) != 2 or shape[1] != len(initial) or batch["valid"].dtype != torch.bool
+            or batch["done"].shape != shape or batch["done"].dtype != torch.bool
             or batch["teacher"].shape != (*shape, 12) or batch["motion"].shape != (*shape, 3)):
         raise ValueError("Expected valid[T,N] bool, teacher[T,N,12] and motion[T,N,3]")
+    if ppo is not None and not ppo.weight:
+        ppo = None
+    if "takeover" in batch or ppo is not None:
+        if "takeover" not in batch or batch["takeover"].shape != shape or batch["takeover"].dtype != torch.bool:
+            raise ValueError("Expected a boolean takeover mask per time and lane")
     optimizer.zero_grad(set_to_none=True)
     # One device-to-host copy for all recurrent boundaries and frame counts.
-    fresh, done, valid = torch.stack((batch["fresh"], batch["done"], batch["valid"])).cpu().numpy()
+    flags = [batch["fresh"], batch["done"], batch["valid"]]
+    if delta_weight:
+        pair = batch["valid"][1:] & batch["valid"][:-1] & ~batch["done"][:-1]
+        if "takeover" in batch:
+            pair &= batch["takeover"][1:] == batch["takeover"][:-1]
+        batch = dict(batch, delta_pair=pair)
+        flags.append(F.pad(pair, (0, 0, 1, 0)))
+    if ppo is not None:
+        flags.append(batch["valid"] & ~batch["takeover"])
+    fresh, done, valid, *counts = torch.stack(flags).cpu().numpy()
     samples = int(valid.sum())
     if not samples:
         return dict(valid_samples=0, student_updates=0)
+    pairs = int(counts[0].sum()) if delta_weight else 0
+    autonomous = int(counts[-1].sum()) if ppo is not None else 0
+    if autonomous:
+        batch = dict(batch, **distill_ppo.prepare(model, batch, autonomous, ppo))
+    # Only the final bootstrap is lane-major. It has already been consumed.
+    data = {k: v.detach() for k, v in batch.items() if k != "bootstrap"}
     arrivals = fresh.sum(0)
-    # Normalize both losses over the whole rollout, independently of splits
+    # Normalize each loss over the whole rollout, independently of splits
     # and of asynchronous camera arrival counts.
     frame_count = int((fresh & valid).sum())
     frame_scale = samples / max(frame_count, 1)
-    stats = {}
+    chunks = []
+    usable = valid.any(axis=0)
     for start in range(0, len(initial), batch_envs):
         rows = slice(start, start + batch_envs)
-        if not valid[:, rows].any():
+        if not usable[rows].any():
             continue
-        frames = max(1, int(arrivals[rows].max()))
-        cuts = (np.flatnonzero(done[:-1, rows].any(axis=1)) + 1).tolist()
-        data = {key: value[:, rows].detach() for key, value in batch.items()}
-        loss, metrics = _loss_sums(model, initial[rows], data, frames, cuts, heads, frame_scale, swing_weight)
-        (loss / samples).backward()
-        for name, value in metrics.items():
-            stats[name] = stats.get(name, 0.) + value
+        # A quarantined lane may have corrupt sensor or memory tensors.
+        # Drop it before the network: zero times NaN can poison a weight gradient.
+        host = rows
+        if not usable[rows].all():
+            host = start + np.flatnonzero(usable[rows])
+            rows = torch.as_tensor(host, device=initial.device)
+        frames = max(1, int(arrivals[host].max()))
+        cuts = (np.flatnonzero(done[:-1, host].any(axis=1)) + 1).tolist()
+        chunks.append((rows, frames, cuts))
 
-    # Separate optimizer groups keep supervised odometry from rescaling the
-    # action gradient. Check all groups and metrics before advancing Adam.
-    norms = []
-    for group in optimizer.param_groups:
-        params = [p for p in group["params"] if p.grad is not None]
-        if params:
-            norms.append(torch.nn.utils.clip_grad_norm_(params, 1.))
-    stats["grad_norm"] = torch.stack(norms).norm()
-    values = torch.stack(list(stats.values())).cpu().tolist()
-    if not all(math.isfinite(x) for x in values):
+    applied = 0
+    stopped = False
+    for _ in range(ppo.epochs if autonomous else 1):
         optimizer.zero_grad(set_to_none=True)
-        raise FloatingPointError("Non-finite student loss, angle error or gradient")
-    optimizer.step()
-    result = dict(zip(stats, values))
+        stats = {}
+        for rows, frames, cuts in chunks:
+            chunk = {key: value[:, rows] for key, value in data.items()}
+            loss, metrics = _loss_sums(
+                model, initial[rows], chunk, frames, cuts, heads, frame_scale, swing_weight,
+                delta_weight=delta_weight, delta_scale=samples / max(pairs, 1),
+                ppo=ppo if autonomous else None, ppo_scale=samples / max(autonomous, 1))
+            (loss / samples).backward()
+            for name, value in metrics.items():
+                stats[name] = stats.get(name, 0.) + value
+        result = _checked_gradients(optimizer, stats, ppo.max_grad_norm if autonomous else 1.)
+        if autonomous and ppo.target_kl and result["ppo_approx_kl"] / samples > ppo.target_kl:
+            optimizer.zero_grad(set_to_none=True)
+            stopped = True
+            break
+        optimizer.step()
+        applied += 1
+
     norm = result.pop("grad_norm")
     extra = {}
+    if delta_weight:
+        extra["delta_pairs"] = pairs
+    if ppo is not None:
+        extra.update(ppo_samples=autonomous, ppo_epochs=applied if autonomous else 0, ppo_kl_stop=stopped)
     for name in ("swing", "stance", "teacher", "student"):
         if name + "_count" in result:
             count = int(result.pop(name + "_count"))
@@ -139,4 +196,20 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         result["risk_teacher_fraction"] = heads.teacher_fraction if "teacher_risk" in batch else 0.
     rmse = math.sqrt(result.pop("mse"))
     return dict(result, **extra, joint_rmse_rad=rmse, grad_norm=norm,
-                valid_samples=samples, student_updates=1)
+                valid_samples=samples, student_updates=applied)
+
+
+def _checked_gradients(optimizer, stats, max_norm):
+    # Separate optimizer groups keep supervised odometry from rescaling the
+    # action gradient. Check all groups and metrics before advancing Adam.
+    norms = []
+    for group in optimizer.param_groups:
+        params = [p for p in group["params"] if p.grad is not None]
+        if params:
+            norms.append(torch.nn.utils.clip_grad_norm_(params, max_norm))
+    stats["grad_norm"] = torch.stack(norms).norm()
+    values = torch.stack(list(stats.values())).cpu().tolist()
+    if not all(math.isfinite(x) for x in values):
+        optimizer.zero_grad(set_to_none=True)
+        raise FloatingPointError("Non-finite student loss, angle error or gradient")
+    return dict(zip(stats, values))

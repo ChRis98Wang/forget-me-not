@@ -82,6 +82,7 @@ class Episodes:
     def __init__(self, count, seed, preset):
         describe(preset)
         self.preset = preset
+        self.light_probability = _LIGHT_PROBABILITY
         self.rng = [np.random.default_rng([seed + i, 0x544F46]) for i in range(count)]
         fields = _RANGES["deploy"]
         if preset == "v25":
@@ -104,7 +105,7 @@ class Episodes:
             for i in np.flatnonzero(mask):
                 rng, p = self.rng[i], self.params
                 p["key"][i] = rng.integers(2**32, dtype=np.uint32)
-                heavy = rng.random() >= _LIGHT_PROBABILITY
+                heavy = rng.random() >= self.light_probability
                 strength = ramp if heavy else 0.
                 p["heavy"][i], p["strength"][i] = heavy, strength
                 limits = {k: low + strength * (high - low) for k, (low, high) in _V25_LIMITS.items()}

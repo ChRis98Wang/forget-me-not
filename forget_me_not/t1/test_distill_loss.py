@@ -85,6 +85,39 @@ class DistillLossTests(unittest.TestCase):
         self.assertAlmostEqual(stats["joint_mae_rad"], (self.model.hi - self.model.home).mean().item(), places=5)
         self.assertTrue((bias < 40.).all())
 
+    def test_command_deltas_skip_gaps_resets_and_control_switches(self):
+        m, b = self.model, self.batch
+        b["takeover"] = torch.zeros_like(b["valid"])
+        b["takeover"][3:6, 0] = True
+        b["valid"][4, 2] = False
+        b["teacher"][4, 2] = torch.nan
+        b["teacher"].requires_grad_()
+        with torch.no_grad():
+            mean = train.replay(m, self.initial, b)["mean"]
+            delta_error = m.decode(mean).diff(dim=0) - b["teacher"].diff(dim=0)
+            include = torch.ones(7, 3, dtype=torch.bool)
+            include[[2, 5], 0] = False  # handoffs into and out of demonstration
+            include[2, 1] = False      # done at tick 2
+            include[[3, 4], 2] = False  # missing label at tick 4
+            error = delta_error[include]
+            expected = torch.nn.functional.smooth_l1_loss(error, torch.zeros_like(error), beta=.05)
+        optimizer = train.make_optimizer(m, 0.)
+        for width in (3, 1):
+            stats = update_student(m, optimizer, self.initial, b, width, delta_weight=.45)
+            self.assertEqual(stats["delta_pairs"], 16)
+            self.assertAlmostEqual(stats["delta_mae_rad"], error.abs().mean().item(), places=6)
+            self.assertAlmostEqual(stats["delta_loss"], expected.item(), places=6)
+            self.assertAlmostEqual(stats["loss"], stats["joint_loss"] + stats["odometer_loss"]
+                                   + .45 * stats["delta_loss"], places=5)
+        self.assertIsNone(b["teacher"].grad)
+
+    def test_no_adjacent_commands(self):
+        b = {k: v[:1] for k, v in self.batch.items()}
+        stats = update_student(self.model, self.optimizer, self.initial, b, delta_weight=1.)
+        self.assertEqual((stats["delta_pairs"], stats["delta_loss"]), (0, 0.))
+        with self.assertRaises(ValueError):
+            update_student(self.model, self.optimizer, self.initial, b, delta_weight=float("nan"))
+
 
 if __name__ == "__main__":
     unittest.main()

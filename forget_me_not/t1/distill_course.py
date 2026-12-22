@@ -13,6 +13,28 @@ STREAK = 2
 BOOST_ITERS = 50
 
 
+def domain_mix(toys, progressive):
+    """Probabilities at episode reset, never scale sensor readings mid-stride."""
+    if not progressive or toys >= 64:
+        return .75, .70
+    if toys <= 8:
+        return .20, .30
+    if toys <= 20:
+        return .40, .50
+    return .60, .70
+
+
+def gate_band(toys):
+    """Nominal targets and absolute floors under weak teacher performance."""
+    if toys <= 8:
+        return (.75, .50), (.65, .40)
+    if toys <= 20:
+        return (.75, .45), (.65, .35)
+    if toys <= 32:
+        return (.70, .40), (.60, .30)
+    return (.65, .35), (.55, .25)
+
+
 @dataclass
 class Course:
     level: int = 0
@@ -27,6 +49,8 @@ class Course:
     references: dict = field(default_factory=dict)
     levels: tuple = LEGACY_LEVELS
     rejected_references: dict = field(default_factory=dict)
+    adaptive: bool = False
+    progressive_dr: bool = False
 
     def __post_init__(self):
         self.levels = tuple(self.levels)
@@ -43,25 +67,35 @@ class Course:
         return self.levels[self.level]
 
     @classmethod
-    def start(cls, max_toys):
+    def start(cls, max_toys, *, adaptive=False, progressive_dr=False):
         if max_toys not in (80, 96):
             raise ValueError("Expected a student course ending at 80 or 96")
-        return cls(levels=LEVELS[:LEVELS.index(max_toys) + 1])
+        return cls(levels=LEVELS[:LEVELS.index(max_toys) + 1], adaptive=adaptive,
+                   progressive_dr=progressive_dr)
+
+    @property
+    def first_reference(self):
+        return 4 if self.adaptive else 24
 
     def add_reference(self, path, teacher_sha):
-        """Cap hard-level targets only with an explicit, matched teacher evaluation."""
+        """Accept a matched frozen-teacher evaluation before starting this level."""
         report = json.loads(path.read_text())
         toys = report.get("toys")
         if (report.get("task") != "toys-distill" or report.get("mode") != "teacher"
-                or report.get("dr") != "deploy" or toys not in self.levels or toys < 24):
-            raise ValueError("Expected a deploy teacher evaluation at a course level of 24+ toys")
-        matches = [r["summary"] for r in report["results"] if r["sha256"] == teacher_sha]
+                or report.get("dr") != "deploy" or toys not in self.levels or toys < self.first_reference
+                or report.get("physics_full_probability", .75) != domain_mix(toys, self.progressive_dr)[0]):
+            raise ValueError("Expected a deploy teacher evaluation matching this student level and physics mix")
+        matches = [r for r in report["results"] if r["sha256"] == teacher_sha]
         if len(matches) != 1:
             raise ValueError("Evaluation must contain the frozen teacher exactly once")
-        result = matches[0]
+        result = matches[0]["summary"]
         n, g, q = result["episodes"], result["goals"], result["gentle_goals"]
-        if result["faults"] or not 0 < q <= g <= n:
+        if (result["faults"] or any(type(x) is not int for x in (n, g, q))
+                or not 0 < q <= g <= n or result.get("truncated", 0)):
             raise ValueError("Teacher evaluation needs valid, fault-free episodes and gentle goals")
+        if self.adaptive:
+            from .distill_select import _level
+            _level(matches[0], toys, report["num_envs"])
         if toys in self.references and self.references[toys] == (n, g, q):
             return
         if toys < self.toys or (toys == self.toys and (self.episodes or self.streak)):
@@ -69,6 +103,13 @@ class Course:
         self.references[toys] = (n, g, q)
 
     def thresholds(self):
+        if self.adaptive:
+            nominal, floors = gate_band(self.toys)
+            if self.toys not in self.references:
+                return nominal
+            n, g, q = self.references[self.toys]
+            return tuple(max(lo, min(hi, .90 * count / n))
+                         for hi, lo, count in zip(nominal, floors, (g, q)))
         if self.toys in self.references:
             n, g, q = self.references[self.toys]
             return min(GOAL_PERCENT / 100, g / n), min(GENTLE_PERCENT / 100, q / n)

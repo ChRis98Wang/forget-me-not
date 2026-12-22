@@ -11,6 +11,15 @@ def _gentle(info, goals):
     return goals & (info["episode_toy_events"] <= 2) & (info["episode_peak_toy_force_n"] <= 60.)
 
 
+def traversal_reward(info):
+    """Post-distillation only, from the executed transition before Lab resets."""
+    return (5. * info["step_dx_m"] - .005 + 4. * info["goal"]
+            + 2. * _gentle(info, info["goal"]) - 4. * info["fall"]
+            - 3. * info["outside"] - 2. * info["timeout"]
+            - .25 * info["toy_events"] - .20 * info["toy_event_severity_delta"]
+            - .5 * info["toy_contact_s"])
+
+
 def episode_totals(info, mask):
     goals = info["goal"] & mask
     events = info["episode_toy_events"]
@@ -56,8 +65,12 @@ def _vision_dr(camera, control_steps):
 class Stream:
     """Keep memories and control authority across truncations, never across episodes."""
 
-    def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout"):
+    def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout",
+                 heavy_probability=None, ppo=None):
         self.env, self.teacher, self.model = env, teacher, model
+        self.ppo = ppo
+        if ppo is not None and (demo_fraction or teacher is None or model is None):
+            raise ValueError("PPO requires autonomous students and a teacher for labels only")
         n = env.num_envs
         self.reset = torch.ones(n, device=env.device, dtype=torch.bool)
         self.no_reset = np.zeros(n, dtype=bool)
@@ -80,16 +93,21 @@ class Stream:
                 raise ValueError("Unknown ToF seed mode")
             camera_seed = (int(seed) << 32) if vision_seed_mode == "layout" else seed
             self.camera = ToyCamera(env.legs.task.toys, n, env.device, camera_seed, vision_dr=vision_dr)
+            if heavy_probability is not None and self.camera.visual is not None:
+                self.camera.visual.episodes.light_probability = 1. - heavy_probability
 
-    def _student(self, legs, measured, control_steps):
+    def _sensors(self, legs, measured):
         _, rotation, _, omega, q, qd = measured
-        obs = dict(
+        return dict(
             proprio=student_observation(
                 (rotation.transpose(-1, -2) @ omega[..., None]).squeeze(-1), -rotation[:, 2],
                 q.index_select(1, legs.actuated), qd.index_select(1, legs.actuated),
                 self.previous_q, legs.phase),
             command=legs.task.waypoint(measured, remaining=legs.remaining, route=legs.route),
         )
+
+    def _student(self, legs, measured, control_steps):
+        obs = self._sensors(legs, measured)
         # Ground truth enters the renderer and auxiliary targets only.
         p, R, v = legs.state()[:3]
         reset = self.reset if legs.did_reset else self.no_reset
@@ -99,6 +117,10 @@ class Stream:
         prior = self.previous_pose if self.previous_pose is not None else pose
         obs["motion"] = _local_step(prior, pose).masked_fill_(self.reset[:, None], 0.)
         self.previous_pose = pose
+        if self.ppo is not None:
+            from .distill_ppo import sample_action
+            obs["action"], obs["logp"] = sample_action(mean, self.ppo.std, self.rng)
+            return self.model.decode(obs["action"]), obs
         return self.model.decode(mean), obs
 
     @torch.no_grad()
@@ -116,7 +138,7 @@ class Stream:
             else:
                 # Sample one controller per episode. Label student-visited
                 # states with the teacher too, without switching mid-stride.
-                if legs.did_reset:
+                if legs.did_reset and self.ppo is None:
                     use = torch.rand(self.reset.shape, device=self.env.device, generator=self.rng) < beta
                     self.takeover = torch.where(self.reset, use | self.demo, self.takeover)
                 command = torch.where(self.takeover[:, None], expert, command)
@@ -126,6 +148,8 @@ class Stream:
                 row.update(swing=~stance, takeover=self.takeover, teacher=expert, valid=~legs.external_block & torch.isfinite(expert).all(-1))
         self.env.step(command)
         self.reset = row["done"] = legs.transition["done"]
+        if self.ppo is not None:
+            row["reward"] = traversal_reward(legs.info)
         if self.model is not None and self.teacher is not None:
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.
@@ -141,6 +165,8 @@ class Stream:
 
     @torch.no_grad()
     def collect(self, steps, control_steps, beta):
+        if self.ppo is not None and beta:
+            raise ValueError("No teacher takeovers during on-policy fine-tuning")
         initial = self.state.detach()
         rows = []
         summaries, demos, full = [], [], []
@@ -161,18 +187,23 @@ class Stream:
             if self.env.legs.did_reset:
                 done = autonomous & is_full
                 goals = done & info["goal"]
-                full.append(torch.stack((done, goals, _gentle(info, goals))))
+                full.append(torch.stack((done, goals, _gentle(info, goals), done & info["timeout"])))
         batch = {k: torch.stack([r[k] for r in rows]) for k in rows[0]}
         if self.env.rejected:
             batch["valid"][:, sorted(self.env.rejected)] = False
+        if self.ppo is not None:
+            from .distill_ppo import value
+            legs = self.env.legs
+            # policy_state caches the sample used at the next control tick.
+            batch["bootstrap"] = value(self.model, **self._sensors(legs, legs.policy_state()))
         totals = torch.stack((torch.stack(summaries).sum(0), torch.stack(demos).sum(0)))
         stats = report(totals[0])
         stats["teacher_only"] = report(totals[1])
-        counts = torch.stack(full).sum((0, 2)) if full else totals.new_zeros(3)
+        counts = torch.stack(full).sum((0, 2)) if full else totals.new_zeros(4)
         snapshot = torch.stack((*physical.values(), batch["takeover"].float().mean(), *counts)).tolist()
         dr.update(zip(physical, snapshot))
         stats["teacher_fraction"] = snapshot[len(physical)]
-        for name, value in zip(("episodes", "goals", "gentle_goals"), snapshot[-3:]):
+        for name, value in zip(("episodes", "goals", "gentle_goals", "timeouts"), snapshot[-4:]):
             dr["dr_full_" + name] = int(value)
             dr["dr_weak_" + name] = stats[name] - int(value)
         stats["domain"] = dr

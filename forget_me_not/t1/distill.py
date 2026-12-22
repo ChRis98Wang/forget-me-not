@@ -29,6 +29,15 @@ def options(argv=None):
                         help="Frozen Waypoint Cat checkpoint. Repeat with --eval-teacher or --select-teacher.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", type=Path, help="Resume a student latest.pt in its own directory")
+    mode.add_argument("--init-student", type=Path, help="Reuse a distilled policy in a new run with a fresh course")
+    mode.add_argument("--ppo-from", type=Path, help="Start autonomous PPO + imitation from a distilled student")
+    parser.add_argument("--ppo-weight", type=float, default=None)
+    parser.add_argument("--ppo-std", type=float, default=None, help="Exploration in normalized command units")
+    parser.add_argument("--ppo-epochs", type=int, default=None)
+    parser.add_argument("--delta-weight", type=float, help="Match adjacent teacher joint-command increments")
+    parser.add_argument("--progressive-dr", action="store_true", help="Increase physics and V25 heavy shares by level")
+    parser.add_argument("--adaptive-course", action="store_true",
+                        help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
     mode.add_argument("--eval-teacher", action="store_true", help="Score teachers on equal first-episode budgets")
     mode.add_argument("--smoke", action="store_true", help="Two short updates in an isolated directory")
@@ -62,7 +71,7 @@ def options(argv=None):
     parser.add_argument("--until", type=int, default=5000, help="Total student iterations")
     parser.add_argument("--steps", type=int, default=32)
     parser.add_argument("--batch-envs", type=int, default=32)
-    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--terrain-weight", type=float, help="Training-only foot height loss (new runs: 0.02)")
     parser.add_argument("--risk-weight", type=float, help="Training-only contact BCE (new runs: 0.05)")
     parser.add_argument("--save-every", type=int, default=100)
@@ -70,6 +79,17 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int, default=1250)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    if args.lr is None:
+        args.lr = 1e-5 if args.ppo_from else 1e-4
+        args.default_lr = True
+    else:
+        args.default_lr = False
+    if args.ppo_from and args.demo_fraction:
+        parser.error("PPO forbids teacher demonstrations")
+    if not args.ppo_from and any(x is not None for x in (args.ppo_std, args.ppo_epochs, args.ppo_weight)):
+        parser.error("Set PPO hyperparameters only at the start of --ppo-from")
+    if args.delta_weight is not None and (args.delta_weight < 0 or not math.isfinite(args.delta_weight)):
+        parser.error("Invalid action delta weight")
     if args.select_teacher:
         if args.toys is not None or args.layouts < 2 or len(args.teacher) < 2:
             parser.error("--select-teacher requires multiple --teacher files, >=2 layouts and no --toys")
@@ -101,14 +121,19 @@ def options(argv=None):
         elif value is None and not args.resume:
             setattr(args, key, default)
     args.curriculum = args.toys is None and not args.eval
+    if args.adaptive_course:
+        args.calibrate_course = True
+    if args.progressive_dr and (not args.curriculum or args.vision_dr != "v25"):
+        parser.error("--progressive-dr requires a student course with V25 vision")
     if args.course_max_toys is not None and not args.curriculum:
         parser.error("--course-max-toys requires progressive training without --toys")
     if args.calibrate_course and (not args.curriculum or args.layouts < 2):
         parser.error("--calibrate-course requires progressive training and >=2 layouts")
     if args.teacher_toys is not None and (args.eval_student or not 1 <= args.teacher_toys <= 128):
         parser.error("--teacher-toys requires a teacher and a count between 1 and 128")
-    if args.resume and not args.teacher:
-        frozen = args.resume.parent / "frozen_teacher.pt"
+    parent = args.resume or args.ppo_from or args.init_student
+    if parent and not args.teacher:
+        frozen = parent.parent / "frozen_teacher.pt"
         if frozen.is_file():
             args.teacher = [frozen]
     if args.teacher_reference and not args.curriculum:
@@ -220,13 +245,14 @@ def _course(args, teacher_toys, checkpoint):
             raise ValueError("Cannot change the course ceiling on resume")
         return course
     if args.curriculum:
-        return Course.start(args.course_max_toys or (80 if teacher_toys == 80 else 96))
+        return Course.start(args.course_max_toys or (80 if teacher_toys == 80 else 96),
+                            adaptive=args.adaptive_course, progressive_dr=args.progressive_dr)
     return None
 
 
 def _calibrate(args, course, teacher, layouts):
     """Run once between scenes. Never replace a manual reference or use student samples."""
-    if (not layouts or course.toys < 24 or course.toys in course.references
+    if (not layouts or course.toys < course.first_reference or course.toys in course.references
             or course.toys in course.rejected_references):
         return
     if course.episodes or course.streak:
@@ -237,6 +263,7 @@ def _calibrate(args, course, teacher, layouts):
     trial = argparse.Namespace(**vars(args))
     trial.teacher, trial.expected_sha = [pinned], teacher.sha256
     trial.eval, trial.eval_teacher = True, True
+    trial.progressive_dr = course.progressive_dr
     trial.toys, trial.layouts, trial.seed = course.toys, layouts, args.seed + 1_000_000
     trial.num_envs = min(256, args.num_envs)
     trial.out = args.out / "calibration" / f"toys-{trial.toys}"
@@ -336,6 +363,7 @@ def evaluate(args):
     from .distill_env import scene
     from .distill_teacher import load_teacher
     from .distill_rollout import Stream, report
+    from .distill_course import domain_mix
 
     results = []
     vision_seed_mode = None
@@ -379,6 +407,7 @@ def evaluate(args):
     results.sort(key=rank)
     summary = dict(task=TASK, mode="teacher" if args.eval_teacher else "student",
                    toys=args.toys, num_envs=args.num_envs, dr="deploy", vision_dr=args.vision_dr,
+                   physics_full_probability=domain_mix(args.toys, getattr(args, "progressive_dr", False))[0],
                    results=results)
     if not args.eval_teacher:
         summary["vision_seed_mode"] = vision_seed_mode
@@ -471,24 +500,71 @@ def _training_modules(model, args, teacher, checkpoint=None):
     return optimizer, heads
 
 
+def _objectives(args, saved):
+    """Do not silently change an old optimizer or mix off-policy control into PPO."""
+    from .distill_ppo import PPOConfig
+
+    config = {}
+    if args.resume:
+        for key in ("adaptive_course", "progressive_dr"):
+            if getattr(args, key) and not saved.get(key):
+                raise ValueError("Use --init-student to change the curriculum")
+            setattr(args, key, saved.get(key, False))
+        if args.default_lr:
+            args.lr = saved["lr"]
+    for key in ("adaptive_course", "progressive_dr"):
+        if getattr(args, key):
+            config[key] = True
+    if args.delta_weight is None:
+        args.delta_weight = saved.get("delta_weight", 0.)
+    if args.delta_weight:
+        if args.steps < 2:
+            raise ValueError("Action differences require at least two control steps")
+        config["delta_weight"] = args.delta_weight
+    ppo = None
+    if args.ppo_from or "ppo" in saved:
+        settings = {k: getattr(args, "ppo_" + k) for k in ("std", "weight", "epochs")
+                    if getattr(args, "ppo_" + k) is not None}
+        ppo = PPOConfig(**saved.get("ppo", settings))
+        if not ppo.weight or args.demo_fraction:
+            raise ValueError("PPO requires positive actor weight and no teacher controls")
+        args.demo_fraction = 0.
+        args.teacher_only_iters = 0
+        config.update(ppo=asdict(ppo), ppo_reward="traversal_v1")
+    if "initial_student" in saved:
+        config["initial_student"] = saved["initial_student"]
+    return config, ppo
+
+
 def train(args, root):
     import torch
     from .distill_env import scene
-    from .distill_course import STREAK, WINDOW
+    from .distill_course import STREAK, WINDOW, domain_mix
     from .distill_loss import update_student
     from .distill_policy import FORMAT, JointStudent
     from .distill_rollout import Stream
 
-    model, ck = read_student(args.resume) if args.resume else (None, {})
-    saved = ck.get("config", {})
+    parent = args.init_student or args.ppo_from
+    model, ck = read_student(args.resume or parent) if args.resume or parent else (None, {})
+    saved = ck.get("config", {}) if args.resume else {}
+    objective, ppo = _objectives(args, saved)
+    if model is not None:
+        args.profile = ck["profile"]
+        model.critic.requires_grad_(ppo is not None)
     vision_seed_mode = _vision_seed_mode(args, saved)
     auxiliary = _aux_config(args, saved)
     imitation = _imitation_config(args, saved)
     teacher = _training_teacher(args)
+    if parent:
+        source = ck["config"]
+        if (source.get("teacher_sha256") != teacher.sha256
+                or source.get("robot_sha256") != digest(root / "assets/t1.xml")):
+            raise ValueError("Student transfer requires the same frozen teacher and robot")
+        objective["initial_student"] = dict(sha256=ck["sha256"], iteration=ck["iteration"])
     course = _course(args, teacher.toys, ck)
     config = {k: getattr(args, k) for k in ("profile", "num_envs", "steps", "seed", "toys", "layout_iters",
                                             "lr", "teacher_only_iters", "anneal_iters", "vision_dr")}
-    config.update(auxiliary, **imitation, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
+    config.update(auxiliary, **imitation, **objective, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
                   teacher_iteration=teacher.iteration, robot_sha256=digest(root / "assets/t1.xml"))
     if not args.resume or "vision_seed_mode" in saved:
         config["vision_seed_mode"] = vision_seed_mode
@@ -504,6 +580,8 @@ def train(args, root):
             raise ValueError("Calibrating a student course needs at least two layouts")
         config["calibration_layouts"] = calibrate
     if course:
+        if course.progressive_dr != args.progressive_dr or course.adaptive != args.adaptive_course:
+            raise ValueError("Saved curriculum differs from its configuration")
         config["curriculum"] = saved.get("curriculum", "student_v2")
         config["toys"] = course.levels[0]
         if config["curriculum"] == "student_v2":
@@ -519,6 +597,14 @@ def train(args, root):
             raise ValueError("Set --until above the saved iteration")
         model.to(args.device)
         optimizer, heads = _training_modules(model, args, teacher, ck)
+    elif parent:
+        model.to(args.device)
+        optimizer, heads = _training_modules(model, args, teacher)
+        if heads is not None and "auxiliary" in ck and (
+                ck["config"].get("terrain_weight"), ck["config"].get("risk_weight")
+                ) == (args.terrain_weight, args.risk_weight):
+            heads.load_state_dict(ck["auxiliary"])
+        del ck
     if args.teacher_reference and not course:
         raise ValueError("Teacher references require a curriculum checkpoint")
     for path in args.teacher_reference:
@@ -533,6 +619,7 @@ def train(args, root):
         for iteration in range(start + 1, args.until + 1):
             layout = course.layout if course else (iteration - 1) // args.layout_iters
             toys = course.toys if course else args.toys
+            full, heavy = domain_mix(toys, args.progressive_dr)
             seed = args.seed + layout
             new_map = course.layout_steps == 0 if course else (iteration - 1) % args.layout_iters == 0
             if stream is None or new_map:
@@ -549,24 +636,31 @@ def train(args, root):
                     optimizer, heads = _training_modules(model, args, teacher)
                 _model_limits(model, env.legs)
                 stream = Stream(env, teacher, model, seed, args.vision_dr,
-                                demo_fraction=args.demo_fraction, vision_seed_mode=vision_seed_mode)
+                                demo_fraction=args.demo_fraction, vision_seed_mode=vision_seed_mode,
+                                heavy_probability=heavy if args.progressive_dr else None, ppo=ppo)
 
             env.begin_rollout(iteration)
-            beta = probability(args, iteration)
-            if course:
+            beta = probability(args, iteration) if ppo is None else 0.
+            if course and ppo is None:
                 beta = max(beta, course.teacher_floor(iteration))
             model.eval()
             before = env.sim.replays
             t0 = time.perf_counter()
-            initial, batch, scores = stream.collect(args.steps, (iteration - 1) * args.steps, beta)
+            control_steps = (iteration - 1) * args.steps
+            if ppo is not None:
+                from .vision_dr import V25_RAMP_STEPS
+                control_steps += V25_RAMP_STEPS
+            initial, batch, scores = stream.collect(args.steps, control_steps, beta)
             _verify_graph(env, args.lab_graph, smoke_steps=args.steps if args.smoke else None)
             t1 = time.perf_counter()
             model.train()
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
-                                     heads=heads, swing_weight=args.swing_weight)
+                                     heads=heads, swing_weight=args.swing_weight,
+                                     delta_weight=args.delta_weight, ppo=ppo)
             del batch, initial
             if not metrics["student_updates"]:
-                raise RuntimeError("No valid teacher samples in rollout")
+                raise RuntimeError("PPO replay KL exceeded before update" if metrics.get("ppo_kl_stop")
+                                   else "No valid teacher samples in rollout")
             if args.device.startswith("cuda"):
                 torch.cuda.current_stream().synchronize()
             t2 = time.perf_counter()
@@ -579,9 +673,16 @@ def train(args, root):
                 if calibrate or toys in course.references:
                     window.update(course_reference_applied=toys in course.references,
                                   course_reference_rejected=course.rejected_references.get(toys))
+                if toys in course.references:
+                    n, g, q = course.references[toys]
+                    window.update(reference_episodes=n, reference_goal_rate=g/n, reference_gentle_rate=q/n)
             record = dict(iteration=iteration, seed=seed, toys=toys, teacher_probability=beta,
                           teacher_toys=teacher.toys, **domains,
                           task=TASK, curriculum="progressive" if course else "fixed", **window,
+                          student_phase="ppo" if ppo is not None else "distill",
+                          delta_weight=args.delta_weight, adaptive_course=args.adaptive_course,
+                          progressive_dr=args.progressive_dr, dr_physics_full_target=full,
+                          dr_vision_heavy_target=heavy if args.vision_dr == "v25" else 0.,
                           teacher_iteration=teacher.iteration, teacher_only_iters=args.teacher_only_iters,
                           anneal_iters=args.anneal_iters, teacher_demo_lanes=stream.demo_count,
                           demo_fraction=args.demo_fraction, swing_weight=args.swing_weight, teacher_only=demos,

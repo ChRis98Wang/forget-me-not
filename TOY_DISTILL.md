@@ -1,6 +1,6 @@
 # T1 · Toy 关节角蒸馏
 
-在 Forget-Me-Not 分支 `experiment/isaaclab-3.1-toy-distill` 使用 `./t1.sh lab toys-distill`。训练沿用 Toy 的单程扇形航点、地面、玩具碰撞和重置规则。与旧的 `lab toys` 五点往返独立，起点、终点和成功率不可混用。此任务不更新 TGI 或 PPO。学生的输出是 12 个关节目标角，部署时只需学生权重和传感器输入。
+在 Forget-Me-Not 分支 `experiment/isaaclab-3.1-toy-distill` 使用 `./t1.sh lab toys-distill`。训练沿用 Toy 的单程扇形航点、地面、玩具碰撞和重置规则。与旧的 `lab toys` 五点往返独立，起点、终点和成功率不可混用。教师始终冻结。默认训练学生模仿教师，也可在蒸馏后单独启动带模仿约束的 PPO 微调。学生的输出是 12 个关节目标角，部署时只需学生权重和传感器输入。
 
 ## 安装与验收
 
@@ -10,7 +10,7 @@
 git clone -b experiment/isaaclab-3.1-toy-distill https://github.com/ChRis98Wang/forget-me-not.git fmn-distill
 git clone -b experiment/isaaclab-3.1-cat-c-dr https://github.com/ChRis98Wang/toy.git toy-cat-lab
 export TOY_ROOT="$PWD/toy-cat-lab"
-git -C "$TOY_ROOT" checkout --detach 34294b0777cf330d60a15b5c24a9b9216daf4ece
+git -C "$TOY_ROOT" rev-parse HEAD
 cd fmn-distill
 # 新检出缺少 XML 时，放入教师使用的资产。现有文件保留。
 cp -n /path/to/teacher/assets/t1.xml "$TOY_ROOT/assets/t1.xml"
@@ -25,7 +25,59 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 
 若旧版在 `wp.capture_begin` 报 `Warp error: unknown stream`，更新本蒸馏分支并用新进程重跑上面的短测。相机构建 BVH 和渲染深度图都复用物理仿真已绑定的 Warp 流。默认 GPU 短测在两张地图上分别验证物理图，当前 Toy 版本每张地图执行 60 个物理步，其中 5 步预热，`physics_replays_this_iter` 应为 55。请保持 `--lab-graph` 开启。
 
-## 直接蒸馏 80 玩具的 C-DR 教师
+## 从停在 4 玩具的学生继续改进
+
+保留原任务目录。新命令从旧 `latest.pt` 加载学生和可匹配的辅助头，在新目录重建优化器、课程窗口和场景，自动找同目录的 `frozen_teacher.pt` 并核对教师和机器人的 SHA-256。适合已经完成教师交接的学生。尽量先用 [Toy 分档评估](https://github.com/ChRis98Wang/toy/blob/experiment/isaaclab-3.1-cat-c-dr/EVAL_TEACHER.md) 对照原生、FMN、弱扰动与全强度的表现。
+
+```bash
+export OLD=/path/to/fmn-cdr80-gpu7-20261222-150324
+out="runs/fmn-cdr80-adaptive-$(date +%s)"
+./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --init-student "$OLD/latest.pt" \
+  --teacher-toys 80 --course-max-toys 80 --progressive-dr --adaptive-course \
+  --layouts 5 --delta-weight 0.3 --teacher-only-iters 0 --anneal-iters 1 \
+  --demo-fraction 0.125 --num-envs 256 --steps 32 --batch-envs 32 \
+  --lr 0.00005 --until 20000 --out "$out"
+```
+
+新实验从 4 个玩具开始。上例仅保留 32 条固定示范环境和晋级后短时间的教师接管。课程只统计学生独立完成的回合。要从随机初始化开始，用 `--teacher "$TEACHER80"` 替换 `--init-student "$OLD/latest.pt"`，去掉 `--teacher-only-iters 0 --anneal-iters 1` 恢复默认示范和交接。原样续训用 `--resume` 且保持训练参数一致，不能中途切换新目标或替换当前窗口门槛。
+
+### 随机域与升档
+
+以下均为可选实验参数，未在真实 80 玩具教师上调优。两个选项可单独启用。
+
+| 玩具数 | 物理全强度概率 | V25 重档概率 | 到达 / 轻碰目标 | 到达 / 轻碰下限 |
+| --- | ---: | ---: | ---: | ---: |
+| 4、6、8 | 20% | 30% | 75% / 50% | 65% / 40% |
+| 12、16、20 | 40% | 50% | 75% / 45% | 65% / 35% |
+| 24、32 | 60% | 70% | 70% / 40% | 60% / 30% |
+| 48 | 60% | 70% | 65% / 35% | 55% / 25% |
+| 64、80、96 | 75% | 70% | 65% / 35% | 55% / 25% |
+
+- `--progressive-dr` 按表改变新回合的抽样比例。物理弱档保留原来的 0.2 扰动幅度，V25 保留 30,000 控制步的重档强度渐变。评估学生仍用完整 deploy 分布。日志同时给出目标概率、观测到的活跃环境比例，以及全强度和弱档的回合、到达、轻碰和超时计数。不同分组的回合数受回合长度影响。
+- `--adaptive-course` 包含逐档教师校准，从 4 玩具开始。用独立布局和同档物理分布评估本次冻结教师。到达、轻碰两项分别取教师实测的 90%，再限制到表格中相应的下限和目标之间。缺失有效参考、有故障或无轻碰达标回合时保持表中目标。每窗至少 2048 个学生回合，零数值故障，连续过两窗才升级。报告写入 `calibration/toys-N/evaluation.json`。手动提供 `--teacher-reference` 时必须匹配快照和物理分布，同档至少两个不同布局且预算完整。外部验收另用新种子。
+- `--delta-weight 0.3` 在绝对关节角回归旁增加连续两帧 12 维目标角变化量的 Smooth L1。排除重置、控制权切换和无效样本。记录 `delta_pairs`、`delta_mae_rad`、`delta_loss`。输入和部署网络均保持不变。
+
+### 独立 PPO 微调
+
+用已蒸馏的学生在当前瓶颈档做短程微调。例子固定在 4 个玩具，保留完整 deploy 和 V25 扰动。也可以换为已经学到的其他难度。不要同时传入 `--resume` 或保留教师示范环境。若希望从首档重新走课程，去掉 `--toys 4` 并加 `--adaptive-course --progressive-dr --course-max-toys 80`。
+
+```bash
+tuned="runs/fmn-cdr80-ppo-$(date +%s)"
+./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --ppo-from "$out/latest.pt" \
+  --toys 4 --teacher-toys 80 --delta-weight 0.3 --ppo-weight 0.01 --ppo-std 0.03 \
+  --ppo-epochs 3 --lr 0.00001 --num-envs 256 --steps 32 --batch-envs 32 \
+  --until 1000 --out "$tuned"
+for run in "$out" "$tuned"; do
+  ./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --eval-student "$run/student.pt" \
+    --toys 4 --seed 990001 --layouts 5 --num-envs 256 --out "$run/holdout-4"
+done
+```
+
+学生自主采样，教师只在学生访问的状态上提供监督。保留关节、里程计和已开启的辅助损失。PPO 对归一化空间的高斯动作保存裁剪前的样本及联合对数概率，实际关节目标仍按限位执行。按完整环境序列重放记忆。GAE 使用 γ=0.99、λ=0.95，遇到终止或无效段停止，仅采样段的非终止末端使用下一状态价值。裁剪范围 0.2，估计 KL 超过 0.02 时提前结束该轮更新。Critic 使用本体和航点，其余特权通道填零。教师扫描、地形标签和风险标签均不进入学生推理。
+
+每步奖励为 5 × 世界 x 净位移（米）减 0.005。到达加 4，轻碰达标再加 2，摔倒扣 4，出界扣 3，超时扣 2。每个新碰撞事件扣 0.25，按每个事件的对数峰力增量再扣 0.20 倍，接触时长按秒扣 0.5 倍。超时是任务失败。比较同一组留出地图上确定性学生的到达、无碰撞、轻碰和超时，同时检查 `ppo_samples`、`ppo_approx_kl`、`ppo_clip_fraction`、`ppo_epochs` 和关节误差。不要用探索采样时的分数直接替换部署权重。
+
+## 对照组沿用原有 80 玩具教师蒸馏配置
 
 在本分支的已安装目录内运行。先设置 `TOY_ROOT`、`TEACHER80` 和已分配空闲卡的 `CUDA_VISIBLE_DEVICES`。教师使用 80 玩具档实际保存的权重。若教师还在更新，请先复制并固定一份，再用于短测和正式训练。
 
@@ -51,7 +103,7 @@ out="runs/fmn-cdr80-$(date +%s)"
 
 ### 随机域怎么验收
 
-物理端每个回合重采样 Toy 的 deploy 参数，含质量、质心、惯量、PD、延迟和推扰。全强度抽样概率 75%，弱档 25%，弱档围绕标称值按 0.2 缩放。相机独立使用 V25，轻档概率 30%，重档概率 70%。重档上限在每个环境累计 30,000 个控制步后升满，只在回合重置时重新采样。相机与物理的强弱分组不能混用。
+未开启 `--progressive-dr` 时，物理端每个回合重采样 Toy 的 deploy 参数，含质量、质心、惯量、PD、延迟和推扰。全强度抽样概率 75%，弱档 25%，弱档围绕标称值按 0.2 缩放。相机独立使用 V25，轻档概率 30%，重档概率 70%。重档上限在每个环境累计 30,000 个控制步后升满，只在回合重置时重新采样。相机与物理的强弱分组不能混用。
 
 新训练默认使用 `--vision-seed-mode layout`。V25 按 `(地图种子 << 32) + 环境编号` 分配随机流，避免相邻地图错位复用相机参数。地图、物理、教师接管的随机流和扰动范围保持原样。续训和学生评估默认沿用存档里的 `vision_seed_mode`，缺少该字段的旧存档沿用 `legacy`。同一目录续训不能切换。对比新旧学生时，两边评估都加 `--vision-seed-mode layout`，并固定 `--seed`、`--layouts`、`--num-envs` 和 `--toys`。学生评估的 `evaluation.json` 记录实际使用的模式。
 
@@ -100,7 +152,7 @@ run="runs/cat-compare-$(date +%s)"
 **正式蒸馏请省略 `--toys`。** 即便冻结教师来自 64 或 80 玩具，学生也从 4 玩具开始。保留 `--toys N` 可做固定难度实验，旧固定难度存档恢复时维持原设置。教师和学生的独立评估仍默认固定为 64 个玩具。
 
 * 新版 L0 到 L10 依次为 4、6、8、12、16、20、24、32、48、64、80 个玩具。80 玩具教师默认止于 L10。其他教师默认再加 L11 的 96 玩具。可用 `--course-max-toys 80` 或 `--course-max-toys 96` 指定。
-* 每个窗口至少 2048 个完整的学生独立回合，同级跨图累计。教师控制的回合用于训练，不计入升档。到达率 ≥80%、轻碰达标率 ≥65% 且学生回合没有数值故障时通过一窗。两项都以全部学生独立回合为分母。未通过时保留难度，清空连续达标数。连续通过两窗后升一级并重建场景与视觉记忆。满级通过记为 `complete`，继续训练至指定轮次。
+* 未开启 `--adaptive-course` 时，每个窗口至少 2048 个完整的学生独立回合，同级跨图累计。教师控制的回合用于训练，不计入升档。到达率 ≥80%、轻碰达标率 ≥65% 且学生回合没有数值故障时通过一窗。两项都以全部学生独立回合为分母。未通过时保留难度，清空连续达标数。连续通过两窗后升一级并重建场景与视觉记忆。满级通过记为 `complete`，继续训练至指定轮次。
 * 升级后下一轮新回合的教师接管概率下限为 25%，在 50 轮内线性回落到 0，与原全局退火概率取较大值。每回合保持同一控制方。教师始终为学生实际经历的状态提供角度标签。
 * 24 玩具以上（含 24）的难度可以选用 `--teacher-reference runs/teacher_selection/evaluation.json`，多个难度分别传入。只使用同一教师文件在对应玩具数、deploy、无数值故障评估中的到达率和轻碰率，分别与默认门槛取较小值。优先用多个留出布局和充分的样本。没有报告就保持默认值。报告随课程状态保存，恢复时可以为尚未开始的难度补充。不要用不同难度的训练窗口代替评估。
 * 日志中 `level`、`toys` 是采样时的难度，`next_level`、`next_toys` 是下一轮难度。`course_decision` 显示窗口决策。用 `window_episodes`、`window_goal_rate`、`window_gentle_rate`、`window_faults`、`course_goal_min`、`course_gentle_min` 和 `course_streak` 看样本量、表现、门槛和连续达标数。窗口结算时会另存一次最新进度。
