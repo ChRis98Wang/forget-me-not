@@ -27,7 +27,7 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 
 ## 先选教师
 
-支持完成 WM/FPM 预热且 FPM 已工作的 Waypoint Cat 快照。要求 `world_ik_v1`、`cat-smooth`、9×9、扇形航点、deploy、0.5 N 触碰后继续。只加载并冻结 Policy 和 FPM，保留原始教师的选点、IK 和动作修正。C 是候选。A、B 或其他同接口 Cat 存档也可比较。严格首碰终止的 Trot、直接关节动作分支和预热权重会被拒绝。
+支持完成 WM/FPM 预热且 FPM 已工作的 Waypoint Cat 快照。要求 `world_ik_v1`、`cat-smooth`、9×9、扇形航点、deploy、0.5 N 触碰后继续。教师评估只加载并冻结 Policy 和 FPM，保留原始教师的选点、IK 和动作修正。蒸馏开启风险监督时还会尝试加载冻结的 ContactRisk。C 是候选。A、B 或其他同接口 Cat 存档也可比较。严格首碰终止的 Trot、直接关节动作分支和预热权重会被拒绝。
 
 ```bash
 ./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --eval-teacher \
@@ -49,6 +49,23 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 * 24 玩具以上（含 24）的难度可以选用 `--teacher-reference runs/teacher_selection/evaluation.json`，多个难度分别传入。只使用同一教师文件在对应玩具数、deploy、无数值故障评估中的到达率和轻碰率，分别与默认门槛取较小值。优先用多个留出布局和充分的样本。没有报告就保持默认值。报告随课程状态保存，恢复时可以为尚未开始的难度补充。不要用不同难度的训练窗口代替评估。
 * 日志中 `level`、`toys` 是采样时的难度，`next_level`、`next_toys` 是下一轮难度。`course_decision` 显示窗口决策。用 `window_episodes`、`window_goal_rate`、`window_gentle_rate`、`window_faults`、`course_goal_min`、`course_gentle_min` 和 `course_streak` 看样本量、表现、门槛和连续达标数。窗口结算时会另存一次最新进度。
 
+## 训练专用的地形与接触监督
+
+**学生唯一的环境感知输入是前向 ToF 深度图。** 另有 44 维本体与时钟、5 维航点。采样和回放均遵守这个限制。回放还需要帧到达标志、重置标志和采样时的槽位选择记录。高程、碰撞、教师风险分数和仿真位姿只参与生成标签或计算误差，均不进入学生的视觉编码器、记忆库或动作头。两个训练头的输出也不会反馈给策略。
+
+保留原有 Transformer-XL 的 40 个近期槽位、160 个长期槽位和位姿对齐。训练器从记忆读出另接两项监督，更新共享的 CNN 与 Transformer-XL。原有 81 点通用解码器不参与这两项损失。
+
+| 辅助任务 | 预测依据 | 训练标签和损失 |
+| --- | --- | --- |
+| 四足高程 | 新帧的记忆读出，10 Hz | 在动作执行前，以四个真实足端为中心，朝向与机身航向一致，各取 9×9 个点，间距 2.5 cm。用地面以上高度监督，5 cm 为一个输出单位，Smooth L1 转折点为 1 cm，高于 5 mm 的格点权重为 4。按有效新帧归一化。 |
+| 接触风险 | 最近一次记忆读出与当前本体，50 Hz | 预测下一个 20 ms 控制周期内任一部位是否与玩具发生超过 0.5 N 的接触。真实标签涵盖全部五个物理子步，持续接触也计入。冻结的 ContactRisk 根据实际执行的这段运动计算软标签。用混合标签计算二元交叉熵，按有效控制步归一化。 |
+
+教师接管和学生接管都按实际执行的动作生成接触标签。教师软标签占比为 `0.25 × ContactRisk.mix()`，其余为仿真实测。教师缺少风险头或尚未积累足够正负样本时，用纯实测标签。学生预测的是单步风险，这个分数没有被用作奖励或动作修正。
+
+新训练默认损失为 `关节角 + 里程计 + 0.02 × 地形损失 + 0.05 × 风险 BCE`。这两个系数是实验初值。可分别用 `--terrain-weight 0` 和 `--risk-weight 0` 关闭，两者都为零时恢复旧目标。续训自动沿用存档的设置，旧存档继续使用原损失。改动权重时请用新的训练目录。
+
+看日志时，将 `terrain_mae_cm` 与单看凸起格点的 `terrain_raised_mae_cm` 一起比较。没有凸起样本时省略后者。`terrain_frames`、`terrain_raised_cells` 给出样本量。`risk_contact_rate`、`risk_predicted_rate` 和 `risk_brier` 均以真实接触为基准，`risk_teacher_fraction` 表示本轮软标签实际混合系数。用相同留出布局、同档玩具数和相同预算对比两项均关闭、单项启用和双项启用时的学生独立表现。
+
 ## 训练与独立验证
 
 ```bash
@@ -62,7 +79,7 @@ export TEACHER="$C_TEACHER"  # 可换为上一步选出的冻结存档
 
 - `dr_resolved.json` 记录首个场景的物理参数读回、相机随机域和资产指纹。
 - `metrics.jsonl` 和 TensorBoard 记录角度 MAE/RMSE、里程计损失、实际教师控制比例。角度误差涵盖所有有效带标签状态。`student_only` 只计学生独立完成的回合，分母为零时不显示成功率。
-- `latest.pt` 含学生和优化器。`student.pt` 供独立推理。两者均无教师网络参数。重新启动会重建当前地图的仿真状态和记忆，保留轮次、优化器、课程等级、未结算样本、连续达标数、换图和接管进度。续训沿用同一配置、XML 和教师文件。
+- `latest.pt` 含学生和优化器，开启辅助监督时另存训练头。`student.pt` 供独立推理，不包含新增的训练头及任何标签。两者均无教师网络参数。重新启动会重建当前地图的仿真状态和记忆，保留轮次、优化器、课程等级、未结算样本、连续达标数、换图和接管进度。续训沿用同一配置、XML 和教师文件。
 
 ```bash
 ./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --teacher "$TEACHER" \

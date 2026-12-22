@@ -13,6 +13,7 @@ import time
 
 
 TASK = "toys-distill"
+DEFAULT_AUX = dict(terrain_weight=.02, risk_weight=.05)
 
 
 def options(argv=None):
@@ -41,12 +42,22 @@ def options(argv=None):
     parser.add_argument("--steps", type=int, default=32)
     parser.add_argument("--batch-envs", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--terrain-weight", type=float, help="Training-only foot height loss (new runs: 0.02)")
+    parser.add_argument("--risk-weight", type=float, help="Training-only contact BCE (new runs: 0.05)")
     parser.add_argument("--save-every", type=int, default=100)
     parser.add_argument("--teacher-only-iters", type=int, default=250)
     parser.add_argument("--anneal-iters", type=int, default=1250)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
     args.eval = args.eval_teacher or args.eval_student is not None
+    for key, default in DEFAULT_AUX.items():
+        value = getattr(args, key)
+        if value is not None and (not math.isfinite(value) or value < 0):
+            parser.error("Auxiliary weights must be finite and non-negative")
+        if args.eval:
+            setattr(args, key, 0.)
+        elif value is None and not args.resume:
+            setattr(args, key, default)
     args.curriculum = args.toys is None and not args.eval
     if args.teacher_reference and not args.curriculum:
         parser.error("--teacher-reference requires curriculum training without --toys")
@@ -204,6 +215,37 @@ def evaluate(args):
         print(item["checkpoint"], json.dumps(item["summary"]), flush=True)
 
 
+def _aux_config(args, saved):
+    # Keep legacy optimizer groups and objective on an unmodified resume.
+    for key in DEFAULT_AUX:
+        if getattr(args, key) is None:
+            setattr(args, key, saved.get(key, 0.))
+    if not (args.terrain_weight or args.risk_weight):
+        return {}
+    return dict(terrain_weight=args.terrain_weight, risk_weight=args.risk_weight,
+                supervision="foot9_contact_v1")
+
+
+def _training_modules(model, args, teacher, checkpoint=None):
+    import torch
+    from .distill_aux import MemoryHeads
+    from .train import make_optimizer
+
+    optimizer = make_optimizer(model, args.lr)
+    heads = None
+    if args.terrain_weight or args.risk_weight:
+        # Keep rollout randomness identical when adding / removing supervision.
+        with torch.random.fork_rng(devices=[]):
+            heads = MemoryHeads(model.actor.memory_dim, args.terrain_weight, args.risk_weight,
+                                .25 * teacher.risk_mix).to(args.device)
+        optimizer.add_param_group(dict(params=heads.parameters()))
+        if checkpoint is not None:
+            heads.load_state_dict(checkpoint.pop("auxiliary"), strict=True)
+    if checkpoint is not None:
+        optimizer.load_state_dict(checkpoint.pop("optimizer"))
+    return optimizer, heads
+
+
 def train(args, root):
     import torch
     from .distill_env import scene
@@ -212,22 +254,22 @@ def train(args, root):
     from .distill_policy import FORMAT, JointStudent
     from .distill_rollout import Stream
     from .distill_teacher import load_teacher
-    from .train import make_optimizer
 
-    teacher = load_teacher(args.teacher[0])
+    model, ck = read_student(args.resume) if args.resume else (None, {})
+    saved = ck.get("config", {})
+    auxiliary = _aux_config(args, saved)
+    teacher = load_teacher(args.teacher[0], risk=args.risk_weight > 0)
     config = {k: getattr(args, k) for k in ("profile", "num_envs", "steps", "seed", "toys", "layout_iters",
                                             "lr", "teacher_only_iters", "anneal_iters", "vision_dr")}
-    config.update(task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
+    config.update(auxiliary, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
                   teacher_iteration=teacher.iteration, robot_sha256=digest(root / "assets/t1.xml"))
-    model = optimizer = writer = env = stream = None
+    optimizer = heads = writer = env = stream = None
     start = 0
     course = Course() if args.curriculum else None
     if course:
         config["curriculum"] = "student_v1"
         config["toys"] = course.toys
     if args.resume:
-        model, ck = read_student(args.resume)
-        saved = ck.get("config", {})
         if course and "curriculum" not in saved:
             # Pre-curriculum and explicit --toys checkpoints stay fixed.
             course = None
@@ -243,8 +285,7 @@ def train(args, root):
         if start >= args.until:
             raise ValueError("Set --until above the saved iteration")
         model.to(args.device)
-        optimizer = make_optimizer(model, args.lr)
-        optimizer.load_state_dict(ck.pop("optimizer"))
+        optimizer, heads = _training_modules(model, args, teacher, ck)
     if args.teacher_reference and not course:
         raise ValueError("Teacher references require a curriculum checkpoint")
     for path in args.teacher_reference:
@@ -268,7 +309,7 @@ def train(args, root):
                 env = scene(args, seed, toys, teacher)
                 if model is None:
                     model = JointStudent(args.profile, env.legs.lo, env.legs.hi).to(args.device)
-                    optimizer = make_optimizer(model, args.lr)
+                    optimizer, heads = _training_modules(model, args, teacher)
                 _model_limits(model, env.legs)
                 stream = Stream(env, teacher, model, seed, args.vision_dr)
 
@@ -283,7 +324,7 @@ def train(args, root):
             _verify_graph(env, args.lab_graph, smoke_steps=args.steps if args.smoke else None)
             t1 = time.perf_counter()
             model.train()
-            metrics = update_student(model, optimizer, initial, batch, args.batch_envs)
+            metrics = update_student(model, optimizer, initial, batch, args.batch_envs, heads=heads)
             del batch, initial
             if not metrics["student_updates"]:
                 raise RuntimeError("No valid teacher samples in rollout")
@@ -314,6 +355,8 @@ def train(args, root):
                 payload = dict(format=FORMAT, profile=args.profile, frequency=teacher.frequency, iteration=iteration,
                                config=config, student=model.state_dict())
                 resume = dict(**payload, optimizer=optimizer.state_dict())
+                if heads is not None:
+                    resume["auxiliary"] = heads.state_dict()
                 if course:
                     resume["course"] = asdict(course)
                 save(args.out / "latest.pt", resume)

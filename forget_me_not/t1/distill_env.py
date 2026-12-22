@@ -14,17 +14,19 @@ from t1 import leg_ik, waypoints, world_reference
 from t1.course import FINISH
 from t1.sim import SUBSTEPS
 
-from .distill_teacher import encode_command
+from .distill_teacher import encode_command, supervision_targets
 
 
 class JointControl(LegControl):
     """Reuse the Lab-initialized model views, contact buffers and DR machinery."""
 
-    def __init__(self, wired, labels):
+    def __init__(self, wired, labels, *, terrain=False, contact=False):
         # LabEnv has already wired the device buffers and contact callback.
         # Retain their owners. Mutable episode state is initialized on reset.
         self._wired = wired
         self.labels = labels
+        self.terrain_labels, self.contact_labels = terrain, contact
+        self.risk = None
         lo, hi = leg_ik.limits(wired.lo)
         self.lo = torch.maximum(wired.lo, lo.flatten())
         self.hi = torch.minimum(wired.hi, hi.flatten())
@@ -81,6 +83,11 @@ class JointControl(LegControl):
         self.info = dict(**episode, goal=goal, outside=outside & ~fall, fall=fall,
                          timeout=timeout & ~(fall | outside | goal),
                          target_blocked=torch.zeros_like(done))
+        if self.terrain_labels or self.contact_labels:
+            self.info.update(supervision_targets(
+                self.task, self.before, after, episode, terrain=self.terrain_labels,
+                contact=self.contact_labels, risk=self.risk,
+            ))
         # Lab checks finite reward/forces before auto-reset. Expose invalid
         # state to its quarantine path even though we never optimize reward.
         sentinel = self.qpos.sum(-1) * 0. + self.qvel.sum(-1) * 0.
@@ -96,7 +103,9 @@ def scene(args, seed, toys, teacher):
                           limit_n=.5, continue_on_contact=True, lab_graph=args.lab_graph)
     env = LabEnv(cfg, seed, toys, warming=False)
     try:
-        env.legs = JointControl(env.legs, teacher is not None)
+        env.legs = JointControl(env.legs, teacher is not None,
+                                terrain=not args.eval and args.terrain_weight > 0,
+                                contact=not args.eval and args.risk_weight > 0)
         if teacher is not None:
             teacher.bind(env.legs)
         env.reset()

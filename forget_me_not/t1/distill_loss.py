@@ -8,8 +8,10 @@ from torch.nn import functional as F
 from .packed import integrated_steps, packed_replay
 
 
-def _loss_sums(model, initial, batch, frames, cuts):
-    out = packed_replay(model, initial, batch, frames=frames, cuts=cuts)
+def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale):
+    # Keep privileged tensors outside the actor, including during replay.
+    inputs = {k: batch[k] for k in ("proprio", "command", "depth", "fresh", "done", "choice")}
+    out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
     valid = batch["valid"][..., None]
     # Regress *before* joint limits so an overshooting prediction still gets a
     # corrective gradient. Report the errors of the command sent to the robot.
@@ -31,10 +33,17 @@ def _loss_sums(model, initial, batch, frames, cuts):
     residual = integrated_steps(prediction, ends) - integrated_steps(motion, ends)
     odometer = ((prediction - motion) / .01).square() + 10 * residual.square()
     odometer = torch.where(valid, odometer, 0.).mean(-1).sum()
-    return joint + odometer, torch.stack((joint.detach(), odometer.detach(), mae, mse))
+    total = joint + odometer
+    stats = dict(joint_loss=joint.detach(), odometer_loss=odometer.detach(), joint_mae_rad=mae, mse=mse)
+    if heads is not None:
+        predictions = heads(out["memory"], inputs["proprio"] * model.scale)
+        cost, metrics = heads.loss_sums(predictions, batch, frame_scale)
+        total = total + cost
+        stats.update(metrics)
+    return total, dict(stats, loss=total.detach())
 
 
-def update_student(model, optimizer, initial, batch, batch_envs=16):
+def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None):
     """One update across all valid teacher ticks. Preserve each lane's full history.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -53,7 +62,11 @@ def update_student(model, optimizer, initial, batch, batch_envs=16):
     if not samples:
         return dict(valid_samples=0, student_updates=0)
     arrivals = fresh.sum(0)
-    stats = initial.new_zeros(4)
+    # Normalize both losses over the whole rollout, independently of splits
+    # and of asynchronous camera arrival counts.
+    frame_count = int((fresh & valid).sum())
+    frame_scale = samples / max(frame_count, 1)
+    stats = {}
     for start in range(0, len(initial), batch_envs):
         rows = slice(start, start + batch_envs)
         if not valid[:, rows].any():
@@ -61,9 +74,10 @@ def update_student(model, optimizer, initial, batch, batch_envs=16):
         frames = max(1, int(arrivals[rows].max()))
         cuts = (np.flatnonzero(done[:-1, rows].any(axis=1)) + 1).tolist()
         data = {key: value[:, rows].detach() for key, value in batch.items()}
-        loss, metrics = _loss_sums(model, initial[rows], data, frames, cuts)
+        loss, metrics = _loss_sums(model, initial[rows], data, frames, cuts, heads, frame_scale)
         (loss / samples).backward()
-        stats += metrics
+        for name, value in metrics.items():
+            stats[name] = stats.get(name, 0.) + value
 
     # Separate optimizer groups keep supervised odometry from rescaling the
     # action gradient. Check all groups and metrics before advancing Adam.
@@ -72,12 +86,24 @@ def update_student(model, optimizer, initial, batch, batch_envs=16):
         params = [p for p in group["params"] if p.grad is not None]
         if params:
             norms.append(torch.nn.utils.clip_grad_norm_(params, 1.))
-    values = torch.cat((stats / samples, torch.stack(norms).norm().view(1))).cpu().tolist()
+    stats["grad_norm"] = torch.stack(norms).norm()
+    values = torch.stack(list(stats.values())).cpu().tolist()
     if not all(math.isfinite(x) for x in values):
         optimizer.zero_grad(set_to_none=True)
         raise FloatingPointError("Non-finite student loss, angle error or gradient")
     optimizer.step()
-    joint, odometer, mae, mse, norm = values
-    return dict(loss=joint + odometer, joint_loss=joint, odometer_loss=odometer,
-                joint_mae_rad=mae, joint_rmse_rad=math.sqrt(mse), grad_norm=norm,
+    result = dict(zip(stats, values))
+    norm = result.pop("grad_norm")
+    extra = {}
+    if "raised_cells" in result:
+        cells = int(result.pop("raised_cells"))
+        error = result.pop("raised_error_cm")
+        extra.update(terrain_frames=frame_count, terrain_raised_cells=cells)
+        if cells:
+            extra["terrain_raised_mae_cm"] = error / cells
+    result = {name: value / samples for name, value in result.items()}
+    if "risk_bce" in result:
+        result["risk_teacher_fraction"] = heads.teacher_fraction if "teacher_risk" in batch else 0.
+    rmse = math.sqrt(result.pop("mse"))
+    return dict(result, **extra, joint_rmse_rad=rmse, grad_norm=norm,
                 valid_samples=samples, student_updates=1)

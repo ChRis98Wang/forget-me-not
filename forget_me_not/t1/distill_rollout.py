@@ -84,6 +84,12 @@ class Stream:
                 row.update(teacher=expert, valid=~legs.external_block & torch.isfinite(expert).all(-1))
         self.env.step(command)
         self.reset = row["done"] = legs.transition["done"]
+        if self.model is not None and self.teacher is not None:
+            # Training targets belong to the just-executed transition. Never
+            # attach them to the student observation used to choose an action.
+            for name in ("terrain_target", "contact_target", "teacher_risk"):
+                if name in legs.info:
+                    row[name] = legs.info[name]
         if self.model is not None:
             self.previous_q = legs.target
             if legs.did_reset:

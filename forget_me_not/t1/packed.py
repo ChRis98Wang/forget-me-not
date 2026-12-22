@@ -110,7 +110,7 @@ def _metadata(a, mem, flags, frame_t, valid, episode, choices, motion):
     return age, visible, poses
 
 
-def packed_replay(model, initial, batch, frames=None, cuts=None):
+def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memory=False):
     """Jointly evaluate all new tokens, holding the readout between arrivals."""
     a = model.actor
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
@@ -165,6 +165,10 @@ def packed_replay(model, initial, batch, frames=None, cuts=None):
     hidden = a._head_input(readout, a.residual_encoder(features))
     # The T1 head explicitly masks the integrated odometry estimate.
     head = torch.cat((hidden, hidden.new_zeros(steps, count, a.odometer_width)), -1)
-    return dict(mean=a.module(head), height=a.aux_terrain_prediction,
-                velocity=a.aux_odometry_prediction, stationary=a.aux_stationary_logit,
-                step=increment, choice=batch["choice"])
+    out = dict(mean=a.module(head), height=a.aux_terrain_prediction,
+               velocity=a.aux_odometry_prediction, stationary=a.aux_stationary_logit,
+               step=increment, choice=batch["choice"])
+    if return_memory:
+        # Training-only tap after TXL. Neither actions nor cache writes use auxiliary predictions.
+        out["memory"] = a._memory_features(readout)
+    return out

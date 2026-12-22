@@ -18,7 +18,7 @@ def _load_network(model, weights, name):
     return model.eval().requires_grad_(False)
 
 
-def load_teacher(path):
+def load_teacher(path, *, risk=False):
     """Validate the inference contract before allocating a Lab scene or GPU weights."""
     from t1.domain import check_checkpoint
     from t1.gait import gait_settings
@@ -49,13 +49,13 @@ def load_teacher(path):
             or learner.get("fpm_active") is not True
             or record.get("training_phase", "learned_scan") != "learned_scan"):
         raise ValueError("Teacher must have finished WM and FPM warm-up with learned scans active")
-    return Teacher(iteration, task, learner, record, fingerprint)
+    return Teacher(iteration, task, learner, record, fingerprint, risk=risk)
 
 
 class Teacher:
-    """Carry the two frozen networks across layouts. Each scene owns its own planner state."""
+    """Carry frozen networks across layouts. Each scene owns its own planner state."""
 
-    def __init__(self, iteration, task, learner, record, fingerprint):
+    def __init__(self, iteration, task, learner, record, fingerprint, *, risk=False):
         from t1.eth.foothold import FootholdPredictor
         from t1.eth.networks import Policy
 
@@ -65,6 +65,7 @@ class Teacher:
         self.frequency = task["frequency"]
         self.event_weight = record.get("event_weight", 2.5)
         self.risk_feedback = record.get("risk_feedback", "on")
+        self.risk, self.risk_mix = None, 0.
         self.physics_mode = learner.get("physics_mode", "baseline")
         # For world_ik_v1, SmoothPolicy.forward uses Policy directly. Its legacy
         # lift term only applies to old 54D observations. Extra = 4*9*9 + 16.
@@ -72,6 +73,15 @@ class Teacher:
         with torch.random.fork_rng(devices=[]):
             self.policy = _load_network(Policy(56, 340, (512, 256, 128)), learner.get("policy"), "policy")
             self.fpm = _load_network(FootholdPredictor(56, (128, 128)), learner.get("fpm"), "fpm")
+            if risk and "contact_risk" in learner:
+                from t1.contact_risk import ContactRisk
+
+                head = _load_network(ContactRisk(), learner["contact_risk"], "contact_risk")
+                # Freeze the confidence once on CPU. Old and untrained teachers
+                # supervise with measured contacts alone, never fake negatives.
+                self.risk_mix = float(head.mix())
+                if self.risk_mix > 0:
+                    self.risk = head
 
     def bind(self, legs):
         from t1.gait import gait_key
@@ -90,6 +100,7 @@ class Teacher:
                 self.legacy = self.coarse_scan = False
 
         legs.agent = FrozenActor(legs.task, self.policy.to(legs.device), self.fpm.to(legs.device))
+        legs.risk = self.risk.to(legs.device) if self.risk is not None else None
 
     @torch.no_grad()
     def angles(self, legs, measured):
@@ -106,6 +117,33 @@ class Teacher:
         # Mirror LegControl.process_actions, including its explicit emergency hold.
         hold = legs.qpos[:, 7:].index_select(1, legs.actuated)
         return torch.where(legs.external_block[:, None], hold, target)
+
+
+@torch.no_grad()
+def supervision_targets(task, before, after, episode, *, terrain, contact, risk):
+    """Detached training labels for the executed interval, before auto-reset."""
+    targets = {}
+    if terrain:
+        from t1.eth.rotations import yaw_mat
+
+        # Same 9x9 heading-aligned grid as Toy, centred on the actual pre-step
+        # feet. Query world height in metres without the policy's base-z offset.
+        feet = task.feet(before)[..., :2]
+        patch = task.patch @ yaw_mat(before[1])[..., :2, :2].transpose(-1, -2)
+        xy = feet.unsqueeze(-2) + patch.unsqueeze(-3)
+        targets["terrain_target"] = task.hm.query(xy).flatten(-2)
+    if contact:
+        # Continuing contact counts on every 20 ms interval, even when the
+        # debounced event counter stays at zero.
+        targets["contact_target"] = (episode["toy_contact_s"] > 0).float()
+        if risk is not None and task.toy_field is not None:
+            from t1.contact_geometry import grouped_gaps
+
+            # Reproduce the frozen head's real-transition training features
+            # for either controller. Keep its probability separate from mix().
+            probes = task.path_clearance(before, after, sweep=True)[2]
+            targets["teacher_risk"] = risk(grouped_gaps(probes)).sigmoid()
+    return targets
 
 
 @torch.no_grad()

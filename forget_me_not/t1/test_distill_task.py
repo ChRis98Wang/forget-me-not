@@ -59,6 +59,7 @@ class DirectTaskTest(unittest.TestCase):
         model = JointStudent("small", legs.lo, legs.hi).eval()
         stream = Stream(env, None, model, 72, "v25")
         with patch.object(world_reference, "prepare", side_effect=AssertionError("teacher queried")), \
+                patch("forget_me_not.t1.distill_env.supervision_targets", side_effect=AssertionError("labels queried")), \
                 patch.object(legs.task.gait, "reference", side_effect=AssertionError("used IK")):
             scores = report(stream.evaluate())
             self.assertEqual(scores["episodes"], 3)
@@ -102,6 +103,9 @@ class DirectTaskTest(unittest.TestCase):
         self.assertEqual(stats["teacher_fraction"], 1.)
         _, batch, stats = stream.collect(5, 1, 0.)
         self.assertAlmostEqual(stats["teacher_fraction"], .4)
+        self.assertEqual(batch["terrain_target"].shape, (5, 3, 324))
+        self.assertEqual(batch["contact_target"].shape, (5, 3))
+        self.assertNotIn("teacher_risk", batch)
         self.assertEqual(stats["episodes"], 3)
         self.assertEqual(batch["done"][:, 0].tolist(), [False, True, False, False, True])
         self.assertTrue(batch["fresh"][2].all())
