@@ -15,7 +15,7 @@ from t1.course import FINISH
 from t1.sim import SUBSTEPS
 
 from .distill_teacher import encode_command, supervision_targets
-from .distill_course import domain_mix
+from .distill_course import domain_mix, episode_seconds, gait_name
 
 
 class StudentLabEnv(LabEnv):
@@ -36,6 +36,9 @@ class StudentLabEnv(LabEnv):
 
 class JointControl(LegControl):
     """Reuse the Lab-initialized model views, contact buffers and DR machinery."""
+
+    # Optional Toy evaluator instrumentation. Never enable for training.
+    foot_observer = None
 
     def __init__(self, wired, labels, *, terrain=False, contact=False):
         # LabEnv has already wired the device buffers and contact callback.
@@ -73,7 +76,7 @@ class JointControl(LegControl):
         if self.labels:
             # Only the frozen teacher reads these buffers. Carry its plan
             # from the true pre-step pose, as in the original Task.reward.
-            self.held = world_reference.prepare(self.task, self.before, self.phase, self.held)
+            self.held = world_reference.prepare(self.task, self.before, self.phase, self.held, route=self.route)
             self.prev = encode_command(self, self.target)
         self._commands = self.feedback.command_sequence(self.target)
         self.episodes.begin_step()
@@ -88,7 +91,8 @@ class JointControl(LegControl):
         return self.fast_contacts.forces.clone()
 
     def finish_step(self):
-        forces = (self.accum + self.sample_forces())[..., :3] / SUBSTEPS
+        sample = self.accum + self.sample_forces()
+        forces = sample[..., :3] / SUBSTEPS
         after = self.state()
         p, rotation = after[:2]
         fall = (p[:, 2] < .205) | (rotation[:, 2, 2] < .62)
@@ -101,6 +105,8 @@ class JointControl(LegControl):
         self.info = dict(**episode, step_dx_m=dx, goal=goal, outside=outside & ~fall, fall=fall,
                          timeout=timeout & ~(fall | outside | goal),
                          target_blocked=torch.zeros_like(done))
+        if self.foot_observer is not None:
+            self.info.update(self.foot_observer(self, after, forces, sample[:, :4, 3] > 0))
         if self.terrain_labels or self.contact_labels:
             self.info.update(supervision_targets(
                 self.task, self.before, after, episode, terrain=self.terrain_labels,
@@ -111,13 +117,29 @@ class JointControl(LegControl):
         sentinel = self.qpos.sum(-1) * 0. + self.qvel.sum(-1) * 0.
         self.transition = dict(done=done, forces=forces, reward=sentinel)
         self.phase = self.task.advance(self.phase)
-        self.route = waypoints.advance(self.route, after)
+        self.route = waypoints.advance(self.route, after, finish_lead_m=self.task.finish_lead_m,
+                                       fan_fov_deg=self.task.fan_fov_deg)
         return done
 
 
 def scene(args, seed, toys, teacher):
+    # Toy's standalone teacher evaluator can override the shared deadline for
+    # paired runs. Construct Lab with the budget before drawing any DR pulses.
+    schedule = getattr(args, "progressive_timeout", False)
+    seconds = getattr(args, "episode_seconds", None)
+    if seconds is None:
+        seconds = episode_seconds(toys, schedule)
+    settings = getattr(teacher, "settings", {})
+    speed = settings.get("speed", getattr(args, "teacher_speed", .2))
+    adaptive = getattr(args, "adaptive_speed", None)
+    if adaptive is None:
+        adaptive = getattr(teacher, "adaptive_speed", False)
     cfg = SimpleNamespace(device=args.device, num_envs=args.num_envs, out=args.out,
-                          dr_profile="deploy", waypoint_mode="fan", gait="cat-smooth",
+                          dr_profile="deploy", waypoint_mode="fan", gait=settings.get("gait", gait_name(speed)),
+                          teacher_speed=speed, adaptive_speed=adaptive, episode_seconds=seconds,
+                          toy_shapes=getattr(args, "toy_shapes", None) or getattr(teacher, "toy_shapes", "classic"),
+                          finish_lead_m=getattr(args, "finish_lead_m", .15),
+                          fan_fov_deg=getattr(args, "fan_fov_deg", 112),
                           limit_n=.5, continue_on_contact=True, lab_graph=args.lab_graph)
     progressive = getattr(args, "progressive_dr", False)
     full, heavy = domain_mix(toys, progressive)
@@ -127,6 +149,14 @@ def scene(args, seed, toys, teacher):
             raise ValueError("Physical mix override requires evaluation and a probability")
     env = StudentLabEnv(cfg, seed, toys, warming=False)
     try:
+        if (env.max_episode_length != round(seconds / env.step_dt)
+                or getattr(env.legs.task, "finish_lead_m", None) != cfg.finish_lead_m
+                or getattr(env.legs.task, "fan_fov_deg", None) != cfg.fan_fov_deg
+                or getattr(env.legs.task, "toy_shapes", "classic") != cfg.toy_shapes
+                or getattr(env.legs.task, "adaptive_speed", False) != adaptive
+                or env.legs.settings["gait"] != cfg.gait
+                or env.legs.settings["speed"] != speed):
+            raise ValueError("Update the Toy C-DR checkout for matching deadline, waypoint, toy shapes and gait")
         env.full_probability = full
         env.legs = JointControl(env.legs, teacher is not None,
                                 terrain=not args.eval and args.terrain_weight > 0,
@@ -138,17 +168,19 @@ def scene(args, seed, toys, teacher):
             from t1.domain import manifest
             from .vision_dr import describe
             path = args.out / "dr_resolved.json"
-            if progressive:
+            if progressive or schedule:
                 path = args.out / f"dr_resolved_{toys}.json"
             if not path.exists():
                 dr = manifest(env, "deploy", seed, toys, stage="eval" if args.eval else "train")
                 dr.update(task="toys-distill", vision=describe(args.vision_dr),
-                          teacher_only=args.eval_teacher, continue_on_contact=True)
+                          episode_seconds=seconds, finish_lead_m=cfg.finish_lead_m,
+                          fan_fov_deg=cfg.fan_fov_deg, toy_shapes=cfg.toy_shapes, teacher_speed=speed, gait=cfg.gait,
+                          adaptive_speed=adaptive, teacher_only=args.eval_teacher, continue_on_contact=True)
                 dr["domains"]["weak_episode_share"] = 1. - full
                 if args.vision_dr == "v25":
                     dr["vision"].update(light_probability=1. - heavy, heavy_probability=heavy)
                 path.write_text(json.dumps(dr, indent=2, allow_nan=False))
-                if progressive:
+                if progressive or schedule:
                     (args.out / "dr_resolved.json").write_text(path.read_text())
         return env
     except BaseException:

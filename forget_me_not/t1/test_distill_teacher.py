@@ -52,7 +52,10 @@ class TeacherTest(unittest.TestCase):
         state = self.ck["learner"]
         for bad in (dict(domain={"profile": "deploy", "version": -1}),
                     dict(record={"toys": 80}),
+                    dict(record={"toy_shapes": "unknown"}),
+                    dict(record={"adaptive_speed": "false"}),
                     dict(task=dict(self.settings, gait="trot")),
+                    dict(task=dict(self.settings, speed=.5)),
                     dict(learner=dict(state, action_contract="direct_joint_v1")),
                     dict(learner=dict(state, fpm_active=False)), dict(iteration=1500),
                     dict(learner=dict(state, policy={**state["policy"], "net.0.weight": torch.zeros(2, 2)})),
@@ -60,6 +63,36 @@ class TeacherTest(unittest.TestCase):
             torch.save({**self.ck, **bad}, self.path)
             with self.assertRaises(ValueError):
                 load_teacher(self.path)
+
+    def test_toy_shapes_follow_frozen_teacher(self):
+        for record, expected in (({}, "classic"), ({"toy_shapes": "rich", "adaptive_speed": True}, "rich")):
+            torch.save(dict(self.ck, record=record), self.path)
+            teacher = load_teacher(self.path)
+            self.assertEqual(teacher.toy_shapes, expected)
+            self.assertEqual(teacher.adaptive_speed, record.get("adaptive_speed", False))
+
+    def test_teacher_and_student_share_checkpoint_cadence(self):
+        from t1.gait import gait_settings
+        from .distill import read_student
+        from .distill_policy import FORMAT, JointController, JointStudent
+
+        model = JointStudent("small")
+        student = dict(format=FORMAT, student=model.state_dict(), profile="small")
+        for speed in (.2, .3, .4, .5, .6, .8, 1.):
+            gait = "cat-smooth" if speed <= .5 else "trot-precision"
+            preset = gait_settings(gait, teacher_speed=speed)
+            torch.save(dict(self.ck, task=dict(self.settings, **preset)), self.path)
+            teacher = load_teacher(self.path)
+            cfg = {} if speed == .2 else dict(teacher_speed=speed, gait=gait)
+            torch.save(dict(student, config=cfg, frequency=teacher.frequency), self.path)
+            self.assertEqual(read_student(self.path)[1]["frequency"], preset["frequency"])
+            self.assertEqual(JointController.from_checkpoint(self.path).frequency, teacher.frequency)
+        torch.save(dict(student, config=dict(teacher_speed=1., gait="cat-smooth"), frequency=3.2), self.path)
+        with self.assertRaises(ValueError):
+            read_student(self.path)
+        torch.save(dict(student, config=dict(teacher_speed=.5), frequency=.86), self.path)
+        with self.assertRaises(ValueError):
+            read_student(self.path)
 
     def test_labels_match_toy_before_command_delay(self):
         from qyro_t1.leg_control import LegControl

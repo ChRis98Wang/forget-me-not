@@ -42,6 +42,41 @@ class CliTest(unittest.TestCase):
 @unittest.skipUnless(find_spec("t1") and find_spec("qyro_t1") and find_spec("isaaclab"),
                      "Requires the Toy Lab checkout and Lab runtime")
 class DirectTaskTest(unittest.TestCase):
+    def test_student_clock_uses_real_deadline_and_last_tick_goal_wins(self):
+        from .distill_env import scene
+        from .distill_policy import JointStudent
+        from .distill_rollout import Stream
+
+        args = options(["--toy-root", ".", "--device", "cpu", "--num-envs", "3",
+                        "--eval-student", "fast.pt", "--toys", "4", "--progressive-timeout", "--toy-shapes", "rich"])
+        args.out, args.teacher_speed, args.adaptive_speed = None, 1., True
+        env = scene(args, 77, 4, None)
+        self.addCleanup(env.close)
+        env.begin_rollout(1)
+        legs = env.legs
+        self.assertEqual(env.max_episode_length, 1100)
+        self.assertEqual(legs.task.toy_shapes, "rich")
+        self.assertTrue(legs.task.adaptive_speed)
+        self.assertEqual((legs.task.finish_lead_m, legs.task.fan_fov_deg), (.15, 112))
+        self.assertEqual((legs.settings["gait"], legs.settings["speed"], legs.settings["frequency"]),
+                         ("trot-precision", 1., 3.2))
+        stream = Stream(env, None, JointStudent("small", legs.lo, legs.hi), 77, "off")
+        obs = stream._sensors(legs, legs.policy_state())
+        torch.testing.assert_close(obs["command"][:, -1], torch.full((3,), 22.))
+        env.episode_length_buf[:] = torch.tensor([899, 1099, 1099])
+        torch.testing.assert_close(legs.remaining, torch.tensor([4.02, .02, .02]))
+        legs.qpos[2, 0] = 3.17  # crossed the real line but short of the virtual waypoint
+        def observe(control, after, force, contact):
+            self.assertEqual((tuple(force.shape), tuple(contact.shape)), ((3, 13, 3), (3, 4)))
+            return dict(sampled_x=after[0][:, 0].clone())
+        legs.foot_observer = observe
+        env.step(legs.feedback.home.expand(3, 12))
+        self.assertEqual(legs.info["timeout"].tolist(), [False, True, False])
+        self.assertEqual(legs.info["goal"].tolist(), [False, False, True])
+        self.assertGreater(legs.info["sampled_x"][2], 3.12)
+        self.assertEqual(env.episode_length_buf.tolist(), [900, 0, 0])
+        torch.testing.assert_close(legs.remaining, torch.tensor([4., 22., 22.]))
+
     def test_80_toy_dr_belongs_to_completing_episode_before_reset(self):
         from .distill_env import scene
         from .distill_policy import JointStudent

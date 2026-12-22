@@ -1,4 +1,4 @@
-"""Frozen Toy Waypoint Cat teacher. Only the training runner needs the Toy checkout."""
+"""Frozen Toy Waypoint teacher. Only the training runner needs the Toy checkout."""
 
 import hashlib
 
@@ -22,6 +22,7 @@ def load_teacher(path, *, risk=False):
     """Validate the inference contract before allocating a Lab scene or GPU weights."""
     from t1.domain import check_checkpoint
     from t1.gait import gait_settings
+    from .distill_course import gait_name
 
     # Use the same open inode if a running trainer replaces latest.pt.
     with open(path, "rb") as source:
@@ -41,8 +42,12 @@ def load_teacher(path, *, risk=False):
         raise ValueError("Invalid or inconsistent teacher toy counts in task and record")
     if learner.get("action_contract") != "world_ik_v1":
         raise ValueError("Expected a Toy world_ik_v1 teacher")
-    if any(task.get(k) != v for k, v in gait_settings("cat-smooth").items()):
-        raise ValueError("Expected the cat-smooth gait preset, including its timing")
+    speed = task.get("speed", .2)
+    if task.get("gait") != gait_name(speed):
+        raise ValueError("Expected a supported Cat or precision Trot teacher at this speed")
+    expected = gait_settings(task["gait"], teacher_speed=speed)
+    if any(task.get(k) != v for k, v in expected.items()):
+        raise ValueError("Expected the teacher gait preset, including its timing")
     if (ck.get("waypoint_mode") != "fan" or ck.get("continue_on_contact") is not True
             or ck.get("wheel_kd") != .5 or ck.get("toy_limit_n") != .5):
         raise ValueError("Expected continuing fan waypoints, 0.5 wheel damping and a 0.5 N contact limit")
@@ -67,6 +72,12 @@ class Teacher:
         self.sha256 = fingerprint
         self.iteration = iteration
         self.toys = task.get("toys", record.get("toys"))
+        self.toy_shapes = record.get("toy_shapes", "classic")
+        if self.toy_shapes not in ("classic", "rich"):
+            raise ValueError("Unknown teacher toy shapes")
+        self.adaptive_speed = record.get("adaptive_speed", False)
+        if type(self.adaptive_speed) is not bool:
+            raise ValueError("Invalid teacher adaptive speed flag")
         self.settings = dict(task)
         self.frequency = task["frequency"]
         self.event_weight = record.get("event_weight", 2.5)

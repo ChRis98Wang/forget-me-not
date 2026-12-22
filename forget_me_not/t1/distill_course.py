@@ -1,4 +1,4 @@
-"""Progression for the single-traverse Cat student, independent of teacher level."""
+"""Progression for the single-traverse Toy student, independent of teacher level."""
 from dataclasses import dataclass, field
 import json
 
@@ -11,6 +11,20 @@ GOAL_PERCENT = 80
 GENTLE_PERCENT = 65
 STREAK = 2
 BOOST_ITERS = 50
+
+
+def gait_name(speed):
+    """Gait contract for student-only scenes without the frozen Toy teacher."""
+    if type(speed) not in (float, int):
+        raise ValueError("Expected a numeric teacher speed")
+    return "trot-precision" if speed > .5 else "cat-smooth"
+
+
+def episode_seconds(toys, progressive):
+    """Physical scene deadline, including the last control tick at the line."""
+    if not progressive or toys > 32:
+        return 18
+    return 22 if toys <= 12 else 20
 
 
 def domain_mix(toys, progressive):
@@ -51,6 +65,11 @@ class Course:
     rejected_references: dict = field(default_factory=dict)
     adaptive: bool = False
     progressive_dr: bool = False
+    # Checkpoints predating the deadline schedule always used 18 s / zero lead.
+    progressive_timeout: bool = False
+    finish_lead_m: float = 0.
+    fan_fov_deg: int = 60
+    toy_shapes: str = "classic"
 
     def __post_init__(self):
         self.levels = tuple(self.levels)
@@ -67,11 +86,21 @@ class Course:
         return self.levels[self.level]
 
     @classmethod
-    def start(cls, max_toys, *, adaptive=False, progressive_dr=False):
+    def start(cls, max_toys, *, adaptive=False, progressive_dr=False,
+              progressive_timeout=False, finish_lead_m=0., fan_fov_deg=60, toy_shapes="classic"):
         if max_toys not in (80, 96):
             raise ValueError("Expected a student course ending at 80 or 96")
         return cls(levels=LEVELS[:LEVELS.index(max_toys) + 1], adaptive=adaptive,
-                   progressive_dr=progressive_dr)
+                   progressive_dr=progressive_dr, progressive_timeout=progressive_timeout,
+                   finish_lead_m=finish_lead_m, fan_fov_deg=fan_fov_deg, toy_shapes=toy_shapes)
+
+    def check_protocol(self, report):
+        """Never combine legacy, strict and relaxed teacher reference budgets."""
+        if (report.get("episode_seconds", 18) != episode_seconds(report["toys"], self.progressive_timeout)
+                or report.get("finish_lead_m", 0.) != self.finish_lead_m
+                or report.get("fan_fov_deg", 60) != self.fan_fov_deg
+                or report.get("toy_shapes", "classic") != self.toy_shapes):
+            raise ValueError("Teacher evaluation deadline, waypoint, fan angle or toy shapes differ from this course")
 
     @property
     def first_reference(self):
@@ -85,6 +114,7 @@ class Course:
                 or report.get("dr") != "deploy" or toys not in self.levels or toys < self.first_reference
                 or report.get("physics_full_probability", .75) != domain_mix(toys, self.progressive_dr)[0]):
             raise ValueError("Expected a deploy teacher evaluation matching this student level and physics mix")
+        self.check_protocol(report)
         matches = [r for r in report["results"] if r["sha256"] == teacher_sha]
         if len(matches) != 1:
             raise ValueError("Evaluation must contain the frozen teacher exactly once")

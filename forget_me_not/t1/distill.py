@@ -16,17 +16,19 @@ import time
 TASK = "toys-distill"
 DEFAULT_AUX = dict(terrain_weight=.02, risk_weight=.05)
 VISION_SEED_MODES = ("legacy", "layout")
+TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(task=(TASK,), curriculum=("fixed", "progressive"),
                  course_decision=("collect", "hold", "pass", "promote", "complete"),
-                 profile=("small", "paper"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES)
+                 profile=("small", "paper"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES,
+                 toy_shapes=TOY_SHAPES)
 
 
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="./t1.sh lab toys-distill", description=__doc__)
     parser.add_argument("--toy-root", required=True, type=Path, help="Toy Cat C Lab checkout with assets/t1.xml")
     parser.add_argument("--teacher", action="append", type=Path, default=[],
-                        help="Frozen Waypoint Cat checkpoint. Repeat with --eval-teacher or --select-teacher.")
+                        help="Frozen Waypoint Cat or precision Trot. Repeat with --eval-teacher or --select-teacher.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", type=Path, help="Resume a student latest.pt in its own directory")
     mode.add_argument("--init-student", type=Path, help="Reuse a distilled policy in a new run with a fresh course")
@@ -36,6 +38,13 @@ def options(argv=None):
     parser.add_argument("--ppo-epochs", type=int, default=None)
     parser.add_argument("--delta-weight", type=float, help="Match adjacent teacher joint-command increments")
     parser.add_argument("--progressive-dr", action="store_true", help="Increase physics and V25 heavy shares by level")
+    parser.add_argument("--progressive-timeout", action=argparse.BooleanOptionalAction,
+                        help="22 s through 12 toys, 20 s through 32, then 18 s (default for new courses only)")
+    parser.add_argument("--finish-lead-m", type=float, choices=(0., .15),
+                        help="Lead of the last waypoint beyond the unchanged finish line (default 0.15 m)")
+    parser.add_argument("--fan-fov-deg", type=int, choices=(60, 112), help="Full fan angle in degrees (default 112)")
+    parser.add_argument("--toy-shapes", choices=TOY_SHAPES,
+                        help="Geometry preset. Defaults to the checkpoint's preset, classic for old checkpoints")
     parser.add_argument("--adaptive-course", action="store_true",
                         help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
@@ -108,6 +117,10 @@ def options(argv=None):
             parser.error("No qualified frozen teacher in selection report")
         args.teacher = [Path(winner["checkpoint"])]
         args.expected_sha = winner["sha256"]
+        chosen = choice.get("toy_shapes", "classic")
+        if chosen not in TOY_SHAPES or args.toy_shapes not in (None, chosen):
+            parser.error("Use the same toy shapes as the teacher selection")
+        args.toy_shapes = chosen
     if args.demo_fraction is not None and not 0 <= args.demo_fraction < 1:
         parser.error("--demo-fraction must be in [0,1)")
     if args.swing_weight is not None and (not math.isfinite(args.swing_weight) or args.swing_weight <= 0):
@@ -121,6 +134,15 @@ def options(argv=None):
         elif value is None and not args.resume:
             setattr(args, key, default)
     args.curriculum = args.toys is None and not args.eval
+    if not args.resume:
+        if args.progressive_timeout is None:
+            args.progressive_timeout = args.curriculum
+        if args.finish_lead_m is None:
+            args.finish_lead_m = .15
+        if args.fan_fov_deg is None:
+            args.fan_fov_deg = 112
+    if args.select_teacher and args.progressive_timeout:
+        parser.error("--select-teacher requires the standard 18 s timeout")
     if args.adaptive_course:
         args.calibrate_course = True
     if args.progressive_dr and (not args.curriculum or args.vision_dr != "v25"):
@@ -246,7 +268,9 @@ def _course(args, teacher_toys, checkpoint):
         return course
     if args.curriculum:
         return Course.start(args.course_max_toys or (80 if teacher_toys == 80 else 96),
-                            adaptive=args.adaptive_course, progressive_dr=args.progressive_dr)
+                            adaptive=args.adaptive_course, progressive_dr=args.progressive_dr,
+                            progressive_timeout=args.progressive_timeout, finish_lead_m=args.finish_lead_m,
+                            fan_fov_deg=args.fan_fov_deg, toy_shapes=args.toy_shapes or "classic")
     return None
 
 
@@ -264,6 +288,10 @@ def _calibrate(args, course, teacher, layouts):
     trial.teacher, trial.expected_sha = [pinned], teacher.sha256
     trial.eval, trial.eval_teacher = True, True
     trial.progressive_dr = course.progressive_dr
+    trial.progressive_timeout = course.progressive_timeout
+    trial.finish_lead_m = course.finish_lead_m
+    trial.fan_fov_deg = course.fan_fov_deg
+    trial.toy_shapes = course.toy_shapes
     trial.toys, trial.layouts, trial.seed = course.toys, layouts, args.seed + 1_000_000
     trial.num_envs = min(256, args.num_envs)
     trial.out = args.out / "calibration" / f"toys-{trial.toys}"
@@ -284,6 +312,7 @@ def _calibrate(args, course, teacher, layouts):
             or any(entry["summary"][k] != sum(r[k] for r in rows)
                    for k in ("episodes", "goals", "gentle_goals", "faults"))):
         raise ValueError("Mismatched teacher calibration layout or sample budget")
+    course.check_protocol(data)
     if entry["summary"]["faults"] or entry["summary"]["gentle_goals"] == 0:
         reason = "faults" if entry["summary"]["faults"] else "zero_gentle_goals"
         course.rejected_references[trial.toys] = reason
@@ -302,6 +331,8 @@ def save(path, payload):
 
 def read_student(path):
     import torch
+    from t1.gait import gait_settings
+    from .distill_course import gait_name
     from .distill_policy import FORMAT, JointStudent
 
     with path.open("rb") as source:
@@ -309,8 +340,15 @@ def read_student(path):
         source.seek(0)
         ck = torch.load(source, map_location="cpu", weights_only=True)
     ck["sha256"] = fingerprint
-    if ck.get("format") != FORMAT or ck["frequency"] != .86:
-        raise ValueError("Expected a Cat joint student checkpoint")
+    speed = ck.get("config", {}).get("teacher_speed", .2)
+    if ck.get("config", {}).get("toy_shapes", "classic") not in TOY_SHAPES:
+        raise ValueError("Unknown student toy shapes")
+    if type(ck.get("config", {}).get("adaptive_speed", False)) is not bool:
+        raise ValueError("Invalid student adaptive speed metadata")
+    gait = gait_name(speed)
+    if (ck.get("format") != FORMAT or ck.get("config", {}).get("gait", gait) != gait
+            or ck["frequency"] != gait_settings(gait, teacher_speed=speed)["frequency"]):
+        raise ValueError("Expected matching gait and clock in the joint student checkpoint")
     model = JointStudent(ck["profile"])
     model.load_state_dict(ck.pop("student"), strict=True)
     model.validate_limits()
@@ -363,21 +401,30 @@ def evaluate(args):
     from .distill_env import scene
     from .distill_teacher import load_teacher
     from .distill_rollout import Stream, report
-    from .distill_course import domain_mix
+    from .distill_course import domain_mix, episode_seconds, gait_name
 
     results = []
     vision_seed_mode = None
+    requested_shapes = args.toy_shapes
+    args = argparse.Namespace(**vars(args))
     for path in args.teacher or [args.eval_student]:
         model, teacher = None, None
         if args.eval_teacher:
             teacher = load_teacher(path)
             _check_teacher(args, teacher)
             iteration, sha = teacher.iteration, teacher.sha256
+            trained_shapes = teacher.toy_shapes
         else:
             model, ck = read_student(path)
+            args.teacher_speed = ck["config"].get("teacher_speed", .2)
+            args.adaptive_speed = ck["config"].get("adaptive_speed", False)
+            trained_shapes = ck["config"].get("toy_shapes", "classic")
             vision_seed_mode = _vision_seed_mode(args, ck["config"])
             iteration, sha = ck["iteration"], ck["sha256"]
             model.to(args.device).eval()
+        if results and requested_shapes is None and args.toy_shapes != trained_shapes:
+            raise ValueError("Mixed checkpoint toy shapes. Set --toy-shapes for one shared evaluation layout")
+        args.toy_shapes = requested_shapes or trained_shapes
         rows, total = [], None
         for i in range(args.layouts):
             seed = args.seed + i
@@ -397,6 +444,11 @@ def evaluate(args):
             finally:
                 _close(env)
         results.append(dict(checkpoint=str(path), sha256=sha, iteration=iteration,
+                            trained_toy_shapes=trained_shapes,
+                            gait=teacher.settings["gait"] if teacher else gait_name(args.teacher_speed),
+                            adaptive_speed=teacher.adaptive_speed if teacher else args.adaptive_speed,
+                            teacher_speed=teacher.settings["speed"] if teacher else args.teacher_speed,
+                            frequency=teacher.frequency if teacher else ck["frequency"],
                             teacher_toys=teacher.toys if teacher else ck["config"].get("teacher_toys"),
                             summary=report(total), layouts=rows))
     # Never promote a run with invalid physics ahead of a fault-free run.
@@ -406,7 +458,9 @@ def evaluate(args):
                 s["events_per_episode"], s["mean_peak_n"])
     results.sort(key=rank)
     summary = dict(task=TASK, mode="teacher" if args.eval_teacher else "student",
-                   toys=args.toys, num_envs=args.num_envs, dr="deploy", vision_dr=args.vision_dr,
+                   toys=args.toys, toy_shapes=args.toy_shapes, num_envs=args.num_envs, dr="deploy", vision_dr=args.vision_dr,
+                   episode_seconds=episode_seconds(args.toys, args.progressive_timeout),
+                   finish_lead_m=args.finish_lead_m, fan_fov_deg=args.fan_fov_deg,
                    physics_full_probability=domain_mix(args.toys, getattr(args, "progressive_dr", False))[0],
                    results=results)
     if not args.eval_teacher:
@@ -441,7 +495,7 @@ def select(args):
         level.out = args.out / f"toys-{toys}"
         level.out.mkdir()
         reports.append(evaluate(level))
-    result = dict(task=TASK, **select_teacher(reports))
+    result = dict(task=TASK, toy_shapes=reports[0].get("toy_shapes", "classic"), **select_teacher(reports))
     (args.out / "selection.json").write_text(json.dumps(result, indent=2, allow_nan=False))
     print(json.dumps(result, allow_nan=False), flush=True)
     if not result["winner"]:
@@ -505,6 +559,16 @@ def _objectives(args, saved):
     from .distill_ppo import PPOConfig
 
     config = {}
+    # Keep the same time, route and geometry in a partially collected window.
+    for key, legacy in (("progressive_timeout", False), ("finish_lead_m", 0.), ("fan_fov_deg", 60),
+                        ("toy_shapes", "classic")):
+        if args.resume:
+            original = saved.get(key, legacy)
+            if getattr(args, key) not in (None, original):
+                raise ValueError(f"Cannot change {key} on resume. Use --init-student")
+            setattr(args, key, original)
+        if (not args.resume or key in saved) and getattr(args, key) is not None:
+            config[key] = getattr(args, key)
     if args.resume:
         for key in ("adaptive_course", "progressive_dr"):
             if getattr(args, key) and not saved.get(key):
@@ -539,7 +603,7 @@ def _objectives(args, saved):
 def train(args, root):
     import torch
     from .distill_env import scene
-    from .distill_course import STREAK, WINDOW, domain_mix
+    from .distill_course import STREAK, WINDOW, domain_mix, episode_seconds
     from .distill_loss import update_student
     from .distill_policy import FORMAT, JointStudent
     from .distill_rollout import Stream
@@ -555,6 +619,11 @@ def train(args, root):
     auxiliary = _aux_config(args, saved)
     imitation = _imitation_config(args, saved)
     teacher = _training_teacher(args)
+    if args.toy_shapes is None:
+        args.toy_shapes = teacher.toy_shapes
+        objective["toy_shapes"] = args.toy_shapes
+    if model is not None and ck["frequency"] != teacher.frequency:
+        raise ValueError("Teacher and student gait timing differ")
     if parent:
         source = ck["config"]
         if (source.get("teacher_sha256") != teacher.sha256
@@ -572,6 +641,12 @@ def train(args, root):
     start = 0
     if not args.resume or "teacher_toys" in saved:
         config["teacher_toys"] = teacher.toys
+    if not args.resume or "teacher_speed" in saved:
+        config["teacher_speed"] = teacher.settings["speed"]
+    if not args.resume or "gait" in saved:
+        config["gait"] = teacher.settings["gait"]
+    if not args.resume or "adaptive_speed" in saved:
+        config["adaptive_speed"] = teacher.adaptive_speed
     calibrate = saved.get("calibration_layouts", 0) if args.resume else (args.layouts if args.calibrate_course else 0)
     if args.calibrate_course and not calibrate:
         raise ValueError("Cannot enable course calibration partway through an existing run")
@@ -580,7 +655,9 @@ def train(args, root):
             raise ValueError("Calibrating a student course needs at least two layouts")
         config["calibration_layouts"] = calibrate
     if course:
-        if course.progressive_dr != args.progressive_dr or course.adaptive != args.adaptive_course:
+        if (course.progressive_dr != args.progressive_dr or course.adaptive != args.adaptive_course
+                or course.progressive_timeout != args.progressive_timeout or course.finish_lead_m != args.finish_lead_m
+                or course.fan_fov_deg != args.fan_fov_deg or course.toy_shapes != args.toy_shapes):
             raise ValueError("Saved curriculum differs from its configuration")
         config["curriculum"] = saved.get("curriculum", "student_v2")
         config["toys"] = course.levels[0]
@@ -678,6 +755,13 @@ def train(args, root):
                     window.update(reference_episodes=n, reference_goal_rate=g/n, reference_gentle_rate=q/n)
             record = dict(iteration=iteration, seed=seed, toys=toys, teacher_probability=beta,
                           teacher_toys=teacher.toys, **domains,
+                          teacher_speed=teacher.settings["speed"], gait=teacher.settings["gait"], gait_hz=teacher.frequency,
+                          adaptive_speed=teacher.adaptive_speed,
+                          progressive_timeout=args.progressive_timeout, finish_lead_m=args.finish_lead_m,
+                          fan_fov_deg=args.fan_fov_deg, toy_shapes=args.toy_shapes,
+                          episode_seconds=env.max_episode_length * env.step_dt,
+                          max_episode_length=env.max_episode_length,
+                          next_episode_seconds=episode_seconds(course.toys if course else toys, args.progressive_timeout),
                           task=TASK, curriculum="progressive" if course else "fixed", **window,
                           student_phase="ppo" if ppo is not None else "distill",
                           delta_weight=args.delta_weight, adaptive_course=args.adaptive_course,

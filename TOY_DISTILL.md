@@ -25,6 +25,32 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 
 若旧版在 `wp.capture_begin` 报 `Warp error: unknown stream`，更新本蒸馏分支并用新进程重跑上面的短测。相机构建 BVH 和渲染深度图都复用物理仿真已绑定的 Warp 流。默认 GPU 短测在两张地图上分别验证物理图，当前 Toy 版本每张地图执行 60 个物理步，其中 5 步预热，`physics_replays_this_iter` 应为 55。请保持 `--lab-graph` 开启。
 
+## 单程终点与训练时限
+
+更新 FMN 和 Toy C-DR 两个原分支后再运行。新实验的最后一个航点放在世界坐标 x = 3.27 m，机身基座严格越过 x = 3.12 m 即到达。中途换航点不重新计时。末步越线且没有出界或摔倒仍算到达。扇形采样的水平全角默认 112°，与 V25 水平视场一致，实际采样受场地边界和前进方向限制。深度相机和学生输入维度不变。
+
+蒸馏和 PPO 的新课程默认启用 `--progressive-timeout`。每档建场时设置时限，教师和学生读取相同的剩余秒数。晋级重建地图后再切换时限。固定玩具数训练、教师与学生独立评估均默认 18 秒。
+
+| 课程玩具数 | 单回合仿真时间 | 50 Hz 控制步数 |
+| --- | ---: | ---: |
+| 4、6、8、12 | 22 秒 | 1100 |
+| 16、20、24、32 | 20 秒 | 1000 |
+| 48、64、80、96 | 18 秒 | 900 |
+
+* `--no-progressive-timeout` 固定 18 秒。对照旧路线加 `--finish-lead-m 0 --fan-fov-deg 60`。单独测试末航点改动时仅换成 `--finish-lead-m 0.15`。独立评估可显式加 `--progressive-timeout` 复测当前档位的训练预算，选师和最终验收统一用 18 秒。
+* 教师校准沿用当前档位的时限、末航点、扇形角和物理分布。手动引用的 `evaluation.json` 也须匹配。旧报告缺少这些字段时按 18 秒、0 m 引导偏移和 60° 处理。日志记录 `episode_seconds`、`max_episode_length`、`next_episode_seconds`、`finish_lead_m`、`fan_fov_deg`。用 `--resume` 保持原窗口的协议，旧学生切换新协议时用下文的 `--init-student`。
+* 教师和学生按存档匹配步态和步频。Cat 的 0.20、0.30、0.40、0.50 m/s 分别对应 0.86、1.20、1.60、2.00 Hz。高速 `trot-precision` 的 0.60、0.80、1.00 m/s 分别对应 1.92、2.56、3.20 Hz。旧 Cat 权重继续使用 0.86 Hz。要蒸馏高速教师，先单独验证对应快照，然后通过 `--teacher` 在新目录启动。部署端从 `student.pt` 加载步频，控制频率仍为 50 Hz。标称速度不代表实测速度。
+
+* 教师启用 `adaptive_speed` 时，训练端把当前航点传给同一套落脚规划，随转角和净空调整前瞻，步频保持固定。学生模仿最终关节目标，不接收教师速度调整值或额外地形观测。
+
+## 玩具形状与深度相机
+
+新蒸馏任务和独立教师评估默认读取教师存档中的 `record.toy_shapes`。独立学生评估沿用学生存档，旧存档按 `classic` 处理。用 `--toy-shapes rich` 可显式测试更丰富的布局。多教师对比时如果训练形状不同，请为本次评估指定同一个形状集合。教师校准和续训核对形状集合，切换集合请用新目录和 `--init-student`。
+
+* `classic` 用方块、圆柱和球。`rich` 还包含长条、扁圆盘和沿 X、Y、Z 轴放置的胶囊。两种布局在相同地图种子下共用玩具的平面中心。
+* 相机先用包围盒筛选候选，再求射线与有限圆柱侧壁和两端半球的最近交点及法向。学生依旧只收到深度帧、本体信息和航点指令。玩具形状、精确高程和碰撞标签不进入推理观测。
+* `metrics.jsonl`、`dr_resolved.json` 和 `evaluation.json` 的 `toy_shapes` 表示实际场景。后者还在每个结果的 `trained_toy_shapes` 记录该策略训练时的设置。
+
 ## 从停在 4 玩具的学生继续改进
 
 保留原任务目录。新命令从旧 `latest.pt` 加载学生和可匹配的辅助头，在新目录重建优化器、课程窗口和场景，自动找同目录的 `frozen_teacher.pt` 并核对教师和机器人的 SHA-256。适合已经完成教师交接的学生。尽量先用 [Toy 分档评估](https://github.com/ChRis98Wang/toy/blob/experiment/isaaclab-3.1-cat-c-dr/EVAL_TEACHER.md) 对照原生、FMN、弱扰动与全强度的表现。
@@ -33,7 +59,7 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 export OLD=/path/to/fmn-cdr80-gpu7-20261222-150324
 out="runs/fmn-cdr80-adaptive-$(date +%s)"
 ./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --init-student "$OLD/latest.pt" \
-  --teacher-toys 80 --course-max-toys 80 --progressive-dr --adaptive-course \
+  --teacher-toys 80 --course-max-toys 80 --progressive-dr --adaptive-course --progressive-timeout \
   --layouts 5 --delta-weight 0.3 --teacher-only-iters 0 --anneal-iters 1 \
   --demo-fraction 0.125 --num-envs 256 --steps 32 --batch-envs 32 \
   --lr 0.00005 --until 20000 --out "$out"
@@ -84,7 +110,8 @@ done
 ```bash
 git pull --ff-only origin experiment/isaaclab-3.1-toy-distill
 : "${TOY_ROOT:?请设置 Toy C-DR 仓库路径}" "${TEACHER80:?请指定 80 玩具教师文件}"
-opts=(--toy-root "$TOY_ROOT" --teacher "$TEACHER80" --teacher-toys 80 --vision-dr v25 --lab-graph)
+opts=(--toy-root "$TOY_ROOT" --teacher "$TEACHER80" --teacher-toys 80 --vision-dr v25 --lab-graph
+      --no-progressive-timeout --fan-fov-deg 60 --finish-lead-m 0)
 out="runs/fmn-cdr80-$(date +%s)"
 ./t1.sh lab smoke toys-distill "${opts[@]}" --toys 80 &&
 ./t1.sh lab toys-distill "${opts[@]}" --course-max-toys 80 --calibrate-course \
@@ -135,7 +162,7 @@ run="runs/cat-compare-$(date +%s)"
 
 ## 单档评估教师
 
-支持完成 WM/FPM 预热且 FPM 已工作的 Waypoint Cat 快照。要求 `world_ik_v1`、`cat-smooth`、9×9、扇形航点、deploy、0.5 N 触碰后继续。教师评估只加载并冻结 Policy 和 FPM，保留原始教师的选点、IK 和动作修正。蒸馏开启风险监督时还会尝试加载冻结的 ContactRisk。C 是候选。A、B 或其他同接口 Cat 存档也可比较。严格首碰终止的 Trot、直接关节动作分支和预热权重会被拒绝。
+支持完成 WM/FPM 预热且 FPM 已工作的 Waypoint Cat 和高速 Waypoint Trot 快照。要求步态为 `cat-smooth` 或 `trot-precision`，使用 `world_ik_v1`、9×9、扇形航点、deploy、0.5 N 触碰后继续。教师评估只加载并冻结 Policy 和 FPM，保留原始教师的选点、IK 和动作修正。蒸馏开启风险监督时还会尝试加载冻结的 ContactRisk。A、B、C 或同接口的高速教师可在匹配的场景和时限下比较。严格首碰终止的 Trot、直接关节动作分支和预热权重会被拒绝。
 
 ```bash
 ./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --eval-teacher \
@@ -143,7 +170,7 @@ run="runs/cat-compare-$(date +%s)"
   --seed 890001 --layouts 3 --num-envs 256 --toys 64 --out runs/teacher_selection
 ```
 
-只有一份权重时删去第二个 `--teacher`。每个种子、每个环境只记第一条完整轨迹，最长 900 步，超时算失败。默认三个布局共 768 个回合。教师和学生使用相同的初始相位采样和静态站姿延迟队列。与原 TGI 训练的相位参考初始化略有差别。多份存档在相同场景种子和随机域设置下评测，轨迹分叉后噪声序列不保证逐点相同。
+只有一份权重时删去第二个 `--teacher`。每个种子、每个环境只记第一条完整轨迹，默认最长 900 步，超时算失败。默认三个布局共 768 个回合。教师和学生使用相同的初始相位采样和静态站姿延迟队列。与原 TGI 训练的相位参考初始化略有差别。多份存档在相同场景种子和随机域设置下评测，轨迹分叉后噪声序列不保证逐点相同。
 
 `evaluation.json` 记录各场景及总计。排序优先减少首回合数值故障，然后依次比较无碰到达、轻碰达标、到达、平均事件次数、平均峰值力。轻碰达标要求到达、事件 ≤ 2 次、峰力 ≤ 60 N，包含零碰到达。故障和样本量需要单独检查。保留所选快照及 SHA-256，别把训练器持续改写的 latest.pt 当作固定教师。
 
@@ -204,7 +231,7 @@ export TEACHER="$C_TEACHER"  # 可换为上一步选出的冻结存档
 
 | 数据 | 用途 |
 | --- | --- |
-| 10 Hz 前向 ToF | 在同一 Toy 地图上对地面、箱、球、圆柱求交，288×190 光轴深度降到 72×42。仅新帧更新视觉 token |
+| 10 Hz 前向 ToF | 在同一 Toy 地图上对地面、箱、球、圆柱和胶囊求交，288×190 光轴深度降到 72×42。仅新帧更新视觉 token |
 | 50 Hz 本体 44 维 | 机身角速度、投影重力、12 关节角相对站姿、12 关节速度、上次下发的 12 个归一化目标、相位正弦和余弦 |
 | 5 维航点 | 航向坐标中的 x、y，航向误差的正弦和余弦，剩余秒数。部署时须由上层提供 |
 | 学生 | FMN CNN、GRU 里程计、40 个近时和 160 个旧记忆位置。只保留固定姿态偏置和常数缩放，输出受关节和执行器限位保护的角度 |

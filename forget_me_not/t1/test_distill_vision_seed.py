@@ -61,15 +61,19 @@ class VisionSeedTest(unittest.TestCase):
             modules = {"forget_me_not.t1.distill_env": SimpleNamespace(scene=scene),
                        "forget_me_not.t1.distill_rollout": SimpleNamespace(Stream=stream, report=lambda x: dict(
                            faults=0, clean_goals=1, gentle_goals=1, goals=1, events_per_episode=0, mean_peak_n=0))}
-            for saved, flags, expected in (({}, [], "legacy"), ({"vision_seed_mode": "layout"}, [], "layout"),
-                                           ({}, ["--vision-seed-mode", "layout"], "layout")):
+            for saved, flags, expected, shapes in (
+                    ({}, [], "legacy", "classic"),
+                    ({"vision_seed_mode": "layout", "toy_shapes": "rich"}, [], "layout", "rich"),
+                    ({}, ["--vision-seed-mode", "layout", "--toy-shapes", "rich"], "layout", "rich")):
                 args = distill.options(["--toy-root", ".", "--eval-student", "demo.pt", "--device", "cpu",
                                         "--layouts", "1", "--out", tmp, *flags])
-                ck = dict(iteration=1, sha256="test", config=saved)
+                ck = dict(iteration=1, sha256="test", config=saved, frequency=.86)
                 with patch.dict(sys.modules, modules), patch.object(distill, "_model_limits"), \
                         patch.object(distill, "_close"), patch.object(distill, "read_student", return_value=(Mock(), ck)):
                     distill.evaluate(args)
                 self.assertEqual(scene.call_args.args[1], args.seed)
+                self.assertEqual(scene.call_args.args[0].toy_shapes, shapes)
                 self.assertEqual(stream.call_args.kwargs["vision_seed_mode"], expected)
                 report = json.loads((args.out / "evaluation.json").read_text())
                 self.assertEqual(report["vision_seed_mode"], expected)
+                self.assertEqual(report["toy_shapes"], shapes)

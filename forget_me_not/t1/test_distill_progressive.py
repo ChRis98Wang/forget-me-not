@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from . import distill
-from .distill_course import Course, domain_mix
+from .distill_course import Course, domain_mix, episode_seconds
 from .distill_rollout import traversal_reward
 from .vision_dr import Episodes, V25_RAMP_STEPS
 
@@ -25,6 +25,41 @@ def reference(sha, goals, gentle, *, share=.20):
 
 
 class TestProgressive(unittest.TestCase):
+    def test_deadlines_follow_levels_and_preserve_strict_holdouts(self):
+        base = ["--toy-root", ".", "--teacher", "t"]
+        args = distill.options(base)
+        c = distill._course(args, 80, {})
+        self.assertEqual((c.progressive_timeout, c.finish_lead_m, c.fan_fov_deg), (True, .15, 112))
+        self.assertEqual([episode_seconds(n, c.progressive_timeout) for n in c.levels],
+                         [22, 22, 22, 22, 20, 20, 20, 20, 18, 18, 18])
+        for flags in [["--eval-teacher"], ["--toys", "4"], ["--no-progressive-timeout"]]:
+            a = distill.options(base + flags)
+            self.assertEqual(episode_seconds(4, a.progressive_timeout), 18)
+        for flags in [["--ppo-from", "student.pt"], ["--init-student", "student.pt"],
+                      ["--eval-teacher", "--progressive-timeout"]]:
+            self.assertEqual(episode_seconds(4, distill.options(base + flags).progressive_timeout), 22)
+        with self.assertRaises(SystemExit):
+            distill.options(base + ["--select-teacher", "--teacher", "other", "--progressive-timeout"])
+
+    def test_legacy_resume_and_explicit_protocol_changes(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "latest.pt"
+            path.touch()
+            base = ["--toy-root", ".", "--teacher", "t", "--resume", str(path)]
+            resumed = distill.options(base)
+            cfg, _ = distill._objectives(resumed, dict(lr=.0001))
+            self.assertEqual(cfg, {})
+            self.assertEqual((resumed.progressive_timeout, resumed.finish_lead_m, resumed.fan_fov_deg),
+                             (False, 0., 60))
+            self.assertEqual(resumed.toy_shapes, "classic")
+            protocol = dict(progressive_timeout=True, finish_lead_m=.15, fan_fov_deg=112, toy_shapes="rich")
+            saved = dict(protocol, lr=.0001)
+            self.assertEqual(distill._objectives(distill.options(base), saved)[0], protocol)
+            for flags in [["--no-progressive-timeout"], ["--finish-lead-m", "0"], ["--fan-fov-deg", "60"],
+                          ["--toy-shapes", "classic"]]:
+                with self.assertRaisesRegex(ValueError, "on resume"):
+                    distill._objectives(distill.options(base + flags), saved)
+
     def test_calibrate_before_learning(self):
         with TemporaryDirectory() as d:
             root = Path(d)
@@ -33,13 +68,17 @@ class TestProgressive(unittest.TestCase):
             teacher = SimpleNamespace(sha256=distill.digest(pinned))
             args = distill.options(["--toy-root", ".", "--teacher", str(pinned), "--seed", "0",
                                     "--adaptive-course", "--progressive-dr", "--layouts", "2",
-                                    "--num-envs", "100", "--out", d])
+                                    "--num-envs", "100", "--toy-shapes", "rich", "--out", d])
             self.assertTrue(args.calibrate_course)
             c = distill._course(args, 80, {})
             self.assertEqual(c.toys, 4)
             def evaluate(trial):
                 self.assertTrue(trial.progressive_dr and trial.eval_teacher)
-                (trial.out / "evaluation.json").write_text(json.dumps(reference(teacher.sha256, 75, 50)))
+                self.assertTrue(trial.progressive_timeout)
+                self.assertEqual(trial.toy_shapes, "rich")
+                data = dict(reference(teacher.sha256, 75, 50), episode_seconds=22,
+                            finish_lead_m=trial.finish_lead_m, fan_fov_deg=trial.fan_fov_deg, toy_shapes=trial.toy_shapes)
+                (trial.out / "evaluation.json").write_text(json.dumps(data))
             with patch.object(distill, "evaluate", side_effect=evaluate) as score:
                 distill._calibrate(args, c, teacher, 2)
                 distill._calibrate(args, Course(**asdict(c)), teacher, 2)
@@ -52,6 +91,21 @@ class TestProgressive(unittest.TestCase):
             self.assertEqual(c.observe(s), "pass")
             self.assertEqual(c.observe(s), "promote")
             self.assertEqual(c.thresholds(), (.75, .50))
+
+    def test_reference_must_match_protocol(self):
+        c = Course.start(80, adaptive=True, progressive_dr=True, progressive_timeout=True,
+                         finish_lead_m=.15, fan_fov_deg=112)
+        report = dict(reference("a", 70, 35), episode_seconds=22, finish_lead_m=.15, fan_fov_deg=112)
+        with TemporaryDirectory() as d:
+            path = Path(d) / "reference.json"
+            for mismatch in [dict(episode_seconds=18), dict(finish_lead_m=0.), dict(fan_fov_deg=60),
+                             dict(toy_shapes="rich")]:
+                path.write_text(json.dumps(dict(report, **mismatch)))
+                with self.assertRaisesRegex(ValueError, "deadline"):
+                    c.add_reference(path, "a")
+            path.write_text(json.dumps(report))
+            c.add_reference(path, "a")
+            self.assertIn(4, c.references)
 
     def test_gate_bounds_and_incompatible_domain(self):
         with TemporaryDirectory() as d:

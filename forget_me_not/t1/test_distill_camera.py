@@ -26,6 +26,9 @@ class ToyCameraTest(unittest.TestCase):
             SimpleNamespace(x=1., y=.68, a=.04, b=.03, h=.065, kind="box"),
             SimpleNamespace(x=.75, y=.05, a=.033, b=.033, h=.053, kind="cylinder"),
             SimpleNamespace(x=.90, y=-.32, a=.035, b=.035, h=.070, kind="sphere"),
+            SimpleNamespace(x=.82, y=.27, a=.09, b=.025, h=.05, kind="capsule_x"),
+            SimpleNamespace(x=1.05, y=-.16, a=.03, b=.085, h=.06, kind="capsule_y"),
+            SimpleNamespace(x=.81, y=-.56, a=.025, b=.025, h=.15, kind="capsule_z"),
         ]
         model = mujoco.MjModel.from_xml_string("""
             <mujoco><worldbody><body name="BASELINK"/>
@@ -33,6 +36,9 @@ class ToyCameraTest(unittest.TestCase):
                 <geom type="box" pos="1 .68 .0325" size=".04 .03 .0325"/>
                 <geom type="cylinder" pos=".75 .05 .0265" size=".033 .0265"/>
                 <geom type="sphere" pos=".90 -.32 .035" size=".035"/>
+                <geom type="capsule" fromto=".755 .27 .025 .885 .27 .025" size=".025"/>
+                <geom type="capsule" fromto="1.05 -.215 .03 1.05 -.105 .03" size=".03"/>
+                <geom type="capsule" fromto=".81 -.56 .025 .81 -.56 .125" size=".025"/>
             </worldbody></mujoco>""")
         data = mujoco.MjData(model)
         mujoco.mj_forward(model, data)
@@ -42,6 +48,9 @@ class ToyCameraTest(unittest.TestCase):
         camera = ToyCamera(toys, 2, device, 1, "off")
         z, normals, rho = camera._render(origin, rotation, torch.arange(2, device=device))
         self.assertTrue(((rho >= 0.) & (rho <= 1.)).all())
+        for i in range(len(toys)):
+            albedo = .12 + .8 * ((i * 37 + 19) % 101) / 100.
+            self.assertTrue(torch.isclose(rho[0], rho.new_tensor(albedo)).any(), toys[i].kind)
         torch.testing.assert_close(normals.norm(dim=1), (z < 6.).float(), atol=2.e-6, rtol=0.)
         for lane in range(2):
             q = (origin[lane].cpu().numpy(), rotation[lane].cpu().numpy())

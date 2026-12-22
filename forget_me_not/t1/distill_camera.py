@@ -14,6 +14,19 @@ from .lab_rays import _FAR, _NEAR, _RAW_H, _RAW_W, _X, _Y
 
 
 @wp.func
+def _chord(rel: wp.vec3, direction: wp.vec3, radius: float):
+    # Closest approach avoids cancellation for distant, small spheres.
+    a = wp.dot(direction, direction)
+    if a > 1.0e-16:
+        mid = -wp.dot(direction, rel) / a
+        delta = rel + direction * mid
+        chord2 = radius * radius - wp.dot(delta, delta)
+        if chord2 >= 0.0:
+            return mid, wp.sqrt(chord2 / a)
+    return 0.0, -1.0
+
+
+@wp.func
 def _round_hit(o: wp.vec3, d: wp.vec3, center: wp.vec3, radius: float,
                cylinder: bool, best: float, face: wp.vec3):
     # Intersect the sphere, or project to XY for the cylindrical wall.
@@ -29,18 +42,41 @@ def _round_hit(o: wp.vec3, d: wp.vec3, center: wp.vec3, radius: float,
                 delta = rel + direction * t
                 if t > 0.0 and t < best and wp.dot(delta, delta) <= radius * radius:
                     best, face = t, wp.vec3(0.0, 0.0, nz)
-    a = wp.dot(direction, direction)
-    if a > 1.0e-16:
-        # Closest approach avoids cancellation for distant, small spheres.
-        mid = -wp.dot(direction, rel) / a
-        delta = rel + direction * mid
-        chord2 = radius * radius - wp.dot(delta, delta)
-        if chord2 >= 0.0:
-            half = wp.sqrt(chord2 / a)
+    mid, half = _chord(rel, direction, radius)
+    if half >= 0.0:
+        for side in range(2):
+            t = mid + float(2 * side - 1) * half
+            z = o[2] + t * d[2]
+            if t > 0.0 and t < best and (not cylinder or (z >= 0.0 and z <= 2.0 * center[2])):
+                best, face = t, wp.normalize(rel + direction * t)
+    return best, face
+
+
+@wp.func
+def _capsule_hit(o: wp.vec3, d: wp.vec3, center: wp.vec3, extents: wp.vec3,
+                 k: int, best: float, face: wp.vec3):
+    # Intersect the finite shaft and both outward hemispheres. The AABB
+    # includes the rounded caps, so subtract one radius from each end.
+    radius = wp.min(extents[0], wp.min(extents[1], extents[2]))
+    half_length = extents[k] - radius
+    axis = wp.vec3(0.0)
+    axis[k] = 1.0
+    delta = o - center
+    for part in range(3):
+        rel = delta - axis * (float(part - 1) * half_length)
+        direction = d
+        if part == 1:
+            rel = delta - axis * delta[k]
+            direction = d - axis * d[k]
+        mid, half = _chord(rel, direction, radius)
+        if half >= 0.0:
             for side in range(2):
                 t = mid + float(2 * side - 1) * half
-                z = o[2] + t * d[2]
-                if t > 0.0 and t < best and (not cylinder or (z >= 0.0 and z <= 2.0 * center[2])):
+                axial = delta[k] + t * d[k]
+                valid = ((part == 0 and axial <= -half_length)
+                         or (part == 1 and wp.abs(axial) <= half_length)
+                         or (part == 2 and axial >= half_length))
+                if t > 0.0 and t < best and valid:
                     best, face = t, wp.normalize(rel + direction * t)
     return best, face
 
@@ -73,7 +109,11 @@ def _trace(origin: wp.array[wp.vec3], optical: wp.array[wp.mat33], lanes: wp.arr
                 best, face, hit = lab_rays._box_hit(toys, 0, i, o, inv, 0.0, best, face, hit)
             else:
                 center = wp.vec3(toys[0, i, 0], toys[0, i, 1], 0.5 * toys[0, i, 4])
-                t, normal = _round_hit(o, d, center, toys[0, i, 2], kind == 1, best, face)
+                if kind >= 3:
+                    extents = wp.vec3(toys[0, i, 2], toys[0, i, 3], center[2])
+                    t, normal = _capsule_hit(o, d, center, extents, kind - 3, best, face)
+                else:
+                    t, normal = _round_hit(o, d, center, toys[0, i, 2], kind == 1, best, face)
                 if t < best:
                     best, face, hit = t, normal, i
 
@@ -106,7 +146,7 @@ class ToyCamera:
         self.poses = torch.empty((count, vision.max_latency("v25") + 1, 12), device=device)
         self.mount, self.pitch = depth.camera_pose("tof_v25")
         # Each Toy geom is centered at (x,y,h/2), with base z=0.
-        kinds = {"box": 0, "cylinder": 1, "sphere": 2}
+        kinds = {"box": 0, "cylinder": 1, "sphere": 2, "capsule_x": 3, "capsule_y": 4, "capsule_z": 5}
         rows = [[t.x, t.y, t.a, t.b, t.h, kinds[t.kind]] for t in toys]
         self.layout = torch.tensor(rows or [[0.] * 6], dtype=torch.float32, device=device)[None]
         self.bvh = None
