@@ -2,9 +2,10 @@
 from dataclasses import dataclass, field
 import json
 
-from .challenges import COUNTS
-
-
+# Keep the original L10=96 mapping for old checkpoints. The separate FMN
+# out-and-back task also uses it and must not inherit this curriculum.
+LEGACY_LEVELS = (4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 96)
+LEVELS = (*LEGACY_LEVELS[:-1], 80, 96)
 WINDOW = 2048
 GOAL_PERCENT = 80
 GENTLE_PERCENT = 65
@@ -24,9 +25,14 @@ class Course:
     layout_steps: int = 0
     promoted_at: int = 0
     references: dict = field(default_factory=dict)
+    levels: tuple = LEGACY_LEVELS
+    rejected_references: dict = field(default_factory=dict)
 
     def __post_init__(self):
-        if not (0 <= self.level < len(COUNTS) and 0 <= self.streak < STREAK
+        self.levels = tuple(self.levels)
+        if self.levels not in (LEGACY_LEVELS, LEVELS, LEVELS[:-1]):
+            raise ValueError("Unknown student curriculum levels")
+        if not (0 <= self.level < len(self.levels) and 0 <= self.streak < STREAK
                 and 0 <= self.gentle_goals <= self.goals <= self.episodes < WINDOW
                 and 0 <= self.faults <= self.episodes
                 and min(self.layout, self.layout_steps, self.promoted_at) >= 0):
@@ -34,14 +40,20 @@ class Course:
 
     @property
     def toys(self):
-        return COUNTS[self.level]
+        return self.levels[self.level]
+
+    @classmethod
+    def start(cls, max_toys):
+        if max_toys not in (80, 96):
+            raise ValueError("Expected a student course ending at 80 or 96")
+        return cls(levels=LEVELS[:LEVELS.index(max_toys) + 1])
 
     def add_reference(self, path, teacher_sha):
         """Cap hard-level targets only with an explicit, matched teacher evaluation."""
         report = json.loads(path.read_text())
         toys = report.get("toys")
         if (report.get("task") != "toys-distill" or report.get("mode") != "teacher"
-                or report.get("dr") != "deploy" or toys not in COUNTS or toys < 24):
+                or report.get("dr") != "deploy" or toys not in self.levels or toys < 24):
             raise ValueError("Expected a deploy teacher evaluation at a course level of 24+ toys")
         matches = [r["summary"] for r in report["results"] if r["sha256"] == teacher_sha]
         if len(matches) != 1:
@@ -78,7 +90,7 @@ class Course:
         if self.streak < STREAK:
             return "pass" if passed else "hold"
         self.streak = 0
-        if self.level == len(COUNTS) - 1:
+        if self.level == len(self.levels) - 1:
             return "complete"
         self.level += 1
         return "promote"

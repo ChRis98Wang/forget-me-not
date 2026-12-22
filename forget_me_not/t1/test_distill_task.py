@@ -42,6 +42,44 @@ class CliTest(unittest.TestCase):
 @unittest.skipUnless(find_spec("t1") and find_spec("qyro_t1") and find_spec("isaaclab"),
                      "Requires the Toy Lab checkout and Lab runtime")
 class DirectTaskTest(unittest.TestCase):
+    def test_80_toy_dr_belongs_to_completing_episode_before_reset(self):
+        from .distill_env import scene
+        from .distill_policy import JointStudent
+        from .distill_rollout import Stream
+        from .vision_dr import V25_RAMP_STEPS
+
+        teacher = SimpleNamespace(bind=lambda legs: None,
+                                  angles=lambda legs, measured: legs.feedback.home.expand(legs.n, 12).clone())
+        args = options(["--toy-root", ".", "--teacher", "test.pt", "--num-envs", "4",
+                        "--device", "cpu", "--toys", "80"])
+        args.out = None
+        env = scene(args, 77, 80, teacher)
+        self.addCleanup(env.close)
+        env.begin_rollout(1)
+        env.max_episode_length = 3
+        legs = env.legs
+        env.episode_length_buf[0] = 2
+        stream = Stream(env, teacher, JointStudent("small", legs.lo, legs.hi), 77, "v25")
+        before = legs.dynamics.intensity.clone()
+        after = float(before[0]) != 1.
+        reset = legs.dynamics.reset
+        def change_strength(ids):
+            reset(ids)
+            legs.dynamics.intensity[ids] = 1. if after else .2
+        with patch.object(legs.dynamics, "reset", side_effect=change_strength):
+            _, batch, scores = stream.collect(1, V25_RAMP_STEPS, 0.)
+        self.assertEqual(scores["episodes"], 1)
+        dr = scores["domain"]
+        self.assertEqual(dr["dr_full_episodes"], int(before[0] == 1.))
+        self.assertEqual(dr["dr_weak_episodes"], int(before[0] < 1.))
+        self.assertEqual(dr["dr_physics_full_share"], float(before.eq(1.).float().mean()))
+        self.assertEqual(dr["dr_vision_ramp"], 1.)
+        self.assertEqual(dr["dr_vision_strength_mean"], dr["dr_vision_heavy_share"])
+        self.assertTrue(40 <= dr["dr_vision_delay_ms_mean"] <= 120)
+        self.assertFalse(set(dr).intersection(batch))
+        torch.testing.assert_close(before[1:], legs.dynamics.intensity[1:])
+        self.assertNotEqual(before[0], legs.dynamics.intensity[0])
+
     def test_no_ik_on_student_rollout_or_reset(self):
         from t1 import world_reference
         from .distill_env import scene
@@ -101,6 +139,9 @@ class DirectTaskTest(unittest.TestCase):
         torch.testing.assert_close(legs.target, teacher.command)
         torch.testing.assert_close(batch["teacher"][0], teacher.command)
         self.assertEqual(stats["teacher_fraction"], 1.)
+        self.assertEqual(stats["domain"]["dr_full_episodes"] + stats["domain"]["dr_weak_episodes"], 0)
+        self.assertNotIn("dr_vision_ramp", stats["domain"])
+        self.assertFalse(any(k.startswith("dr_") for k in batch))
         _, batch, stats = stream.collect(5, 1, 0.)
         self.assertAlmostEqual(stats["teacher_fraction"], .4)
         self.assertEqual(batch["terrain_target"].shape, (5, 3, 324))
@@ -122,6 +163,11 @@ class DirectTaskTest(unittest.TestCase):
         self.assertTrue((batch["takeover"] == stream.demo).all())
         self.assertEqual((stats["episodes"], stats["teacher_only"]["episodes"]), (4, 2))
         self.assertEqual(stats["timeouts"], 4)
+        dr = stats["domain"]
+        self.assertEqual(dr["dr_full_episodes"] + dr["dr_weak_episodes"], 4)
+        self.assertEqual(dr["dr_full_goals"] + dr["dr_weak_goals"], 0)
+        self.assertGreater(dr["dr_floor_mu_min"], 0.)
+        self.assertLessEqual(dr["dr_floor_mu_max"], 4.5)
         self.assertEqual(batch["swing"].shape, (6, 3, 4))
 
 

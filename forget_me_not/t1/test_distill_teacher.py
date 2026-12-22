@@ -51,6 +51,7 @@ class TeacherTest(unittest.TestCase):
     def test_invalid_teachers(self):
         state = self.ck["learner"]
         for bad in (dict(domain={"profile": "deploy", "version": -1}),
+                    dict(record={"toys": 80}),
                     dict(task=dict(self.settings, gait="trot")),
                     dict(learner=dict(state, action_contract="direct_joint_v1")),
                     dict(learner=dict(state, fpm_active=False)), dict(iteration=1500),
@@ -67,6 +68,7 @@ class TeacherTest(unittest.TestCase):
         torch.save(self.ck, self.path)
         rng = torch.get_rng_state()
         teacher = load_teacher(self.path)
+        self.assertEqual(teacher.toys, 8)
         self.assertTrue(torch.equal(rng, torch.get_rng_state()))
         for model in (teacher.fpm, teacher.policy):
             self.assertFalse(model.training)

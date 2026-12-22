@@ -34,6 +34,8 @@ def options(argv=None):
     mode.add_argument("--select-teacher", action="store_true",
                       help="Freeze and compare two or more teachers on matched 4/16/64/80-toy layouts")
     parser.add_argument("--teacher-selection", type=Path, help="Use the verified winner in selection.json")
+    parser.add_argument("--teacher-toys", type=int,
+                        help="Require this training toy count in the frozen teacher. Does not set scene difficulty.")
     parser.add_argument("--demo-fraction", type=float,
                         help="Fraction of lanes reserved for whole teacher episodes per map (new runs: 0.125)")
     parser.add_argument("--swing-weight", type=float,
@@ -44,9 +46,13 @@ def options(argv=None):
     parser.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
     parser.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--toys", type=int, help="Fixed toy count. Omit to train from 4 to 96 or evaluate at 64.")
+    parser.add_argument("--toys", type=int, help="Fixed toy count. Omit for a course from 4 or evaluation at 64.")
+    parser.add_argument("--course-max-toys", type=int, choices=(80, 96),
+                        help="Last student level. Defaults to 80 for an 80-toy teacher, otherwise 96.")
     parser.add_argument("--teacher-reference", type=Path, action="append", default=[],
                         help="Optional --eval-teacher evaluation.json to cap thresholds at 24+ toys. Repeat per level.")
+    parser.add_argument("--calibrate-course", action="store_true",
+                        help="On first reaching each 24+ level, evaluate this frozen teacher on separate deploy layouts")
     parser.add_argument("--layouts", type=int, default=3, help="Holdout layouts per evaluation")
     parser.add_argument("--layout-iters", type=int, default=100, help="Training updates per map")
     parser.add_argument("--num-envs", type=int)
@@ -90,6 +96,16 @@ def options(argv=None):
         elif value is None and not args.resume:
             setattr(args, key, default)
     args.curriculum = args.toys is None and not args.eval
+    if args.course_max_toys is not None and not args.curriculum:
+        parser.error("--course-max-toys requires progressive training without --toys")
+    if args.calibrate_course and (not args.curriculum or args.layouts < 2):
+        parser.error("--calibrate-course requires progressive training and >=2 layouts")
+    if args.teacher_toys is not None and (args.eval_student or not 1 <= args.teacher_toys <= 128):
+        parser.error("--teacher-toys requires a teacher and a count between 1 and 128")
+    if args.resume and not args.teacher:
+        frozen = args.resume.parent / "frozen_teacher.pt"
+        if frozen.is_file():
+            args.teacher = [frozen]
     if args.teacher_reference and not args.curriculum:
         parser.error("--teacher-reference requires curriculum training without --toys")
     if args.toys is None:
@@ -143,6 +159,106 @@ def resolve_toy(root):
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def _check_teacher(args, teacher):
+    if args.expected_sha is not None and teacher.sha256 != args.expected_sha:
+        raise ValueError("Selected teacher file changed after evaluation")
+    if args.teacher_toys is not None and args.teacher_toys != teacher.toys:
+        raise ValueError(f"Expected {args.teacher_toys}-toy teacher, checkpoint reports {teacher.toys}")
+
+
+def _training_teacher(args):
+    """Pin one opened snapshot even if a live trainer replaces latest.pt."""
+    from .distill_teacher import load_teacher
+
+    source = args.teacher[0]
+    if args.resume:
+        teacher = load_teacher(source, risk=args.risk_weight > 0)
+        _check_teacher(args, teacher)
+        return teacher
+    # Exclusive create also works on shared filesystems without hard links.
+    snapshot = args.out / "frozen_teacher.pt"
+    with source.open("rb") as src:
+        dst = snapshot.open("xb")
+        try:
+            with dst:
+                shutil.copyfileobj(src, dst)
+            teacher = load_teacher(snapshot, risk=args.risk_weight > 0)
+            _check_teacher(args, teacher)
+            return teacher
+        except BaseException:
+            snapshot.unlink(missing_ok=True)
+            raise
+
+
+def _course(args, teacher_toys, checkpoint):
+    from .distill_course import Course, LEGACY_LEVELS
+
+    saved = checkpoint.get("config", {})
+    if args.resume:
+        if "curriculum" not in saved:
+            if args.course_max_toys is not None:
+                raise ValueError("A fixed checkpoint cannot resume as a curriculum")
+            if args.curriculum:
+                args.toys = saved["toys"]
+            return None
+        if not args.curriculum:
+            raise ValueError("Resume a curriculum without --toys")
+        course = Course(**checkpoint["course"])
+        if saved["curriculum"] == "student_v1":
+            if course.levels != LEGACY_LEVELS:
+                raise ValueError("Legacy student course has inconsistent levels")
+        elif saved["curriculum"] != "student_v2" or course.levels != Course.start(saved["course_max_toys"]).levels:
+            raise ValueError("Saved course levels do not match its training configuration")
+        if args.course_max_toys is not None and args.course_max_toys != course.levels[-1]:
+            raise ValueError("Cannot change the course ceiling on resume")
+        return course
+    if args.curriculum:
+        return Course.start(args.course_max_toys or (80 if teacher_toys == 80 else 96))
+    return None
+
+
+def _calibrate(args, course, teacher, layouts):
+    """Run once between scenes. Never replace a manual reference or use student samples."""
+    if (not layouts or course.toys < 24 or course.toys in course.references
+            or course.toys in course.rejected_references):
+        return
+    if course.episodes or course.streak:
+        raise ValueError("Cannot calibrate a partially collected level")
+    pinned = args.out / "frozen_teacher.pt"
+    if digest(pinned) != teacher.sha256:
+        raise ValueError("Frozen teacher changed before course calibration")
+    trial = argparse.Namespace(**vars(args))
+    trial.teacher, trial.expected_sha = [pinned], teacher.sha256
+    trial.eval, trial.eval_teacher = True, True
+    trial.toys, trial.layouts, trial.seed = course.toys, layouts, args.seed + 1_000_000
+    trial.num_envs = min(256, args.num_envs)
+    trial.out = args.out / "calibration" / f"toys-{trial.toys}"
+    trial.out.mkdir(parents=True, exist_ok=True)
+    path = trial.out / "evaluation.json"
+    # A restart between evaluation and the next student save reuses the report.
+    if not path.exists():
+        print(f"Calibrating {trial.toys} toys with {trial.layouts} deploy layouts", flush=True)
+        evaluate(trial)
+    data = json.loads(path.read_text())
+    entry = data["results"][0]
+    rows = entry["layouts"]
+    if (len(data["results"]) != 1 or data["toys"] != trial.toys or data["num_envs"] != trial.num_envs
+            or data["task"] != TASK or data["mode"] != "teacher" or data["dr"] != "deploy"
+            or entry["sha256"] != teacher.sha256
+            or [r["seed"] for r in rows] != list(range(trial.seed, trial.seed + trial.layouts))
+            or any(r["episodes"] != trial.num_envs for r in rows)
+            or any(entry["summary"][k] != sum(r[k] for r in rows)
+                   for k in ("episodes", "goals", "gentle_goals", "faults"))):
+        raise ValueError("Mismatched teacher calibration layout or sample budget")
+    if entry["summary"]["faults"] or entry["summary"]["gentle_goals"] == 0:
+        reason = "faults" if entry["summary"]["faults"] else "zero_gentle_goals"
+        course.rejected_references[trial.toys] = reason
+        print(json.dumps(dict(rejected_reference=str(path), reason=reason, thresholds=course.thresholds())), flush=True)
+        return
+    course.add_reference(path, teacher.sha256)
+    print(json.dumps(dict(teacher_reference=str(path), thresholds=course.thresholds())), flush=True)
 
 
 def save(path, payload):
@@ -210,6 +326,7 @@ def evaluate(args):
         model, teacher = None, None
         if args.eval_teacher:
             teacher = load_teacher(path)
+            _check_teacher(args, teacher)
             iteration, sha = teacher.iteration, teacher.sha256
         else:
             model, ck = read_student(path)
@@ -233,6 +350,7 @@ def evaluate(args):
             finally:
                 _close(env)
         results.append(dict(checkpoint=str(path), sha256=sha, iteration=iteration,
+                            teacher_toys=teacher.toys if teacher else ck["config"].get("teacher_toys"),
                             summary=report(total), layouts=rows))
     # Never promote a run with invalid physics ahead of a fault-free run.
     def rank(entry):
@@ -243,7 +361,9 @@ def evaluate(args):
     summary = dict(task=TASK, mode="teacher" if args.eval_teacher else "student",
                    toys=args.toys, num_envs=args.num_envs, dr="deploy", vision_dr=args.vision_dr,
                    results=results)
-    (args.out / "evaluation.json").write_text(json.dumps(summary, indent=2, allow_nan=False))
+    tmp = args.out / "evaluation.json.tmp"
+    tmp.write_text(json.dumps(summary, indent=2, allow_nan=False))
+    tmp.replace(args.out / "evaluation.json")
     for item in results:
         print(item["checkpoint"], json.dumps(item["summary"]), flush=True)
     return summary
@@ -333,40 +453,42 @@ def _training_modules(model, args, teacher, checkpoint=None):
 def train(args, root):
     import torch
     from .distill_env import scene
-    from .distill_course import Course, STREAK, WINDOW
+    from .distill_course import STREAK, WINDOW
     from .distill_loss import update_student
     from .distill_policy import FORMAT, JointStudent
     from .distill_rollout import Stream
-    from .distill_teacher import load_teacher
 
     model, ck = read_student(args.resume) if args.resume else (None, {})
     saved = ck.get("config", {})
     auxiliary = _aux_config(args, saved)
     imitation = _imitation_config(args, saved)
-    teacher = load_teacher(args.teacher[0], risk=args.risk_weight > 0)
-    if args.expected_sha is not None and teacher.sha256 != args.expected_sha:
-        raise ValueError("Selected teacher file changed after evaluation")
+    teacher = _training_teacher(args)
+    course = _course(args, teacher.toys, ck)
     config = {k: getattr(args, k) for k in ("profile", "num_envs", "steps", "seed", "toys", "layout_iters",
                                             "lr", "teacher_only_iters", "anneal_iters", "vision_dr")}
     config.update(auxiliary, **imitation, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
                   teacher_iteration=teacher.iteration, robot_sha256=digest(root / "assets/t1.xml"))
     optimizer = heads = writer = env = stream = None
     start = 0
-    course = Course() if args.curriculum else None
+    if not args.resume or "teacher_toys" in saved:
+        config["teacher_toys"] = teacher.toys
+    calibrate = saved.get("calibration_layouts", 0) if args.resume else (args.layouts if args.calibrate_course else 0)
+    if args.calibrate_course and not calibrate:
+        raise ValueError("Cannot enable course calibration partway through an existing run")
+    if calibrate:
+        if not course or calibrate < 2:
+            raise ValueError("Calibrating a student course needs at least two layouts")
+        config["calibration_layouts"] = calibrate
     if course:
-        config["curriculum"] = "student_v1"
-        config["toys"] = course.toys
+        config["curriculum"] = saved.get("curriculum", "student_v2")
+        config["toys"] = course.levels[0]
+        if config["curriculum"] == "student_v2":
+            config["course_max_toys"] = course.levels[-1]
     if args.resume:
-        if course and "curriculum" not in saved:
-            # Pre-curriculum and explicit --toys checkpoints stay fixed.
-            course = None
-            config.pop("curriculum")
-            args.toys = config["toys"] = saved["toys"]
         if config != saved:
             raise ValueError("Teacher, robot, schedule or training configuration changed. Use a new directory")
         start = ck["iteration"]
         if course:
-            course = Course(**ck["course"])
             if course.layout_steps >= args.layout_iters or course.promoted_at > start:
                 raise ValueError("Invalid saved course timing")
         if start >= args.until:
@@ -394,6 +516,8 @@ def train(args, root):
                     stream = None
                     _close(env)
                     env = None
+                if course:
+                    _calibrate(args, course, teacher, calibrate)
                 torch.manual_seed(seed)
                 env = scene(args, seed, toys, teacher)
                 if model is None:
@@ -424,10 +548,15 @@ def train(args, root):
             t2 = time.perf_counter()
             fraction = scores.pop("teacher_fraction")
             demos = scores.pop("teacher_only")
+            domains = scores.pop("domain")
             window = course.advance(scores, iteration, args.layout_iters) if course else {}
             if course:
-                window.update(course_window=WINDOW, course_required_streak=STREAK)
+                window.update(course_window=WINDOW, course_required_streak=STREAK, course_max_toys=course.levels[-1])
+                if calibrate or toys in course.references:
+                    window.update(course_reference_applied=toys in course.references,
+                                  course_reference_rejected=course.rejected_references.get(toys))
             record = dict(iteration=iteration, seed=seed, toys=toys, teacher_probability=beta,
+                          teacher_toys=teacher.toys, **domains,
                           task=TASK, curriculum="progressive" if course else "fixed", **window,
                           teacher_iteration=teacher.iteration, teacher_only_iters=args.teacher_only_iters,
                           anneal_iters=args.anneal_iters, teacher_demo_lanes=stream.demo_count,

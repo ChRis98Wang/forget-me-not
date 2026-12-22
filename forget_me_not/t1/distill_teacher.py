@@ -34,6 +34,11 @@ def load_teacher(path, *, risk=False):
     task, learner, record = ck.get("task"), ck.get("learner"), ck.get("record", {})
     if not all(isinstance(section, dict) for section in (task, learner, record)):
         raise ValueError("Incomplete Toy teacher checkpoint")
+    # Both fields describe the layout used to train the saved policy.
+    # contact_curriculum and block_next_toys can already point to the next map.
+    counts = [d["toys"] for d in (task, record) if "toys" in d]
+    if any(type(n) is not int or n < 0 or n != counts[0] for n in counts):
+        raise ValueError("Invalid or inconsistent teacher toy counts in task and record")
     if learner.get("action_contract") != "world_ik_v1":
         raise ValueError("Expected a Toy world_ik_v1 teacher")
     if any(task.get(k) != v for k, v in gait_settings("cat-smooth").items()):
@@ -61,6 +66,7 @@ class Teacher:
 
         self.sha256 = fingerprint
         self.iteration = iteration
+        self.toys = task.get("toys", record.get("toys"))
         self.settings = dict(task)
         self.frequency = task["frequency"]
         self.event_weight = record.get("event_weight", 2.5)

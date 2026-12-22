@@ -7,11 +7,15 @@ from .distill_policy import student_observation
 from .train import _local_step, _sample_action
 
 
+def _gentle(info, goals):
+    return goals & (info["episode_toy_events"] <= 2) & (info["episode_peak_toy_force_n"] <= 60.)
+
+
 def episode_totals(info, mask):
     goals = info["goal"] & mask
     events = info["episode_toy_events"]
     peak = info["episode_peak_toy_force_n"]
-    counts = [mask, goals, goals & (events == 0), goals & (events <= 2) & (peak <= 60.),
+    counts = [mask, goals, goals & (events == 0), _gentle(info, goals),
               mask & info["fall"], mask & info["outside"], mask & info["timeout"],
               mask & info["numeric_reset"], mask * events, mask * peak]
     return torch.stack([x.sum() for x in counts])
@@ -24,6 +28,29 @@ def report(totals):
                 goal_rate=goals / n if n else None, clean_goal_rate=clean / n if n else None,
                 gentle_goal_rate=gentle / n if n else None, events_per_episode=events / n if n else None,
                 mean_peak_n=peak / n if n else None)
+
+
+def _physical_dr(legs):
+    """Sample the live solver and delay line before the first step can reset any lane."""
+    dynamics, feedback = legs.dynamics, legs.feedback
+    mu = dynamics.sim.model.geom_friction[:, dynamics.floor, 0]
+    return dict(dr_physics_full_share=dynamics.intensity.eq(1.).float().mean(),
+                dr_floor_mu_min=mu.amin(), dr_floor_mu_max=mu.amax(),
+                dr_command_ms_mean=4 * feedback.cmd_ticks.float().mean(),
+                dr_feedback_ms_mean=20 * feedback.obs_ticks.float().mean())
+
+
+def _vision_dr(camera, control_steps):
+    """The first exposure draws camera parameters, even after a map transition."""
+    if camera.visual is None:
+        return {}
+    from .vision_dr import v25_progress
+
+    p = camera.visual.episodes.params
+    return dict(dr_vision_ramp=v25_progress(control_steps),
+                dr_vision_heavy_share=float(p["heavy"].mean()),
+                dr_vision_strength_mean=float(p["strength"].mean()),
+                dr_vision_delay_ms_mean=float(p["latency"].mean() * 20))
 
 
 class Stream:
@@ -110,19 +137,39 @@ class Stream:
     def collect(self, steps, control_steps, beta):
         initial = self.state.detach()
         rows = []
-        summaries, demos = [], []
+        summaries, demos, full = [], [], []
+        physical = _physical_dr(self.env.legs)
         for tick in range(steps):
+            # Lab resets finished lanes within step(). Snapshot *before* that
+            # reset, or the student's outcome is credited to the next domain.
+            if tick == 0 or self.env.legs.did_reset:
+                is_full = self.env.legs.dynamics.intensity.eq(1.)
             rows.append(self._step(control_steps + tick, beta))
+            if tick == 0:
+                dr = _vision_dr(self.camera, control_steps)
             # Separate student-only episodes even during the hand-off.
-            summaries.append(episode_totals(self.env.legs.info, self.reset & ~self.takeover))
-            demos.append(episode_totals(self.env.legs.info, self.reset & self.takeover))
+            info = self.env.legs.info
+            autonomous = self.reset & ~self.takeover
+            summaries.append(episode_totals(info, autonomous))
+            demos.append(episode_totals(info, self.reset & self.takeover))
+            if self.env.legs.did_reset:
+                done = autonomous & is_full
+                goals = done & info["goal"]
+                full.append(torch.stack((done, goals, _gentle(info, goals))))
         batch = {k: torch.stack([r[k] for r in rows]) for k in rows[0]}
         if self.env.rejected:
             batch["valid"][:, sorted(self.env.rejected)] = False
         totals = torch.stack((torch.stack(summaries).sum(0), torch.stack(demos).sum(0)))
         stats = report(totals[0])
         stats["teacher_only"] = report(totals[1])
-        stats["teacher_fraction"] = batch["takeover"].float().mean().item()
+        counts = torch.stack(full).sum((0, 2)) if full else totals.new_zeros(3)
+        snapshot = torch.stack((*physical.values(), batch["takeover"].float().mean(), *counts)).tolist()
+        dr.update(zip(physical, snapshot))
+        stats["teacher_fraction"] = snapshot[len(physical)]
+        for name, value in zip(("episodes", "goals", "gentle_goals"), snapshot[-3:]):
+            dr["dr_full_" + name] = int(value)
+            dr["dr_weak_" + name] = stats[name] - int(value)
+        stats["domain"] = dr
         return initial, batch, stats
 
     @torch.no_grad()
