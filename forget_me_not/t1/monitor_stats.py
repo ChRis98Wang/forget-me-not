@@ -20,7 +20,9 @@ MEANS = ("reward", "gait_match", "samples_per_s", "collect_s", "update_s", "appr
 # Per-update means, independent of how many episodes happened to end.
 # Precision/recall are reported per update, not pooled confusion counts.
 TOY_MEANS = ("toy_near_cost", "toy_lookahead_cost", "toy_contact_cost", "toy_clean_gate",
-             "toy_map_loss", "toy_map_precision", "toy_map_recall", "toy_map_positive_rate")
+             "toy_map_loss", "toy_map_precision", "toy_map_recall", "toy_map_positive_rate",
+             "toy_occ_front_precision", "toy_occ_front_recall", "toy_occ_near_precision",
+             "toy_occ_near_recall", "toy_occ_loss", "toy_delta_abs")
 LATEST = ("level", "promotion_threshold", "promotion_streak", "last_window_rate",
           "window_episodes", "window_wins", "stair_height_cm", "total_samples",
           "peak_cuda_mib", "device_used_mib", "vision_ramp")
@@ -179,13 +181,13 @@ def _setup(config):
     env = config.get("env") or {}
     result = {}
     for key in (*SETUP_CHOICES, "steps", "epochs", "minibatches", "seed", "target_kl",
-                "speed", "lr", "adaptive_speed"):
+                "speed", "lr", "adaptive_speed", "toy_memory"):
         value = config.get(key)
         if value is None:
             value = env.get(key)
         if key in SETUP_CHOICES:
             valid = value in SETUP_CHOICES[key]
-        elif key == "adaptive_speed":
+        elif key in ("adaptive_speed", "toy_memory"):
             valid = isinstance(value, bool)
         else:
             valid = type(value) in (int, float) and isfinite(value)

@@ -116,6 +116,10 @@ def packed_replay(model, initial, batch, frames=None, cuts=None):
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
             a.selection == "attention_score" and a.pose_code == "logit+read" and not a.age_head):
         raise ValueError("Packed T1 replay requires the T1 small or paper actor configuration")
+    if model.toy is not None:
+        # The sensor branch is replayed from causal, pre-action measurements.
+        # Reintegrating a newly updated odometer would change the PPO inputs.
+        initial = initial[:, :a.state_dim + model.depth_dim]
     memory, odo, vision = initial.detach().split(
         (a.state_dim - a.odometer_side_state_dim, a.odometer_side_state_dim, model.depth_dim), -1)
     cache, flags, held, _ = a._unpack(memory[None])
@@ -165,6 +169,10 @@ def packed_replay(model, initial, batch, frames=None, cuts=None):
     hidden = a._head_input(readout, a.residual_encoder(features))
     # The T1 head explicitly masks the integrated odometry estimate.
     head = torch.cat((hidden, hidden.new_zeros(steps, count, a.odometer_width)), -1)
-    return dict(mean=a.module(head), height=a.aux_terrain_prediction,
-                velocity=a.aux_odometry_prediction, stationary=a.aux_stationary_logit,
-                step=increment, choice=batch["choice"])
+    out = dict(mean=a.module(head), height=a.aux_terrain_prediction,
+               velocity=a.aux_odometry_prediction, stationary=a.aux_stationary_logit,
+               step=increment, choice=batch["choice"])
+    if model.toy is not None:
+        delta, logits = model.toy(batch["toy_evidence"], readout, p, model.encode_command(batch["command"]))
+        out.update(mean=out["mean"] + delta, toy_delta=delta, toy_logits=logits)
+    return out

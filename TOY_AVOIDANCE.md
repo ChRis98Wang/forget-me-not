@@ -1,5 +1,7 @@
 # T1 玩具往返训练
 
+本文记录原基线。新分支的可选障碍记忆、迁移和消融评测见 [TOY_MEMORY.md](TOY_MEMORY.md)。
+
 `t1-toy-avoidance` 从 `isaaclab-3.1` 的 `051db6f` 分出。玩具五点航点和直接速度模式共用这套奖励与地形监督。原生 MuJoCo、MJX-Warp 和 Isaac Lab 的任务计算使用相同定义。楼梯和踏石沿用原目标。
 
 ## 用已有五点权重开始

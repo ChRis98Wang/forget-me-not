@@ -8,6 +8,7 @@ from torch.distributions import Normal
 
 from .curriculum import EpisodeTracker
 from . import challenges, route, stair_speed, waypoint
+from .toy_memory import EVIDENCE, STATE
 from .vector import VectorEnv
 from .packed import integrated_steps, packed_replay
 
@@ -22,7 +23,7 @@ def _value(model, obs):
 
 def _act(model, obs, state, choice=None, fresh_ids=None):
     return model.act(obs["proprio"], obs["command"], obs["depth"], obs["fresh"],
-                     state, replay_choice=choice, fresh_ids=fresh_ids)
+                     state, replay_choice=choice, fresh_ids=fresh_ids, replay_evidence=obs.get("toy_evidence"))
 
 
 def _sample_action(model, obs, state, fresh_ids, width=128):
@@ -31,17 +32,31 @@ def _sample_action(model, obs, state, fresh_ids, width=128):
         mean, updated, aux = _act(model, obs, state, fresh_ids=fresh_ids)
         return mean, updated, aux["choice"]
     updated = torch.empty_like(state)
-    means, choices = [], []
+    # Run the relatively small depth tracker and residual head once for the
+    # full batch. Only the high-memory TXL pass needs microbatching.
+    base_state, base_updated = state, updated
+    if model.toy is not None:
+        base_state, base_updated = state[:, :-STATE], updated[:, :-STATE]
+    means, choices, steps = [], [], []
     for start in range(0, len(state), width):
         part = slice(start, start + width)
         ids = [i - start for i in fresh_ids if start <= i < start + width]
         partial = {k: v[part] for k, v in obs.items()}
-        mean, next_state, aux = _act(model, partial, state[part], fresh_ids=ids)
-        updated[part] = next_state
+        mean, next_state, aux = model.base_act(partial["proprio"], partial["command"], partial["depth"],
+                                               partial["fresh"], base_state[part], fresh_ids=ids)
+        base_updated[part] = next_state
+        if model.toy is not None:
+            steps.append(aux["step"])
         del next_state
         means.append(mean)
         choices.append(aux["choice"])
-    return torch.cat(means), updated, torch.cat(choices)
+    mean = torch.cat(means)
+    if model.toy is not None:
+        delta, _, next_grid = model.toy_act(obs["proprio"], obs["command"], obs["depth"], obs["fresh"],
+                                           base_updated, state[:, -STATE:], torch.cat(steps), fresh_ids)
+        mean = mean + delta
+        updated[:, -STATE:] = next_grid
+    return mean, updated, torch.cat(choices)
 
 
 def _distribution(model, mean):
@@ -173,6 +188,9 @@ def collect(model, stream, steps, *, compact=False):
     for tick in range(steps):
         obs = stream.obs
         mean, new_state, choice = _sample_action(model, obs, stream.state, stream.fresh_ids)
+        if model.toy is not None:
+            # Snapshot before any reset, without retaining the entire TXL state.
+            evidence = new_state[:, -EVIDENCE:].clone()
         dist = _distribution(model, mean)
         raw = dist.sample()
         # Keep the pre-clipping Gaussian variable for likelihood ratios.
@@ -217,6 +235,8 @@ def collect(model, stream, steps, *, compact=False):
             stream.obs = _device_obs(rows, device)
         data.append(dict(**obs, raw=raw, choice=choice, old_logp=dist.log_prob(raw).sum(-1),
                          target_step=_local_step(stream.prior_pose, obs["pose"]), **info))
+        if model.toy is not None:
+            data[-1]["toy_evidence"] = evidence
         if compact:
             data[-1].pop("depth")
             camera.record(stream.fresh_ids)
@@ -258,6 +278,8 @@ def replay(model, initial, batch):
     arrivals, resets = torch.stack((batch["fresh"], batch["done"])).cpu().numpy()
     for i, done in enumerate(batch["done"]):
         obs = {key: batch[key][i] for key in ("proprio", "command", "depth", "fresh")}
+        if model.toy is not None:
+            obs["toy_evidence"] = batch["toy_evidence"][i]
         mean, state, aux = _act(model, obs, state, batch["choice"][i],
                                  np.flatnonzero(arrivals[i]).tolist())
         records.append(dict(mean=mean, **aux))
@@ -318,6 +340,26 @@ def toy_map_loss(pred, target, pose, fresh):
                       map_valid=fresh.float().mean())
 
 
+def occupancy_loss(out, batch):
+    """Binary occupancy, independent of absolute base height predictions.
+
+    Weigh positive examples 4x with a corresponding logit shift during
+    training, so the decision threshold on unshifted scores stays at zero.
+    """
+    logits = out["toy_logits"]
+    target = batch["height"] - (.4-batch["pose"][..., 2:3]) > .0125
+    err = F.binary_cross_entropy_with_logits(logits + 1.38629436, target.float(), reduction="none")
+    loss = (err * (1. + 3.*target)).mean()
+    metrics = dict(toy_occ_loss=loss, toy_delta_abs=out["toy_delta"].detach().abs().mean())
+    for zone, cells in (("near", slice(0, 54)), ("front", slice(54, 81))):
+        active = logits[..., cells].detach() > 0.
+        actual = target[..., cells]
+        metrics[zone+"_tp"] = (active & actual).float().mean()
+        metrics[zone+"_found"] = active.float().mean()
+        metrics[zone+"_true"] = actual.float().mean()
+    return loss, metrics
+
+
 def _loss(model, initial, batch, *, frames=None, cuts=None):
     if frames is None:
         out = replay(model, initial, batch)
@@ -342,6 +384,10 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
     if "toy_events" in batch:
         aux, metrics = toy_map_loss(out["height"], batch["height"], batch["pose"], batch["fresh"])
         loss = loss + 6.*aux
+        stats.update(metrics, loss=loss)
+    if "toy_logits" in out:
+        occ, metrics = occupancy_loss(out, batch)
+        loss = loss + .2*occ
         stats.update(metrics, loss=loss)
     return loss, {k: v.detach() for k, v in stats.items()}
 
@@ -417,6 +463,11 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
         stats.update(waypoint_hits=hits, waypoint_switches=batch["waypoint_switch"].sum(),
                      mean_waypoint_hit_error_m=(batch["waypoint_error_m"] * batch["waypoint_hit"]).sum()
                      / hits.clamp_min(1))
+    if "toy_occ_loss" in stats:
+        for zone in ("near", "front"):
+            tp = stats.pop(zone+"_tp")
+            stats["toy_occ_"+zone+"_precision"] = tp/stats.pop(zone+"_found").clamp_min(1.e-9)
+            stats["toy_occ_"+zone+"_recall"] = tp/stats.pop(zone+"_true").clamp_min(1.e-9)
     if "toy_events" in batch:
         tp, actual = stats.pop("map_tp"), stats.pop("map_true")
         stats.update(toy_map_precision=tp/stats.pop("map_found").clamp_min(1.e-9),
@@ -444,8 +495,14 @@ def make_optimizer(model, lr):
     groups = {"actor": [], "critic": [], "odo": []}
     for name, param in model.named_parameters():
         key = "critic" if name.startswith("critic.") else "odo" if name.startswith("actor.odo_") else "actor"
-        groups[key].append(param)
-    return torch.optim.Adam([{"params": params} for params in groups.values()], lr=lr)
+        if name.startswith("toy."):
+            key = "toy"
+        groups.setdefault(key, []).append(param)
+    # Train the newly initialized local policy faster, with independent
+    # gradient clipping. PPO's KL guard still checks the combined policy.
+    return torch.optim.Adam([dict(params=params, lr=lr*(4 if key == "toy" else 1),
+                                  lr_scale=4 if key == "toy" else 1)
+                             for key, params in groups.items()], lr=lr)
 
 
 if __name__ == "__main__":

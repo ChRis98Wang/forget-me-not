@@ -53,6 +53,8 @@ def parser(server):
                       help="Policy input. Inherits the checkpoint mode, otherwise velocity")
     mode.add_argument("--waypoint", dest="command_mode", action="store_const", const="waypoint",
                       help="Use five-point route commands and stable training")
+    p.add_argument("--toy-memory", action=argparse.BooleanOptionalAction, default=None,
+                   help="Use V25 obstacle tracking and a bounded per-foot action correction on toys")
     p.add_argument("--direct-velocity", "--stair-velocity", dest="stair_velocity", action="store_true",
                    help="Direct velocity commands on --challenge bridge or toys (no waypoints)")
     p.add_argument("--device", default="cuda" if server else "cpu", help="cuda, cuda:N, cpu or auto")
@@ -113,6 +115,10 @@ def parser(server):
 
 def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
+    if args.init_from and ckpt.get("training", {}).get("toy_memory", False):
+        if args.toy_memory is False:
+            raise ValueError("A toy memory checkpoint requires its sensor and correction head")
+        args.toy_memory = True
     if args.init_from is not None:
         # Keep camera, gait and architecture, never the source course or optimizer settings.
         ckpt = dict(profile=ckpt["profile"], env=ckpt["env"])
@@ -310,6 +316,13 @@ def configure(args, ckpt, server):
         raise ValueError("--adaptive-speed requires direct velocity or waypoint commands on bridge or toys")
     else:
         env.pop("adaptive_speed", None)
+    previous_memory = stored.get("toy_memory", False)
+    if args.toy_memory is None:
+        args.toy_memory = previous_memory
+    if args.resume and args.toy_memory != previous_memory:
+        raise ValueError("Changing --toy-memory requires --init-from and a new --out directory")
+    if args.toy_memory and (env["terrain"] != "toys" or env["camera"] != "tof_v25"):
+        raise ValueError("--toy-memory requires toys and --camera tof_v25")
     T1Env(**env)  # Validate before spawning workers.
     return start, end, env, course
 
@@ -396,7 +409,9 @@ def run(args, server=False):
         return
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed + start)
-    model = T1Policy(args.profile, command_mode=args.command_mode, camera=env["camera"]).to(args.device)
+    model = T1Policy(args.profile, command_mode=args.command_mode, camera=env["camera"],
+                     toy_memory=args.toy_memory, mount=env["mount"], pitch_deg=env["pitch_deg"],
+                     delayed=args.vision_dr == "v25").to(args.device)
     optimizer = make_optimizer(model, args.lr)
     if args.init_from:
         model.load_transfer(ckpt["model"], ckpt["env"].get("command_mode", "velocity"))
@@ -404,12 +419,14 @@ def run(args, server=False):
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         for group in optimizer.param_groups:
-            group["lr"] = args.lr
+            group["lr"] = args.lr * group.get("lr_scale", 1)
     samples = ckpt.get("total_samples", 0) if args.resume else 0
     vision_steps = env.get("vision_steps", 0)
     del ckpt
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
     training["tof_sampling"] = depth.sampling_info(env["camera"])
+    if args.toy_memory:
+        training["toy_memory"] = True
     randomization = dict(domain_randomization=domain.describe(args.dr_preset),
                          vision_randomization=vision_dr.describe(args.vision_dr))
     options = {}
@@ -534,12 +551,13 @@ def main(argv=None):
             p.error("Use ./t1.sh lab <task> or server --engine isaaclab for isolated outputs")
         if args.out == p.get_default("out"):
             args.out = Path("runs/t1_lab31_server" if server else "runs/t1_lab31")
+    variant = "_memory" if args.toy_memory else ""
     if direct:
         if args.terrain or args.challenge not in (None, direct) or args.command_mode == "waypoint":
             p.error(f"Use {shortcut} only with --challenge {direct} and velocity commands")
         args.challenge = direct
         args.stair_velocity, args.command_mode = True, "velocity"
-        args.out = args.out or Path(f"runs/t1_{direct}_velocity_1024")
+        args.out = args.out or Path(f"runs/t1_{direct}{variant}_velocity_1024")
     elif shortcut:
         if args.stair_velocity:
             p.error("Use stairs-velocity, toys-velocity or server --direct-velocity instead")
@@ -552,7 +570,7 @@ def main(argv=None):
             saved = torch.load(source, map_location="meta", weights_only=True)
             args.command_mode = saved["env"].get("command_mode", "velocity")
         suffix = "_waypoint" if args.command_mode == "waypoint" else ""
-        args.out = args.out or Path(f"runs/t1_{shortcut}{suffix}_1024")
+        args.out = args.out or Path(f"runs/t1_{shortcut}{variant}{suffix}_1024")
     try:
         with locked_run(args.out):
             if shortcut and not args.resume and not (args.out/"latest.pt").exists():

@@ -1,4 +1,4 @@
-"""Training-only obstacle labels. No map is read by the deployed policy."""
+"""Training-only obstacle labels. The deployed toy memory uses depth and odometry only."""
 
 # 6 rows around the robot and 3 rows in front of the near blind zone.
 # Cell edges stay contiguous. XY rotates with the current heading, including

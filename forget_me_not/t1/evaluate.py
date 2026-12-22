@@ -66,7 +66,7 @@ def _viewer(env):
 
 
 @torch.inference_mode()
-def episode(env, model, *, blind_return=False, clear_return=False, occlude_return=False, viewer=False):
+def episode(env, model, *, blind_return=False, clear_return=False, occlude_return=False, viewer=False, disable_toy_correction=False):
     obs = env.reset()
     state = model.initial(1) if model is not None else None
     first_reverse = None
@@ -110,10 +110,12 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
                 if occlude_return and first_reverse is not None:
                     # Keep the 10 Hz queries, but remove all new terrain evidence.
                     depth = np.full_like(obs["depth"], 6.)
-                mean, state, _ = model.act(
+                mean, state, aux = model.act(
                     torch.from_numpy(obs["proprio"])[None], torch.from_numpy(command)[None],
                     torch.from_numpy(depth)[None], torch.tensor([obs["fresh"] and not blind]), state,
                 )
+                if disable_toy_correction:
+                    mean = mean - aux["toy_delta"]
                 action = mean[0].clamp(-1, 1).numpy()
             obs, _, terminated, truncated, info = env.step(action)
             if waypoint and (info["waypoint_hit"] or info["waypoint_switch"]):
@@ -249,6 +251,8 @@ def main(argv=None):
     camera.add_argument("--occlude-return", action="store_true", help="10 Hz constant far depth on return")
     camera.add_argument("--blind-return", action="store_true", help="stop receiving new camera frames at reversal")
     parser.add_argument("--clear-return", action="store_true", help="reset all actor state once at reversal")
+    parser.add_argument("--disable-toy-correction", action="store_true",
+                        help="Ablate the local residual only, with original FMN memory and camera intact")
     parser.add_argument("--viewer", action="store_true", help="open the local MuJoCo viewer")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
@@ -260,7 +264,7 @@ def main(argv=None):
         parser.error("Choose an output path different from the checkpoint")
 
     model = None
-    enhanced_tof = False
+    enhanced_tof = toy_memory = False
     config = dict(terrain="flat", wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2, difficulty=1.0, approach_m=.30)
     config["command_mode"] = args.command_mode or "velocity"
     if args.checkpoint:
@@ -268,14 +272,13 @@ def main(argv=None):
 
         torch.set_num_threads(1)
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        toy_memory = ckpt.get("training", {}).get("toy_memory", False)
         enhanced_tof = ckpt.get("training", {}).get("lab_tof") == "enhanced"
         config.update(ckpt["env"])
         saved_mode = ckpt["env"].get("command_mode", "velocity")
         if args.command_mode and args.command_mode != saved_mode:
             parser.error(f"--command-mode differs from checkpoint ({saved_mode})")
-        model = T1Policy(profile=ckpt["profile"], command_mode=saved_mode,
-                         camera=config.get("camera", "legacy")).eval()
-        model.load_state_dict(ckpt["model"])
+        model = T1Policy.from_checkpoint(ckpt).eval()
     elif args.command_mode == "waypoint":
         config["stable"] = True
     for key in ("dr_preset", "vision_dr"):
@@ -288,6 +291,8 @@ def main(argv=None):
         parser.error("--vision-steps requires V25 vision randomization")
     else:
         config.pop("vision_steps", None)
+    if args.disable_toy_correction and not toy_memory:
+        parser.error("--disable-toy-correction requires a toy memory checkpoint")
     if args.terrain is not None:
         config["terrain"] = args.terrain
     if config.get("stair_velocity"):
@@ -319,12 +324,20 @@ def main(argv=None):
             config["approach_m"] = .50 if config["camera"] in ("tof_main", "tof_v25") else .30
         if args.approach_m is not None:
             config["approach_m"] = args.approach_m
+        if toy_memory:
+            if config["terrain"] != "toys" or config["camera"] != "tof_v25":
+                raise ValueError("Toy memory evaluation requires toys and --camera tof_v25")
+            from .toy_depth import ToyDepth
+            model.toy.depth = ToyDepth(config.get("mount"), config.get("pitch_deg"))
+            model.toy.delayed = config["vision_dr"] == "v25"
         make_env(args.seed)
     except ValueError as exc:
         parser.error(str(exc))
 
     options = dict(blind_return=args.blind_return, clear_return=args.clear_return,
                    occlude_return=args.occlude_return, viewer=args.viewer)
+    if args.disable_toy_correction:
+        options["disable_toy_correction"] = True
     rows = []
     for seed in range(args.seed, args.seed + args.episodes):
         env = make_env(seed)

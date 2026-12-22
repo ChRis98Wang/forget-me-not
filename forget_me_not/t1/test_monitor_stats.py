@@ -36,6 +36,27 @@ class FeedbackTests(unittest.TestCase):
         rows[4] = dict(episodes=0, toy_clean_gate=0.)
         self.assertEqual(summarize(rows, {})["cutoff"], rows[4])
 
+    def test_toy_memory_diagnostics_keep_old_head_and_average_by_update(self):
+        metrics = dict(toy_occ_front_precision=.8, toy_occ_front_recall=.6,
+                       toy_occ_near_precision=.4, toy_occ_near_recall=.3,
+                       toy_occ_loss=.144, toy_delta_abs=.002)
+        rows = {1: dict(episodes=60, toy_map_precision=.1, toy_map_recall=.3)}
+        legacy = summarize(rows, {"challenge": "toys"})
+        self.assertFalse(metrics.keys() & legacy["windows"]["100"].keys())
+        self.assertFalse(metrics.keys() & legacy["cutoff"].keys())
+        rows[2] = dict(episodes=40, **dict.fromkeys(metrics, 0.))
+        rows[3] = dict(episodes=0, **metrics)
+        view = summarize(rows, {"challenge": "toys", "toy_memory": True})
+        self.assertTrue(view["setup"]["toy_memory"])
+        self.assertEqual(view["cutoff"], rows[3])
+        for window in view["windows"].values():
+            for key, value in metrics.items():
+                self.assertAlmostEqual(window[key], value / 2.)
+            self.assertEqual(window["toy_map_precision"], .1)
+            self.assertEqual(window["toy_map_recall"], .3)
+        rows[4] = dict(episodes=0, toy_delta_abs=0.)
+        self.assertEqual(summarize(rows, {})["cutoff"], rows[4])
+
     def test_setup_only_exposes_supported_scalar_options(self):
         config = dict(engine="mjx-warp", profile="paper", steps=64, epochs=3, minibatches=8,
                       lr=3e-5, target_kl=.015, seed=0, adaptive_speed=False, speed=None,

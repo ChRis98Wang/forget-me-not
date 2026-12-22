@@ -14,6 +14,7 @@ from torch import nn
 import yaml
 
 from .depth import FAR, NEAR
+from .toy_memory import STATE, ToyMemory
 
 from forget_me_not.algorithms.modules.memory import AuxTerrainTarget
 from forget_me_not.algorithms.modules.memory_backbones.forget_me_not_memory import (
@@ -63,7 +64,8 @@ def _mirror():
 class T1Policy(nn.Module):
     """Asymmetric actor-critic. Only value() has access to simulation labels."""
 
-    def __init__(self, profile="small", command_mode="velocity", camera="legacy"):
+    def __init__(self, profile="small", command_mode="velocity", camera="legacy", *,
+                 toy_memory=False, mount=None, pitch_deg=None, delayed=True):
         super().__init__()
         self.profile = profile
         self.camera = camera
@@ -93,8 +95,29 @@ class T1Policy(nn.Module):
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
         self.register_buffer("scale", torch.tensor([.25] * 3 + [1.] * 15 + [.05] * 12 + [1.] * 14))
 
+        self.toy = None
+        if toy_memory:
+            if camera != "tof_v25":
+                raise ValueError("Toy memory needs the fixed V25 intrinsics")
+            self.toy = ToyMemory(self.command_dim, a.memory_dim, mount, pitch_deg, delayed)
+
+    @classmethod
+    def from_checkpoint(cls, ckpt):
+        env = ckpt["env"]
+        model = cls(ckpt["profile"], env.get("command_mode", "velocity"), env.get("camera", "legacy"),
+                    toy_memory=ckpt.get("training", {}).get("toy_memory", False),
+                    mount=env.get("mount"), pitch_deg=env.get("pitch_deg"),
+                    delayed=env.get("vision_dr") == "v25")
+        model.load_state_dict(ckpt["model"], strict=True)
+        return model
+
     def load_transfer(self, state_dict, source_mode):
         """Load weights for a fresh run. Normal checkpoint resumes always load strictly."""
+        source_toy = any(k.startswith("toy.") for k in state_dict)
+        if self.toy is not None and not source_toy:
+            # Initialize only the new sensor branch. Keep strict validation
+            # of every source key and all ordinary checkpoint resumes.
+            state_dict = dict(state_dict, **{"toy."+k: v for k, v in self.toy.state_dict().items()})
         if source_mode == self.command_mode:
             return self.load_state_dict(state_dict, strict=True)
         if (source_mode, self.command_mode) != ("velocity", "waypoint"):
@@ -110,6 +133,14 @@ class T1Policy(nn.Module):
             if old is None or old.shape != (rows, width - self.command_dim + 3):
                 raise ValueError(f"Expected a matching velocity checkpoint at {name}")
             weights[name] = torch.cat((old[:, :start], old.new_zeros((rows, self.command_dim)), old[:, start+3:]), 1)
+        if source_toy and self.toy is not None:
+            # Local features are followed by the command, with no trailing columns.
+            name = "toy.correct.0.weight"
+            old = weights.get(name)
+            rows, width = self.get_parameter(name).shape
+            if old is None or old.shape != (rows, width - self.command_dim + 3):
+                raise ValueError(f"Expected a matching velocity checkpoint at {name}")
+            weights[name] = torch.cat((old[:, :-3], old.new_zeros((rows, self.command_dim))), 1)
         return self.load_state_dict(weights, strict=True)
 
     def encode_depth(self, image):
@@ -125,14 +156,16 @@ class T1Policy(nn.Module):
         return command * self.waypoint_scale if self.command_mode == "waypoint" else command
 
     def initial(self, batch_size):
-        """One row per robot: transformer cache, side GRU state, latest CNN feature."""
-        return self.scale.new_zeros((batch_size, self.actor.state_dim + self.depth_dim))
+        """Per-robot TXL, GRU, latest CNN feature and optional obstacle buffer."""
+        width = self.actor.state_dim + self.depth_dim + (STATE if self.toy is not None else 0)
+        return self.scale.new_zeros((batch_size, width))
 
     def value(self, proprio, command, height, velocity):
         x = torch.cat((proprio * self.scale, self.encode_command(command), 5 * height, velocity), -1)
         return self.critic(x).squeeze(-1)
 
-    def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None):
+    def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None,
+            replay_evidence=None):
         """Process one 20 ms tick. Inputs are batched; depth is optical Z in metres.
 
         During replay pass each tick's original aux['choice']. Reset done rows to
@@ -141,6 +174,38 @@ class T1Policy(nn.Module):
         in fresh_ids (equivalent to fresh.nonzero().flatten().tolist()). This
         avoids a device-to-host synchronization on each CUDA control tick.
         """
+        if self.toy is not None:
+            state, toy_state = state[:, :-STATE], state[:, -STATE:]
+        mean, updated, aux = self.base_act(proprio, command, depth, fresh, state,
+                                           replay_choice=replay_choice, fresh_ids=fresh_ids)
+        if self.toy is not None:
+            delta, logits, toy_state = self.toy_act(proprio, command, depth, fresh, updated, toy_state,
+                                                   aux["step"], fresh_ids, replay_evidence)
+            updated = torch.cat((updated, toy_state), -1)
+            mean = mean + delta
+            aux.update(toy_delta=delta, toy_logits=logits)
+        return mean, updated, aux
+
+    def toy_act(self, proprio, command, depth, fresh, updated, toy_state, step, fresh_ids, evidence=None):
+        if evidence is None:
+            ids = fresh.nonzero(as_tuple=True)[0] if fresh_ids is None else fresh_ids
+            full = len(ids) == len(proprio)
+            image = None
+            if full:
+                image = depth
+            elif len(ids):
+                ids = torch.as_tensor(ids, dtype=torch.long).to(depth.device, non_blocking=True)
+                image = depth.index_select(0, ids)
+            toy_state, evidence = self.toy.observe(toy_state, step.detach(), image, ids, full=full)
+        start = self.actor.cache_state_dim
+        readout = updated[:, start:start + self.actor.memory_dim]
+        if torch.is_grad_enabled():
+            readout = readout.clone()
+        delta, logits = self.toy(evidence, readout, proprio*self.scale, self.encode_command(command))
+        return delta, logits, toy_state
+
+    def base_act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None):
+        """Original FMN update, allowing large rollouts to chunk the TXL only."""
         a = self.actor
         n = a.state_dim - a.odometer_side_state_dim
         memory, odo, vision = state.split((n, a.odometer_side_state_dim, self.depth_dim), dim=-1)
