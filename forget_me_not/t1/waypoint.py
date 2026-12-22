@@ -145,40 +145,41 @@ def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed, *, c
     cross = f[..., 0]*delta[..., 1] - f[..., 1]*delta[..., 0]
     heading = (rotation[..., :2, 0]*f).sum(axis=-1)
     along_v = (velocity[..., :2]*f).sum(axis=-1)
-    across_v = f[..., 0]*velocity[..., 1] - f[..., 1]*velocity[..., 0]
     # If a lateral miss takes us past a goal, reward recovery towards that
     # same goal instead of continuing to drive away at the nominal leg speed.
     along = ((goal-before)*f).sum(axis=-1)
     reference = xp.where(hold, 0., _approach(xp, along, speed))
-    # Both velocity terms use the same pre-action cross-track correction.
-    prior = before-goal
-    offset = f[..., 0]*prior[..., 1] - f[..., 1]*prior[..., 0]
-    cost_cross, pace = cross, speed
     if toy_corridor:
-        # Allow a small foot-placement adjustment between gates. Restore
-        # full centering for missed goals, the final approach and the dwell.
-        room = xp.clip((direction*along - RADIUS)/.16, 0., 1.)
-        margin = .08 * room
-        allowance = .10 * room * xp.clip((RADIUS - xp.abs(offset))/.06, 0., 1.)
-        offset = offset - xp.clip(offset, -margin, margin)
-        cost_cross = cross - xp.clip(cross, -margin, margin)
-        # Stop paying extra progress for ignoring the endpoint slowdown.
-        # Retain the original scale for lateral recovery and backtracking.
+        # Score along-segment translation only during travel. A sidestep
+        # changes neither this progress term nor the longitudinal speed score.
+        # Missed goals still require closing the true 2-D distance.
         approaching = direction*along > STOP_DISTANCE
-        pace = xp.where(approaching & (distance <= RADIUS) & (progress > 0.),
-                        xp.maximum(xp.abs(reference), .5*speed), speed)
-    ratio = xp.where(hold, 0., progress/(pace*gait.DT))
-    correction = xp.where(hold, 0., xp.clip(-1.2*offset, -.14, .14))
-    lateral_error = across_v-correction
-    if toy_corridor:
-        lateral_error = lateral_error - xp.clip(lateral_error, -allowance, allowance)
-    motion = xp.exp(-((along_v-reference)/.2)**2 - (lateral_error/.22)**2)
+        advance_v = direction * ((xy-before)*f).sum(axis=-1) / gait.DT
+        pace = xp.maximum(xp.abs(reference), .5*speed)
+        ratio = xp.where(approaching, advance_v/pace, progress/(speed*gait.DT))
+        ratio = xp.where(hold, 0., ratio)
+        motion = xp.exp(-((along_v-reference)/.2)**2)
+        # The shared -1.5*cross**2 and outer course boundaries still apply.
+        lateral_cost = 0.
+    else:
+        ratio = xp.where(hold, 0., progress/(speed*gait.DT))
+        prior = before-goal
+        offset = f[..., 0]*prior[..., 1] - f[..., 1]*prior[..., 0]
+        correction = xp.where(hold, 0., xp.clip(-1.2*offset, -.14, .14))
+        across_v = f[..., 0]*velocity[..., 1] - f[..., 1]*velocity[..., 0]
+        lateral_error = across_v-correction
+        motion = xp.exp(-((along_v-reference)/.2)**2 - (lateral_error/.22)**2)
+        lateral_cost = 6.*cross**2 + .35*(1.-xp.exp(-(lateral_error/.12)**2))
     # A stationary robot beside the target used to earn full speed credit.
     # Only charge slow closure when alongside a missed goal. The cost goes
     # to zero at half nominal speed and is disabled during a valid dwell.
     taper = xp.clip((APPROACH_DISTANCE-xp.abs(along))/(APPROACH_DISTANCE-STOP_DISTANCE), 0., 1.)
     slow = 1.-xp.clip(distance_gain/(.5*speed*gait.DT), 0., 1.)
     stall = xp.where(distance > RADIUS, taper*slow, 0.)
+    if toy_corridor:
+        # While advancing, ratio already penalizes stalls. Do not charge
+        # a second time for a lateral step near the edge of the goal disk.
+        stall = xp.where(approaching, 0., stall)
     if challenge:
         # Do not collect dwell credit by drifting back out of the gate.
         valid_hold = hold & (xp.linalg.norm(delta, axis=-1) <= RADIUS)
@@ -188,9 +189,7 @@ def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed, *, c
     if toy_corridor:
         # Penalize rushing in the commanded direction, not corrective side
         # steps. Measure translation over the interval used for progress.
-        advance_v = direction * ((xy-before)*f).sum(axis=-1) / gait.DT
         excess = advance_v - xp.abs(reference) - .015
         travel = travel - xp.where(approaching, .45*xp.clip(excess/.10, 0., 1.), 0.)
-    shaping = (travel - .45*stall - 6.*cost_cross**2 - 1.8*(1.-heading)
-               - .35*(1.-xp.exp(-(lateral_error/.12)**2)))
+    shaping = travel - .45*stall - lateral_cost - 1.8*(1.-heading)
     return motion, cross, heading, shaping

@@ -204,6 +204,7 @@ class T1Env:
         self.steps = self.waited = 0
         self.toy_cooldown = np.zeros(len(self._toys), dtype=np.int32)
         self.toy_count = 0
+        self.toy_segment_hit = False
         self.toy_peak = 0.
         self.stage = "out"
         if self.stair_velocity:
@@ -457,10 +458,15 @@ class T1Env:
         arrived = success
         first_hit = self.tick_events > 0 and self.tick_events == self.toy_count
         if self._toys:
+            gate = route_metrics.get("gate_reward", 0.)
+            segment_hit = None
+            if self.toy_corridor:
+                segment_hit, self.toy_segment_hit = challenges.toy_segment(
+                    self.toy_segment_hit, self.tick_events, self.tick_peak, gate)
             adjustment, terms = challenges.toy_reward(
                 np, soles, self.boxes, self.tick_events, self.tick_peak, first_hit, R[:2, 0],
-                stage, self.toy_count, arrived, route_metrics.get("gate_reward", 0.),
-                toy_corridor=self.toy_corridor)
+                stage, self.toy_count, arrived, gate,
+                toy_corridor=self.toy_corridor, segment_hit=segment_hit)
             reward += adjustment
             route_metrics.update(terms)
             success = arrived and self.toy_count == 0

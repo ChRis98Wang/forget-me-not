@@ -12,7 +12,7 @@ import time
 import torch
 
 from . import depth, domain, vision_dr
-from .challenges import MAX_STAIR_DIFFICULTY, MAX_STAIR_LEVEL, TOY_CORRIDOR_OBJECTIVE, TOY_OBJECTIVE, TOY_PREP
+from .challenges import COUNTS, MAX_STAIR_DIFFICULTY, MAX_STAIR_LEVEL, TOY_CORRIDOR_OBJECTIVE, TOY_OBJECTIVE
 from .curriculum import Curriculum
 from .doctor import resolve_device
 from .env import T1Env
@@ -51,7 +51,7 @@ def parser(server):
     p.add_argument("--fmn-toys", action="store_true",
                    help="Toy waypoint training with a single FMN actor, supervised readout and independent memory critic")
     p.add_argument("--toy-corridor", action=argparse.BooleanOptionalAction, default=None,
-                   help="Allow bounded lateral motion and earlier sole preview on toy waypoints (default for new FMN runs)")
+                   help="Use longitudinal progress and earlier sole preview on toy waypoints (default for new FMN runs)")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--command-mode", choices=("velocity", "waypoint"),
                       help="Policy input. Inherits the checkpoint mode, otherwise velocity")
@@ -85,7 +85,7 @@ def parser(server):
                    help=f"Fixed terrain difficulty 0..{MAX_STAIR_DIFFICULTY} for bridge, 0..1 otherwise. Toys also support -0.3, -0.2, -0.1")
     p.add_argument("--curriculum", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--start-level", type=int,
-                   help=f"Initial curriculum level 0..{MAX_STAIR_LEVEL} for bridge, -3..10 for toys, 0..10 otherwise")
+                   help=f"Initial curriculum level 0..{MAX_STAIR_LEVEL} for bridge, -3..10 for toys (FMN starts at 4), 0..10 otherwise")
     p.add_argument("--window", type=int, help="Minimum completed episodes per curriculum decision")
     p.add_argument("--approach-m", type=float, help="Extra runway before stones")
     p.add_argument("--wait-s", type=float)
@@ -326,10 +326,10 @@ def configure(args, ckpt, server):
                 raise ValueError("Use a new run to change the saved episode window")
         else:
             # Negative levels preserve all historical L0..L10 comparisons.
-            first = min(TOY_PREP) if args.fmn_toys else 0
+            first = COUNTS.index(16) if args.fmn_toys else 0
             course = Curriculum(level=args.start_level if args.start_level is not None else first,
                                 window=args.window if args.window is not None else (2048 if args.stable else 64),
-                                stable=args.stable, challenge=args.challenge)
+                                stable=args.stable, challenge=args.challenge, toy_warmup=args.fmn_toys)
         course.apply(env)
     elif args.start_level is not None or args.window is not None:
         raise ValueError("--start-level and --window require a curriculum")

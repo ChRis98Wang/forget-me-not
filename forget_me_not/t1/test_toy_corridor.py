@@ -44,9 +44,21 @@ class ToyCorridorTests(unittest.TestCase):
         # Outside the corridor and alongside a missed gate, return to the path.
         for dx, vx in ((.6, .2), (.02, 0.)):
             self.assertGreater(route_score(True, dx, vx, .18, -.12), route_score(True, dx, vx, .18, .12))
-        for dx, stage in ((.09, 0), (.07, 1), (-.08, 0)):
-            self.assertEqual(route_score(True, dx, 0., .18, .10, stage),
-                             route_score(False, dx, 0., .18, .10, stage))
+        # A 16 cm shift must no longer incur a strong cross-track velocity
+        # cost, even just before the gate. Only the weak position cost remains.
+        for sign, stage in ((1, 0), (-1, 2)):
+            for dx in (.60, .28, .15, .09):
+                vx = sign*.2*min(dx/.12, 1.)
+                center = route_score(True, sign*dx, vx, stage=stage)
+                for vy in (-.15, .10, .15):
+                    side = route_score(True, sign*dx, vx, .16, vy, stage)
+                    self.assertAlmostEqual(center-side, 1.5*(.16+vy*gait.DT)**2, places=5)
+        # Valid dwell still rewards remaining quiet, and a missed goal still
+        # favors recovery. Sideways motion alone cannot farm route progress.
+        self.assertGreater(route_score(True, .05, 0., stage=1),
+                           route_score(True, .05, 0., vy=.2, stage=1))
+        self.assertLessEqual(route_score(True, .6, 0., vy=.2), route_score(True, .6, 0.))
+        self.assertGreater(route_score(True, .02, 0., .18, -.12), route_score(True, .02, 0., .18))
 
     def test_slowdown_and_travel_both_directions(self):
         for sign, stage in ((1, 0), (-1, 2)):

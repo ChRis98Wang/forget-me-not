@@ -1103,7 +1103,7 @@ function reportBody(r,width){
   values(scope+'已结束回合',[['进入回程',fmt(t.reversals)],['无碰进入回程',fmt(t.toy_clean_reversals)],['去程及等待首碰',fmt(t.toy_ended_first_out_wait)],['回程首碰',fmt(t.toy_ended_first_back)]]);
   values(scope+'分段效果',[['无碰进入回程 / 已结束',pct(t.toy_clean_entry_rate)],['无碰进入回程 / 进入回程',pct(t.toy_clean_share)],['无碰回家 / 无碰进入回程',pct(t.toy_clean_return_rate)]]);
   values(scope+'首次碰撞事件（含未结束回合）',[['去程及等待',fmt(t.toy_first_out_wait_hits)],['回程',fmt(t.toy_first_back_hits)]]);
-  values(scope+'玩具奖惩（每控制步）',[['近距离扣分',fmt(t.toy_near_cost,5)],['预判扣分',fmt(t.toy_lookahead_cost,5)],['接触扣分',fmt(t.toy_contact_cost,5)],['无碰撞航点加分',fmt(t.toy_clean_gate,5)]]);
+  values(scope+'玩具奖惩（每控制步）',[['近距离扣分',fmt(t.toy_near_cost,5)],['预判扣分',fmt(t.toy_lookahead_cost,5)],['接触扣分',fmt(t.toy_contact_cost,5)],[s.toy_objective==='footprint_v3'?'本段无碰航点加分':'无碰撞航点加分',fmt(t.toy_clean_gate,5)]]);
   values(scope+(s.fmn_toys?'FMN 占用辅助头（新帧）':'玩具占用'),[['前方查准率',pct(t.toy_occ_front_precision)],['前方召回率',pct(t.toy_occ_front_recall)],['近身查准率',pct(t.toy_occ_near_precision)],['近身召回率',pct(t.toy_occ_near_recall)],['分类损失',fmt(t.toy_occ_loss,6)]]);
   values(scope+'玩具高度网格（新帧）',[['查准率',pct(t.toy_map_precision)],['召回率',pct(t.toy_map_recall)],['标签正格占比',pct(t.toy_map_positive_rate)],['辅助损失',fmt(t.toy_map_loss,6)]]);
  };
@@ -1118,7 +1118,7 @@ function reportBody(r,width){
   toyDiagnostics('单轮 · ',t);
  }
  if(!r.sampleOnly)values('训练设置',[['引擎',s.engine],['网络',s.profile||r.profile],['并行环境',fmt(r.num_envs)],['步数',s.steps],['epochs',s.epochs],['minibatches',s.minibatches],['学习率',s.lr],['目标 KL',s.target_kl],['种子',s.seed]]);
- if(!r.sampleOnly)values('任务设置',[['奖励',s.toy_corridor?'足迹预判 v2':null],['物理随机化',s.dr_preset],['视觉随机化',s.vision_dr],['ToF 采样',s.lab_tof],['视觉强度',pct(l.vision_ramp)],['标称速度',unit(s.speed,' m/s',2)],['自适应速度',s.adaptive_speed===undefined?null:s.adaptive_speed?'开':'关']]);
+ if(!r.sampleOnly)values('任务设置',[['奖励',s.toy_objective==='footprint_v3'?'分段避障 v3':s.toy_corridor?'足迹预判 v2':null],['物理随机化',s.dr_preset],['视觉随机化',s.vision_dr],['ToF 采样',s.lab_tof],['视觉强度',pct(l.vision_ramp)],['标称速度',unit(s.speed,' m/s',2)],['自适应速度',s.adaptive_speed===undefined?null:s.adaptive_speed?'开':'关']]);
  values('课程',[['课程数据轮次',l.course_step!==r.step?fmt(l.course_step):null],['等级',level(l.level)],['难度',stageInfo(r)],['本段等级',spread(a.level_min,a.level_max)],[previousWindow(l),pct(l.last_window_rate)],['当前窗口',ok(l.window_episodes)&&ok(l.window_wins)?`${fmt(l.window_wins)}/${fmt(l.window_episodes)} 胜`:'—'],['晋级门槛',pct(l.promotion_threshold)],['连续达标',l.promotion_streak]]);
  const goal=windowGoal(r);
  if(goal)lines.push('本窗口达标条件　'+goal);

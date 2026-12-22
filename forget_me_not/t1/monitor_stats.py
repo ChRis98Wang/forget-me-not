@@ -28,7 +28,7 @@ COURSE = ("level", "promotion_threshold", "promotion_streak", "last_window_rate"
           "toy_count", "window_size")
 LATEST = ("total_samples", "peak_cuda_mib", "device_used_mib", "vision_ramp")
 SETUP_CHOICES = {"engine": ("mujoco", "mjx-warp", "isaaclab"), "lab_tof": ("v25", "enhanced"),
-                 "profile": ("paper", "small"),
+                 "profile": ("paper", "small"), "toy_objective": ("footprint_v1", "footprint_v2", "footprint_v3"),
                  "dr_preset": ("off", "deploy", "wbc"), "vision_dr": ("off", "deploy", "strong", "v25")}
 
 

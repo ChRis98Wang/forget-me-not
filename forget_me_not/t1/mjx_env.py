@@ -121,6 +121,8 @@ class WarpEnv:
                                   sensor=jnp.zeros((count, 30), jnp.float32),
                                   delivered=jnp.zeros((count, 30), jnp.float32))
             if self.toys:
+                if self.task.toy_corridor:
+                    self.state["toy_segment_hit"] = jnp.zeros(count, jnp.bool_)
                 self.state.update(cooldown=jnp.zeros((count, len(boxes)), jnp.int32),
                                   events=jnp.zeros(count, jnp.int32), total=jnp.zeros(count, jnp.int32),
                                   peak=jnp.zeros(count, jnp.float32), worst=jnp.zeros(count, jnp.float32))
@@ -165,7 +167,7 @@ class WarpEnv:
     def _reset_batch(self, data, state, mask, layout, stones, starts, velocities, params, visual, constants,
                      paths=None, programs=None):
         def replace(x, value=0):
-            return jnp.where(mask.reshape((-1,) + (1,) * (x.ndim-1)), value, x)
+            return jnp.where(mask.reshape((-1,) + (1,) * (x.ndim-1)), jnp.asarray(value, x.dtype), x)
 
         state = dict(jax.tree.map(replace, state), layout=layout, stones=stones)
         if self.task.stair_velocity:

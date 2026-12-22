@@ -9,7 +9,7 @@ COUNTS = (4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 96)
 # Preserve the original level numbers, including the 4-toy evaluation at L0.
 TOY_PREP = {-3: 1, -2: 2, -1: 3}
 TOY_OBJECTIVE = "footprint_v1"
-TOY_CORRIDOR_OBJECTIVE = "footprint_v2"
+TOY_CORRIDOR_OBJECTIVE = "footprint_v3"
 TOY_REWARD_KEYS = ("toy_near_cost", "toy_lookahead_cost", "toy_contact_cost", "toy_clean_gate")
 TOY_KEYS = ("toy_events", "toy_back_events", "toy_peak_n", "arrived", "gentle", "toy_first_hit",
             *TOY_REWARD_KEYS)
@@ -164,18 +164,30 @@ def toy_cost(xp, soles, boxes, events, peak, first_hit=False, *, heading=None, d
                 toy_contact_cost=4.*events + 15.*first_hit + sustained)
 
 
+def toy_segment(previous_hit, events, peak, gate):
+    """Return contact through this tick, and the flag carried to the next tick.
+
+    A paid gate closes the segment *after* scoring it. The peak also catches
+    sustained contact across a gate while the event counter is on cooldown.
+    """
+    hit = previous_hit | (events > 0) | (peak > TOY_THRESHOLD)
+    return hit, hit & (gate <= 0.)
+
+
 def toy_reward(xp, soles, boxes, events, peak, first_hit, heading, stage, total, arrived, gate, *,
-               toy_corridor=False):
+               toy_corridor=False, segment_hit=None):
     """Additional reward relative to the shared locomotion and route terms.
 
     The base finish credit compensates for ending a long positive-reward
     episode. Keep it even after a hit so the robot still learns to return.
-    Pay the clean-route premium only on one-shot gates and on completion.
+    Corridor gates judge only the just-completed segment. The final bonus
+    and legacy gates always require a clean episode up to the current tick.
     """
     costs = toy_cost(xp, soles, boxes, events, peak, first_hit,
                      heading=heading, direction=1-stage, toy_corridor=toy_corridor)
     clean = total == 0
-    premium = xp.where(clean, .75*xp.maximum(gate, 0.), 0.)
+    gate_clean = (segment_hit == 0) if toy_corridor and segment_hit is not None else clean
+    premium = xp.where(gate_clean, .75*xp.maximum(gate, 0.), 0.)
     finish = 64.*arrived*clean
     return premium + finish - sum(costs.values()), dict(**costs, toy_clean_gate=premium)
 

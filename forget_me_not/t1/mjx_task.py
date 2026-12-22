@@ -299,10 +299,15 @@ class Task:
             arrived = success
             success = arrived & (total == 0)
             first_hit = (events > 0) & (task["total"] == 0)
+            gate = extra.get("gate_reward", 0.*peak)
+            segment_hit = None
+            if self.toy_corridor:
+                segment_hit, next_hit = challenges.toy_segment(task["toy_segment_hit"], events, peak, gate)
+                task = dict(task, toy_segment_hit=next_hit)
             adjustment, terms = challenges.toy_reward(
                 jnp, soles, task["layout"], events, peak, first_hit, r[:, :2, 0],
-                task["stage"], total, arrived, extra.get("gate_reward", 0.*peak),
-                toy_corridor=self.toy_corridor)
+                task["stage"], total, arrived, gate,
+                toy_corridor=self.toy_corridor, segment_hit=segment_hit)
             reward += adjustment
             extra.update(terms, toy_first_hit=first_hit)
             extra.update(arrived=arrived, gentle=arrived & (total <= 2) & (worst <= 60.),

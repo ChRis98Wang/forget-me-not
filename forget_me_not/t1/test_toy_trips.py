@@ -73,8 +73,9 @@ class ToyTripTests(unittest.TestCase):
                  toy_ended_first_out_wait=5, toy_ended_first_back=2)
         b = dict(episodes=2, successes=0, reversals=1, toy_clean_reversals=0,
                  toy_ended_first_out_wait=1, toy_ended_first_back=0)
-        view = summarize({1: a, 2: b}, {"env": {"toy_corridor": True}})
+        view = summarize({1: a, 2: b}, {"env": {"toy_corridor": True}, "toy_objective": "footprint_v3"})
         self.assertTrue(view["setup"]["toy_corridor"])
+        self.assertEqual(view["setup"]["toy_objective"], "footprint_v3")
         stats = view["windows"]["100"]
         self.assertEqual(stats["toy_clean_entry_rate"], 5/12)
         self.assertEqual(stats["toy_clean_share"], 5/9)

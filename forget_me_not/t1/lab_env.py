@@ -71,6 +71,8 @@ class LabEnv:
             self.programs = np.zeros((count, 2*stair_speed.BLOCKS, 3), np.float32)
             allocate(torch.int32, stage_tick=())
         if self.toys:
+            if self.task.toy_corridor:
+                allocate(torch.bool, toy_segment_hit=())
             allocate(torch.int32, cooldown=(len(boxes),), events=(), total=())
             allocate(torch.float32, peak=(), worst=())
         if self.dr:
@@ -113,7 +115,7 @@ class LabEnv:
         # Replace rows out of place. Previous commands/residuals may still
         # belong to earlier PPO ticks and must never be changed on reset.
         for k in ("steps", "stage", "waited", "phase", "speed", "prev", "cooldown",
-                  "events", "peak", "total", "worst", "stage_tick"):
+                  "events", "peak", "total", "worst", "toy_segment_hit", "stage_tick"):
             if k in s:
                 s[k] = s[k].index_fill(0, ids, 0)
         s["last_ctrl"] = s["last_ctrl"].index_copy(0, ids, task.home.expand(len(ids), -1))
