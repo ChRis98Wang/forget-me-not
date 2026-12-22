@@ -134,6 +134,7 @@ class Task:
         self.stair_velocity, self.fixed_speed = spec.stair_velocity, spec.fixed_speed
         self.waypoint = spec.command_mode == "waypoint"
         self.adaptive_speed = spec.adaptive_speed
+        self.toy_corridor = spec.toy_corridor
         self.forward_cap, self.reverse_cap = spec.forward_cap, spec.reverse_cap
         self.mount, self.pitch = spec.mount, spec.pitch_deg
         joints = m.actuator_trnid[:, 0]
@@ -220,7 +221,7 @@ class Task:
             path, index = task["path"], task["wp_index"]
             motion, cross, heading, shaping = waypoint.tracking(
                 self.xp, path, index, stage, before, data.qpos[:, :2], r, data.qvel, task["wp_cruise"],
-                challenge=bool(self.challenge))
+                challenge=bool(self.challenge), toy_corridor=self.toy_corridor)
             stage, next_index, waited, home, hit, distance = waypoint.advance(
                 self.xp, path, index, stage, task["waited"], self.wait, data.qpos[:, :2], data.qvel, r[:, 0, 0])
             # torch.where with two integer literals promotes the index to int64.
@@ -286,7 +287,8 @@ class Task:
             first_hit = (events > 0) & (task["total"] == 0)
             adjustment, terms = challenges.toy_reward(
                 self.xp, soles, task["layout"], events, peak, first_hit, r[:, :2, 0],
-                task["stage"], total, arrived, extra.get("gate_reward", 0.*peak))
+                task["stage"], total, arrived, extra.get("gate_reward", 0.*peak),
+                toy_corridor=self.toy_corridor)
             reward += adjustment
             extra.update(terms, toy_first_hit=first_hit)
             extra.update(arrived=arrived, gentle=arrived & (total <= 2) & (worst <= 60.),

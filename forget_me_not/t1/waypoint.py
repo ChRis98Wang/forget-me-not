@@ -130,7 +130,8 @@ def advance(xp, path, index, stage, waited, required, xy, velocity, heading_cos)
     return stage, index, waited, home, hit, error
 
 
-def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed, *, challenge=False):
+def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed, *, challenge=False,
+             toy_corridor=False):
     """Measure both endpoints of this step against the SAME pre-switch goal."""
     goal, f = segment(xp, path, index, stage)
     direction = 1 - stage
@@ -140,7 +141,6 @@ def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed, *, c
     # reward moving toward the platform goal again instead of standing still.
     hold = (stage == 1) & (distance <= RADIUS)
     progress = .8*distance_gain + .2*direction*(xy[..., 0]-before[..., 0])
-    ratio = xp.where(hold, 0., progress/(speed*gait.DT))
     delta = xy-goal
     cross = f[..., 0]*delta[..., 1] - f[..., 1]*delta[..., 0]
     heading = (rotation[..., :2, 0]*f).sum(axis=-1)
@@ -153,8 +153,25 @@ def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed, *, c
     # Both velocity terms use the same pre-action cross-track correction.
     prior = before-goal
     offset = f[..., 0]*prior[..., 1] - f[..., 1]*prior[..., 0]
+    cost_cross, pace = cross, speed
+    if toy_corridor:
+        # Allow a small foot-placement adjustment between gates. Restore
+        # full centering for missed goals, the final approach and the dwell.
+        room = xp.clip((direction*along - RADIUS)/.16, 0., 1.)
+        margin = .08 * room
+        allowance = .10 * room * xp.clip((RADIUS - xp.abs(offset))/.06, 0., 1.)
+        offset = offset - xp.clip(offset, -margin, margin)
+        cost_cross = cross - xp.clip(cross, -margin, margin)
+        # Stop paying extra progress for ignoring the endpoint slowdown.
+        # Retain the original scale for lateral recovery and backtracking.
+        approaching = direction*along > STOP_DISTANCE
+        pace = xp.where(approaching & (distance <= RADIUS) & (progress > 0.),
+                        xp.maximum(xp.abs(reference), .5*speed), speed)
+    ratio = xp.where(hold, 0., progress/(pace*gait.DT))
     correction = xp.where(hold, 0., xp.clip(-1.2*offset, -.14, .14))
     lateral_error = across_v-correction
+    if toy_corridor:
+        lateral_error = lateral_error - xp.clip(lateral_error, -allowance, allowance)
     motion = xp.exp(-((along_v-reference)/.2)**2 - (lateral_error/.22)**2)
     # A stationary robot beside the target used to earn full speed credit.
     # Only charge slow closure when alongside a missed goal. The cost goes
@@ -168,6 +185,12 @@ def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed, *, c
         travel = challenges.progress_reward(xp, ratio, valid_hold, velocity)
     else:
         travel = .45*xp.clip(ratio, -1., 1.)
-    shaping = (travel - .45*stall - 6.*cross**2 - 1.8*(1.-heading)
+    if toy_corridor:
+        # Penalize rushing in the commanded direction, not corrective side
+        # steps. Measure translation over the interval used for progress.
+        advance_v = direction * ((xy-before)*f).sum(axis=-1) / gait.DT
+        excess = advance_v - xp.abs(reference) - .015
+        travel = travel - xp.where(approaching, .45*xp.clip(excess/.10, 0., 1.), 0.)
+    shaping = (travel - .45*stall - 6.*cost_cross**2 - 1.8*(1.-heading)
                - .35*(1.-xp.exp(-(lateral_error/.12)**2)))
     return motion, cross, heading, shaping

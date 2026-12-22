@@ -3,7 +3,7 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
-from .challenges import MAX_STAIR_LEVEL, STAIRS, TASKS as CHALLENGES
+from .challenges import MAX_STAIR_LEVEL, STAIRS, TASKS as CHALLENGES, TOY_PREP, toy_count
 
 CHALLENGE_PROMOTION = .65
 
@@ -26,13 +26,23 @@ class Curriculum:
     gentle_arrivals: int = 0
     last_arrival_rate: float | None = None
     last_gentle_rate: float | None = None
+    toy_warmup: bool = False
+    last_window_level: int | None = None
+
+    @property
+    def min_level(self):
+        return min(TOY_PREP) if self.toy_warmup else 0
 
     @property
     def max_level(self):
         return MAX_STAIR_LEVEL if self.challenge in STAIRS else len(DIFFICULTIES) - 1
 
     def __post_init__(self):
-        if not 0 <= self.level <= self.max_level or self.window < 1:
+        if self.challenge == "toys" and self.level in TOY_PREP:
+            self.toy_warmup = True
+        if self.toy_warmup and self.challenge != "toys":
+            raise ValueError("Toy preparation requires the toy curriculum")
+        if not self.min_level <= self.level <= self.max_level or self.window < 1:
             raise ValueError("Expected a valid starting level and positive episode window")
         if self.challenge is not None:
             if self.challenge not in CHALLENGES:
@@ -60,24 +70,26 @@ class Curriculum:
         if self.attempts < self.window:
             return
         # Count all simultaneous finishes before making a single decision.
+        self.last_window_level = self.level
         self.last_rate = self.wins / self.attempts
         change = int(self.last_rate >= .65) - int(self.last_rate < .20)
         if self.stable:
             up = CHALLENGE_PROMOTION if self.challenge else (.90 if self.level == 0 else .80)
             demotion_rate = self.last_rate
             if self.challenge == "toys":
-                # Use zero-contact wins for promotion. Retain arrival-based
-                # demotion to distinguish blocked trips from imperfect trips.
+                # Warmup-enabled runs can step back to fewer toys even when
+                # most robots finish dirty. Preserve legacy checkpoint behavior.
                 self.last_arrival_rate = self.arrivals / self.attempts
                 self.last_gentle_rate = self.gentle_arrivals / self.attempts
-                demotion_rate = self.last_arrival_rate
+                if not self.toy_warmup:
+                    demotion_rate = self.last_arrival_rate
                 self.arrivals = self.gentle_arrivals = 0
             direction = int(self.last_rate >= up) - int(demotion_rate < .20)
             self.streak = self.streak + direction if direction*self.streak > 0 else direction
             change = direction if abs(self.streak) >= 2 else 0
             if change:
                 self.streak = 0
-        target = max(0, min(self.max_level, self.level + change))
+        target = max(self.min_level, min(self.max_level, self.level + change))
         if target != self.level:
             self.generation += 1
             self.level = target
@@ -137,6 +149,8 @@ class EpisodeTracker:
         if self.course:
             c = self.course
             result.update(level=c.level, window_episodes=c.attempts, window_wins=c.wins)
+            if c.last_window_level is not None:
+                result["last_window_level"] = c.last_window_level
             if c.last_rate is not None:
                 result["last_window_rate"] = c.last_rate
             if c.challenge:
@@ -144,7 +158,8 @@ class EpisodeTracker:
             if c.challenge in STAIRS:
                 result["stair_height_cm"] = 2 + c.level
             if c.challenge == "toys":
-                result.update(window_arrivals=c.arrivals, window_gentle=c.gentle_arrivals)
+                result.update(toy_count=toy_count(c.level), window_size=c.window,
+                              window_arrivals=c.arrivals, window_gentle=c.gentle_arrivals)
                 if c.last_arrival_rate is not None:
                     result.update(last_window_arrival_rate=c.last_arrival_rate,
                                   last_window_gentle_rate=c.last_gentle_rate)

@@ -113,6 +113,38 @@ class _DepthFrames:
         return self.frames[:max(1, int(self.counts.max()))]
 
 
+class _ToyEpisodeTracker(EpisodeTracker):
+    """Attribute first contacts to completed trips, even across rollout boundaries."""
+
+    def __init__(self, count, config, course=None):
+        super().__init__(count, config, course)
+        self._first_phase = np.zeros(count, np.uint8)  # 0 clean, 1 outward/wait, 2 back
+        self._finished_phase = []
+
+    def record_contacts(self, batch):
+        # One host transfer per rollout. Match EpisodeTracker.finished ordering
+        # (tick, then environment index), including contacts on terminal ticks.
+        done, first, back = torch.stack((batch["done"].bool(), batch["toy_first_hit"].bool(),
+                                          batch["toy_back_events"] > 0)).cpu().numpy()
+        for end, hit, returning in zip(done, first, back):
+            self._first_phase[hit] = 1 + returning[hit]
+            self._finished_phase.extend(self._first_phase[end])
+            self._first_phase[end] = 0
+
+    def metrics(self):
+        entered = np.asarray([trip[2] for trip in self.finished], dtype=bool)
+        phase = np.asarray(self._finished_phase, dtype=np.uint8)
+        if len(entered) != len(phase):
+            raise RuntimeError("Toy contact and episode counters are out of sync")
+        result = super().metrics()
+        result.update(reversals=int(entered.sum()),
+                      toy_clean_reversals=int((entered & (phase != 1)).sum()),
+                      toy_ended_first_out_wait=int((phase == 1).sum()),
+                      toy_ended_first_back=int((phase == 2).sum()))
+        self._finished_phase.clear()
+        return result
+
+
 @dataclass
 class Stream:
     envs: VectorEnv
@@ -150,8 +182,9 @@ class Stream:
             raise ValueError(f"Unknown physics engine: {engine}")
         try:
             obs = envs.reset() if engine != "mujoco" else _device_obs(envs.reset(), state.device)
+            tracker = _ToyEpisodeTracker if env_cfg.get("terrain") == "toys" else EpisodeTracker
             return cls(envs, obs, state, obs["pose"], list(range(count)),
-                       EpisodeTracker(count, env_cfg, course), engine)
+                       tracker(count, env_cfg, course), engine)
         except BaseException:
             envs.close()
             raise
@@ -256,6 +289,8 @@ def collect(model, stream, steps, *, compact=False):
         batch[key] = (torch.stack(values) if isinstance(first, torch.Tensor)
                       else torch.from_numpy(np.asarray(values)).to(device, non_blocking=True))
     del data, values, first
+    if isinstance(stream.tracker, _ToyEpisodeTracker):
+        stream.tracker.record_contacts(batch)
     if compact:
         batch["depth_frames"] = camera.result()
     if model.fmn_toys:

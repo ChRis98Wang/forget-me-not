@@ -255,7 +255,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--approach-m", type=float, help="Extra runway before the course in metres")
     parser.add_argument("--difficulty", type=float,
-                        help="Override difficulty, stairs/bridge 0..1.8 (2..20 cm), stones/toys 0..1")
+                        help="Override difficulty, stairs/bridge 0..1.8 (2..20 cm), stones/toys 0..1, toy prep -0.3, -0.2, -0.1")
     parser.add_argument("--speed", type=float,
                         help="Direct velocity checkpoints only. Test straight +V/0/-V at 0.10..0.50 m/s")
     parser.add_argument("--wait-s", type=float, help="default: checkpoint setting or 1 s")
@@ -315,6 +315,8 @@ def main(argv=None):
         config.pop("vision_steps", None)
     if args.terrain is not None:
         config["terrain"] = args.terrain
+        if args.terrain != "toys" and config["difficulty"] < 0:
+            config["difficulty"] = 0.
     if config.get("stair_velocity"):
         if config["terrain"] not in challenges.TASKS:
             parser.error("Direct velocity policies require bridge, toys or legacy stairs")

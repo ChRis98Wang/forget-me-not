@@ -23,9 +23,10 @@ TOY_MEANS = ("toy_near_cost", "toy_lookahead_cost", "toy_contact_cost", "toy_cle
              "toy_map_loss", "toy_map_precision", "toy_map_recall", "toy_map_positive_rate",
              "toy_occ_front_precision", "toy_occ_front_recall", "toy_occ_near_precision",
              "toy_occ_near_recall", "toy_occ_loss")
-LATEST = ("level", "promotion_threshold", "promotion_streak", "last_window_rate",
-          "window_episodes", "window_wins", "stair_height_cm", "total_samples",
-          "peak_cuda_mib", "device_used_mib", "vision_ramp")
+COURSE = ("level", "promotion_threshold", "promotion_streak", "last_window_rate",
+          "last_window_level", "window_episodes", "window_wins", "stair_height_cm",
+          "toy_count", "window_size")
+LATEST = ("total_samples", "peak_cuda_mib", "device_used_mib", "vision_ramp")
 SETUP_CHOICES = {"engine": ("mujoco", "mjx-warp", "isaaclab"), "lab_tof": ("v25", "enhanced"),
                  "profile": ("paper", "small"),
                  "dr_preset": ("off", "deploy", "wbc"), "vision_dr": ("off", "deploy", "strong", "v25")}
@@ -85,6 +86,28 @@ def _levels(rows):
                 level_samples=len(levels))
 
 
+def _toy_trips(rows):
+    """Only compare complete, matching cohorts. Do not infer from contact events."""
+    keys = ("reversals", "toy_clean_reversals", "toy_ended_first_out_wait", "toy_ended_first_back")
+    if not any("episodes" in r and all(k in r for k in keys) for r in rows):
+        return {}
+    # An old or partially flushed row must not inflate the conditional success rate.
+    finished = [r for r in rows if r.get("episodes")]
+    for row in finished:
+        wins = _event(row, "successes", "success_rate")
+        if not wins or not all(_event(row, key) for key in keys):
+            return {}
+        if not wins[0] <= row["toy_clean_reversals"] <= row["reversals"]:
+            return {}
+    result = {key: int(sum(r[key] for r in finished)) for key in keys}
+    wins, episodes = _pair(finished)
+    clean = result["toy_clean_reversals"]
+    result.update(toy_clean_entry_rate=ratio(clean, episodes),
+                  toy_clean_share=ratio(clean, result["reversals"]),
+                  toy_clean_return_rate=ratio(wins, clean))
+    return result
+
+
 def _window(rows, previous):
     wins, n = _pair(rows)
     old_wins, old_n = _pair(previous)
@@ -95,6 +118,7 @@ def _window(rows, previous):
                  previous_episodes=old_n, previous_successes=old_wins,
                  previous_reward=_mean(previous, "reward"))
     stats.update(_levels(rows))
+    stats.update(_toy_trips(rows))
     stats.update({"previous_" + k: v for k, v in _levels(previous).items()})
     for count, name in FAILURE_RATES:
         stats[name] = ratio(*_pair(rows, count, None))
@@ -181,19 +205,43 @@ def _setup(config):
     env = config.get("env") or {}
     result = {}
     for key in (*SETUP_CHOICES, "steps", "epochs", "minibatches", "seed", "target_kl",
-                "speed", "lr", "adaptive_speed", "fmn_toys"):
+                "speed", "lr", "adaptive_speed", "fmn_toys", "toy_corridor"):
         value = config.get(key)
         if value is None:
             value = env.get(key)
         if key in SETUP_CHOICES:
             valid = value in SETUP_CHOICES[key]
-        elif key in ("adaptive_speed", "fmn_toys"):
+        elif key in ("adaptive_speed", "fmn_toys", "toy_corridor"):
             valid = isinstance(value, bool)
         else:
             valid = type(value) in (int, float) and isfinite(value)
         if valid:
             result[key] = value
     return result
+
+
+def _course_snapshot(rows, steps, size):
+    """Never combine a new level with the previous window's counts or target."""
+    latest = {}
+    for step in reversed(steps[-10:]):
+        row = rows[step]
+        if ("window_episodes" in row) != ("window_wins" in row):
+            continue  # TensorBoard is partway through writing the counters
+        if "level" in row:
+            latest = {key: row.get(key) for key in COURSE}
+            latest["course_step"] = step
+            break
+    size = latest.get("window_size") or size
+    n, wins, threshold = (latest.get(k) for k in ("window_episodes", "window_wins", "promotion_threshold"))
+    if (all(number(x) and int(x) == x for x in (size, n, wins)) and 0 <= wins <= n < size
+            and number(threshold) and 0 < threshold <= 1):
+        # TensorBoard scalars may represent 0.8 as 0.8000000119. Simultaneous
+        # completions can increase both the final denominator and wins needed.
+        target = ceil(round(threshold, 7) * size - 1.e-9)
+        needed, remaining = max(0, target - wins), size - n
+        latest.update(window_target_wins=target, window_needed_wins=needed,
+                      window_remaining=remaining, window_possible=needed <= remaining)
+    return latest, size
 
 
 def summarize(rows, config, fallback_target=None):
@@ -218,10 +266,8 @@ def summarize(rows, config, fallback_target=None):
     # A write can end between two tags. Keep counters and level from one tick.
     recent = [rows[k] for k in reversed(steps[-10:])]
     latest = {key: next((r[key] for r in recent if key in r), None) for key in LATEST}
-    current = next((r for r in recent if "window_wins" in r and "window_episodes" in r), None)
-    if current:
-        for key in ("window_wins", "window_episodes", "level", "promotion_streak", "stair_height_cm"):
-            latest[key] = current.get(key)
+    snapshot, size = _course_snapshot(rows, steps, course.get("window") or config.get("window"))
+    latest.update(snapshot)
     target = target if number(target) and target > 0 else fallback_target
     times = [r["collect_s"] + r["update_s"] for r in (rows[k] for k in steps[-50:])
              if r.get("collect_s", 0) > 0 and r.get("update_s", 0) > 0]
@@ -232,10 +278,11 @@ def summarize(rows, config, fallback_target=None):
     cutoff = {k: row[k] for k in ("episodes", "reward", "timeouts", "falls", "outside",
                                   "level", "toy_events", "approx_kl", "toy_first_back_hits",
                                   "toy_first_out_wait_hits", *TOY_MEANS) if k in row}
+    cutoff.update(_toy_trips([row]))
     event = _event(row, "successes", "success_rate")
     if event:
         cutoff.update(successes=event[0], success_rate=ratio(*event))
     return dict(step=step, target=target, terrain=terrain, mode=mode, windows=windows, setup=setup,
                 latest=latest, cutoff=cutoff, history=_curves(steps, rows), seconds_per_step=fmean(times) if times else None,
-                course_size=course.get("window") or config.get("window"),
+                course_size=size,
                 num_envs=config.get("num_envs"), profile=setup.get("profile"), speed=setup.get("speed"))

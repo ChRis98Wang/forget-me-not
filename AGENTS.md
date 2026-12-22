@@ -2,7 +2,7 @@
 
 ## 玩具往返 FMN
 
-当前分支为 `t1-toy-fmn`。新任务按 [TOY_FMN.md](TOY_FMN.md) 执行，入口 `./t1.sh toys-fmn`，五维 TGI 航点，512 步整段重放。先确认已分配设备和进程占用。保留运行中的基线，独立检出和输出。首次从零用 `--fresh`，从旧五点策略迁移用 `--init-from`，仅对新版记录使用 `--resume`。核对 `fmn_toys=true`、`critic_memory_tag=true_step`、每轮样本量与峰值显存。以下旧分卡表只供定位历史实验。
+当前分支为 `t1-toy-fmn`。新任务按 [TOY_FMN.md](TOY_FMN.md) 执行，入口 `./t1.sh toys-fmn`，五维 TGI 航点，512 步整段重放。先确认已分配设备和进程占用。保留运行中的基线，独立检出和输出。首次从零用 `--fresh`，从旧五点策略迁移用 `--init-from`，仅对新版记录使用 `--resume`。新开训练时核对 `fmn_toys=true`、`critic_memory_tag=true_step`、`toy_objective=footprint_v2`，默认 L-3 热身和首轮 `toy_count=1`。保留每轮样本量与峰值显存。L0 仍是 4 个玩具，请对齐等级做效果对比。旧 FMN 直接续训保留原奖励和课程，切换 v2 需用 `--init-from` 和新目录。监控器从本分支启动，比较同样本量的无碰进入回程率、无碰进入后的成功率、摔倒和出界。以下旧分卡表只供定位历史实验。
 
 ## Isaac Lab 独立训练
 

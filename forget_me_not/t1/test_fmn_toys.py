@@ -38,7 +38,10 @@ class FMNToysTest(unittest.TestCase):
         self.assertEqual((args.profile, args.num_envs, args.steps, args.epochs,
                           args.minibatches, args.batch_envs, args.replay), ("paper", 1024, 512, 4, 8, 8, "packed"))
         self.assertEqual((env["command_mode"], env["terrain"], env["camera"], env["vision_dr"],
-                          env["dr_preset"], course.level), ("waypoint", "toys", "tof_v25", "v25", "deploy", 0))
+                          env["dr_preset"], course.level), ("waypoint", "toys", "tof_v25", "v25", "deploy", -3))
+        self.assertEqual(env["difficulty"], -.3)
+        self.assertTrue(course.toy_warmup)
+        self.assertEqual(launch("--start-level", "0")[2].min_level, 0)
         for extra in (["--command-mode", "velocity"], ["--challenge", "bridge"],
                       ["--direct-velocity"], ["--replay", "serial"], ["--resume", "old.pt"]):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
@@ -151,6 +154,10 @@ class FMNToysTest(unittest.TestCase):
                 c = torch.load(saved, weights_only=True)
                 self.assertTrue(c["training"]["fmn_toys"])
                 self.assertEqual(c["training"]["steps"], 12)
+                self.assertEqual(c["training"]["toy_objective"], "footprint_v2")
+                self.assertEqual(c["curriculum"]["level"], -3)
+                self.assertTrue(c["curriculum"]["toy_warmup"])
+                self.assertEqual(c["env"]["difficulty"], -.3)
                 self.assertEqual(c["iteration"], it)
                 self.assertEqual(c["total_samples"], it * 24)
                 self.assertTrue(json.loads((path/"new"/f"config_{it-1}.json").read_text())["fmn_toys"])

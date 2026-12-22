@@ -78,7 +78,8 @@ class T1Env:
     def __init__(self, terrain="flat", seed=0, wait_s=1.0, frequency=1.65, duty=0.60, speed=0.2,
                  difficulty=1.0, approach_m=.30, camera=None, mount=None, pitch_deg=None, stable=False,
                  dr_preset="off", vision_dr="off", command_mode="velocity", vision_steps=0,
-                 stair_velocity=False, fixed_speed=False, adaptive_speed=False, forward_cap=.40, reverse_cap=.30):
+                 stair_velocity=False, fixed_speed=False, adaptive_speed=False, forward_cap=.40, reverse_cap=.30,
+                 toy_corridor=False):
         if command_mode not in ("velocity", "waypoint"):
             raise ValueError("Expected velocity or waypoint command_mode")
         if stair_velocity and (terrain not in challenges.TASKS or command_mode != "velocity"):
@@ -93,6 +94,7 @@ class T1Env:
         if not (.10 <= forward_cap <= .50 and .10 <= reverse_cap <= .50):
             raise ValueError("Direct velocity caps must be in [0.10, 0.50] m/s")
         self.adaptive_speed = adaptive_speed and not fixed_speed
+        self.toy_corridor = toy_corridor and terrain == "toys" and command_mode == "waypoint"
         self.forward_cap, self.reverse_cap = forward_cap, reverse_cap
         self.stair_velocity, self.fixed_speed = stair_velocity, fixed_speed
         self.speed_rng = stair_speed.generator(seed) if stair_velocity else None
@@ -107,7 +109,9 @@ class T1Env:
         if not 0.5 <= frequency <= 4 or not 0.5 <= duty < 0.85:
             raise ValueError("Expected frequency [0.5,4] Hz and duty [0.5,0.85)")
         max_difficulty = challenges.MAX_STAIR_DIFFICULTY if terrain in challenges.STAIRS else 1.
-        if not 0. <= difficulty <= max_difficulty:
+        if terrain == "toys":
+            challenges.toy_level(difficulty)
+        elif not 0. <= difficulty <= max_difficulty:
             raise ValueError(f"Expected {terrain} difficulty in [0,{max_difficulty:g}]")
         if not 0. <= approach_m <= .6:
             raise ValueError("Expected approach_m in [0,0.6]")
@@ -421,7 +425,7 @@ class T1Env:
         if wp:
             motion, cross, heading, shaping = waypoint.tracking(
                 np, self.path, index, stage, before, d.qpos[:2], R, d.qvel, self._cruise,
-                challenge=bool(self.challenge))
+                challenge=bool(self.challenge), toy_corridor=self.toy_corridor)
         elif self.stair_velocity:
             cross, heading = y, R[0, 0]
             motion, shaping, tracking = stair_speed.tracking(
@@ -455,7 +459,8 @@ class T1Env:
         if self._toys:
             adjustment, terms = challenges.toy_reward(
                 np, soles, self.boxes, self.tick_events, self.tick_peak, first_hit, R[:2, 0],
-                stage, self.toy_count, arrived, route_metrics.get("gate_reward", 0.))
+                stage, self.toy_count, arrived, route_metrics.get("gate_reward", 0.),
+                toy_corridor=self.toy_corridor)
             reward += adjustment
             route_metrics.update(terms)
             success = arrived and self.toy_count == 0

@@ -6,7 +6,10 @@ MAX_STAIR_LEVEL = 18
 MAX_STAIR_DIFFICULTY = MAX_STAIR_LEVEL / 10.
 TASKS = (*STAIRS, "toys")
 COUNTS = (4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 96)
+# Preserve the original level numbers, including the 4-toy evaluation at L0.
+TOY_PREP = {-3: 1, -2: 2, -1: 3}
 TOY_OBJECTIVE = "footprint_v1"
+TOY_CORRIDOR_OBJECTIVE = "footprint_v2"
 TOY_REWARD_KEYS = ("toy_near_cost", "toy_lookahead_cost", "toy_contact_cost", "toy_clean_gate")
 TOY_KEYS = ("toy_events", "toy_back_events", "toy_peak_n", "arrived", "gentle", "toy_first_hit",
             *TOY_REWARD_KEYS)
@@ -46,6 +49,23 @@ def turn_distance(name, approach):
     return entrance(approach) + {"stairs": 1.80, "bridge": 3.70, "toys": 3.25}[name]
 
 
+def toy_count(level):
+    if level in TOY_PREP:
+        return TOY_PREP[level]
+    if not 0 <= level < len(COUNTS):
+        raise ValueError(f"Unknown toy level {level}")
+    return COUNTS[level]
+
+
+def toy_level(difficulty):
+    if not np.isfinite(difficulty) or difficulty > 1.:
+        raise ValueError("Expected toy difficulty in [0,1] or a preparation level")
+    level = int(round(difficulty*10))
+    if difficulty < 0 and (level not in TOY_PREP or abs(difficulty*10 - level) > 1.e-6):
+        raise ValueError("Toy preparation difficulties are -0.3, -0.2 and -0.1")
+    return level
+
+
 def layout(name, rng, difficulty, approach):
     start = entrance(approach)
     if name in STAIRS:
@@ -70,7 +90,7 @@ def layout(name, rng, difficulty, approach):
 
     # Same stratified 16x8 field and cuboid ranges as the toy task. Fixed
     # topology for Warp. Inactive entries have negative tops and live below ground.
-    n = COUNTS[int(round(difficulty*10))]
+    n = toy_count(toy_level(difficulty))
     cells = rng.permutation(128)[:COUNTS[-1]]
     nx, ny = cells // 8, cells % 8
     jitter = rng.uniform(-1., 1., (5, len(cells)))
@@ -88,7 +108,8 @@ def contact_events(xp, cooldown, forces, substeps):
     return xp.where(active, substeps, xp.maximum(0, cooldown-1)), events
 
 
-def toy_cost(xp, soles, boxes, events, peak, first_hit=False, *, heading=None, direction=None):
+def toy_cost(xp, soles, boxes, events, peak, first_hit=False, *, heading=None, direction=None,
+             toy_corridor=False):
     """Training-only per-world costs for the four low soles and actual impacts.
 
     Positions and axis-aligned toy half-sizes are in world metres. The projected
@@ -124,10 +145,11 @@ def toy_cost(xp, soles, boxes, events, peak, first_hit=False, *, heading=None, d
     near_cost = .75 * near.sum(axis=-1)
     preview_cost = 0. * near_cost
     if heading is not None and direction is not None:
-        # Extend the footprint 12 cm in the travel direction. The lateral
-        # taper makes a foot shift useful before it clears the edge entirely.
+        # Extend each sole in the travel direction, fading from the same
+        # 6 cm full-warning point. Keep the peak and dense-field cap fixed.
         ahead = xp.asarray(direction)[..., None, None] * along
-        reach = xp.clip(ahead/length, 0., 1.) * xp.clip((length+.12-ahead)/.06, 0., 1.)
+        preview_m = .24 if toy_corridor else .12
+        reach = xp.clip(ahead/length, 0., 1.) * xp.clip((length+preview_m-ahead)/(preview_m-.06), 0., 1.)
         lateral = xp.clip(1. - (across/(width+.045))**2, 0., 1.)
         warning = reach * lateral * xp.clip(1. - dz/.012, 0., 1.)
         preview = 1. - xp.min(xp.where(top > 0., 1. - warning, 1.), axis=-1)
@@ -142,7 +164,8 @@ def toy_cost(xp, soles, boxes, events, peak, first_hit=False, *, heading=None, d
                 toy_contact_cost=4.*events + 15.*first_hit + sustained)
 
 
-def toy_reward(xp, soles, boxes, events, peak, first_hit, heading, stage, total, arrived, gate):
+def toy_reward(xp, soles, boxes, events, peak, first_hit, heading, stage, total, arrived, gate, *,
+               toy_corridor=False):
     """Additional reward relative to the shared locomotion and route terms.
 
     The base finish credit compensates for ending a long positive-reward
@@ -150,7 +173,7 @@ def toy_reward(xp, soles, boxes, events, peak, first_hit, heading, stage, total,
     Pay the clean-route premium only on one-shot gates and on completion.
     """
     costs = toy_cost(xp, soles, boxes, events, peak, first_hit,
-                     heading=heading, direction=1-stage)
+                     heading=heading, direction=1-stage, toy_corridor=toy_corridor)
     clean = total == 0
     premium = xp.where(clean, .75*xp.maximum(gate, 0.), 0.)
     finish = 64.*arrived*clean

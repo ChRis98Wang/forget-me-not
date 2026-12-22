@@ -12,7 +12,7 @@ import time
 import torch
 
 from . import depth, domain, vision_dr
-from .challenges import MAX_STAIR_DIFFICULTY, MAX_STAIR_LEVEL, TOY_OBJECTIVE
+from .challenges import MAX_STAIR_DIFFICULTY, MAX_STAIR_LEVEL, TOY_CORRIDOR_OBJECTIVE, TOY_OBJECTIVE, TOY_PREP
 from .curriculum import Curriculum
 from .doctor import resolve_device
 from .env import T1Env
@@ -50,6 +50,8 @@ def parser(server):
     p.add_argument("--profile", choices=["small", "paper"])
     p.add_argument("--fmn-toys", action="store_true",
                    help="Toy waypoint training with a single FMN actor, supervised readout and independent memory critic")
+    p.add_argument("--toy-corridor", action=argparse.BooleanOptionalAction, default=None,
+                   help="Allow bounded lateral motion and earlier sole preview on toy waypoints (default for new FMN runs)")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--command-mode", choices=("velocity", "waypoint"),
                       help="Policy input. Inherits the checkpoint mode, otherwise velocity")
@@ -80,10 +82,10 @@ def parser(server):
     course.add_argument("--challenge", type=training_terrain, choices=TRAIN_CHALLENGES, help="Stable curriculum on one terrain")
     course.add_argument("--terrain", type=training_terrain, choices=("flat", "stones", *TRAIN_CHALLENGES), help="Fixed terrain, disables curriculum")
     p.add_argument("--difficulty", type=float,
-                   help=f"Fixed terrain difficulty 0..{MAX_STAIR_DIFFICULTY} for bridge, 0..1 otherwise")
+                   help=f"Fixed terrain difficulty 0..{MAX_STAIR_DIFFICULTY} for bridge, 0..1 otherwise. Toys also support -0.3, -0.2, -0.1")
     p.add_argument("--curriculum", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--start-level", type=int,
-                   help=f"Initial curriculum level 0..{MAX_STAIR_LEVEL} for bridge, 0..10 otherwise")
+                   help=f"Initial curriculum level 0..{MAX_STAIR_LEVEL} for bridge, -3..10 for toys, 0..10 otherwise")
     p.add_argument("--window", type=int, help="Minimum completed episodes per curriculum decision")
     p.add_argument("--approach-m", type=float, help="Extra runway before stones")
     p.add_argument("--wait-s", type=float)
@@ -270,6 +272,8 @@ def configure(args, ckpt, server):
         env.pop("stair_velocity", None)
         env.pop("adaptive_speed", None)
         env.pop("precision_level", None)
+        if env["difficulty"] < 0 and args.terrain and args.terrain != "toys":
+            env["difficulty"] = 0.
     if args.stair_velocity:
         env["stair_velocity"] = True
     for key, default in (("forward_cap", .40), ("reverse_cap", .30)):
@@ -321,7 +325,9 @@ def configure(args, ckpt, server):
             if args.window is not None and args.window != course.window:
                 raise ValueError("Use a new run to change the saved episode window")
         else:
-            course = Curriculum(level=args.start_level if args.start_level is not None else 0,
+            # Negative levels preserve all historical L0..L10 comparisons.
+            first = min(TOY_PREP) if args.fmn_toys else 0
+            course = Curriculum(level=args.start_level if args.start_level is not None else first,
                                 window=args.window if args.window is not None else (2048 if args.stable else 64),
                                 stable=args.stable, challenge=args.challenge)
         course.apply(env)
@@ -339,6 +345,17 @@ def configure(args, ckpt, server):
         raise ValueError("--adaptive-speed requires direct velocity or waypoint commands on bridge or toys")
     else:
         env.pop("adaptive_speed", None)
+    previous_corridor = saved_env.get("toy_corridor", False)
+    if args.toy_corridor is None:
+        args.toy_corridor = previous_corridor if args.resume else args.fmn_toys
+    elif args.resume and args.toy_corridor != previous_corridor:
+        raise ValueError("Use --init-from and a new --out to change --toy-corridor")
+    if args.toy_corridor:
+        if env["terrain"] != "toys" or args.command_mode != "waypoint":
+            raise ValueError("--toy-corridor requires toy waypoints")
+        env["toy_corridor"] = True
+    else:
+        env.pop("toy_corridor", None)
     T1Env(**env)  # Validate before spawning workers.
     return start, end, env, course
 
@@ -417,8 +434,9 @@ def run(args, server=False):
         raise ValueError(f"Missing checkpoint {source}")
     ckpt = torch.load(source, weights_only=True, map_location="cpu") if source else {}
     start, end, env, course = configure(args, ckpt, server)
+    toy_objective = TOY_CORRIDOR_OBJECTIVE if args.toy_corridor else TOY_OBJECTIVE
     if (args.resume and env["terrain"] == "toys"
-            and ckpt.get("training", {}).get("toy_objective") != TOY_OBJECTIVE):
+            and ckpt.get("training", {}).get("toy_objective") != toy_objective):
         raise ValueError(f"Toy reward and map targets changed. Use --init-from {source} with a new --out directory")
     if start >= end:
         print(f"Already at update {start}, target {end}. Use --until or --iterations to extend.")
@@ -465,7 +483,7 @@ def run(args, server=False):
                runtime=launch_metadata(args.device, torch.cuda),
                course=course.state() if course else None)
     if env["terrain"] == "toys":
-        cfg["toy_objective"] = training["toy_objective"] = TOY_OBJECTIVE
+        cfg["toy_objective"] = training["toy_objective"] = toy_objective
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)
     (args.out / f"config_{start}.json").write_text(json.dumps(cfg, default=str, indent=2) + "\n")
     with ExitStack() as stack:
