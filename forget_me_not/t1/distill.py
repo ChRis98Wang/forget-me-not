@@ -15,10 +15,11 @@ import time
 
 TASK = "toys-distill"
 DEFAULT_AUX = dict(terrain_weight=.02, risk_weight=.05)
+VISION_SEED_MODES = ("legacy", "layout")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(task=(TASK,), curriculum=("fixed", "progressive"),
                  course_decision=("collect", "hold", "pass", "promote", "complete"),
-                 profile=("small", "paper"), vision_dr=("off", "v25"))
+                 profile=("small", "paper"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES)
 
 
 def options(argv=None):
@@ -43,6 +44,8 @@ def options(argv=None):
     parser.add_argument("--out", type=Path)
     parser.add_argument("--profile", choices=("small", "paper"), default="paper")
     parser.add_argument("--vision-dr", choices=("v25", "off"), default="v25")
+    parser.add_argument("--vision-seed-mode", choices=VISION_SEED_MODES,
+                        help="ToF seeds per layout (new runs) or legacy shifted lanes. Student eval defaults to the checkpoint.")
     parser.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
     parser.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--seed", type=int)
@@ -72,6 +75,8 @@ def options(argv=None):
             parser.error("--select-teacher requires multiple --teacher files, >=2 layouts and no --toys")
         args.eval_teacher = True
     args.eval = args.eval_teacher or args.eval_student is not None
+    if args.eval_teacher and args.vision_seed_mode is not None:
+        parser.error("--vision-seed-mode only applies to students")
     args.expected_sha = None
     if args.teacher_selection:
         if args.teacher or args.eval:
@@ -289,6 +294,17 @@ def probability(args, iteration):
     return max(0., 1. - max(iteration - args.teacher_only_iters, 0) / args.anneal_iters)
 
 
+def _vision_seed_mode(args, saved):
+    # Unmarked checkpoints predate the per-layout streams. Allow an explicit
+    # override for matched evaluation, never partway through a training run.
+    original = saved.get("vision_seed_mode", "legacy")
+    if original not in VISION_SEED_MODES:
+        raise ValueError("Unknown saved ToF seed mode")
+    if args.resume and args.vision_seed_mode not in (None, original):
+        raise ValueError("Cannot change the ToF seed mode on resume")
+    return args.vision_seed_mode or (original if args.resume or args.eval_student else "layout")
+
+
 def _model_limits(model, legs):
     import torch
     if not torch.equal(model.lo, legs.lo) or not torch.equal(model.hi, legs.hi):
@@ -322,6 +338,7 @@ def evaluate(args):
     from .distill_rollout import Stream, report
 
     results = []
+    vision_seed_mode = None
     for path in args.teacher or [args.eval_student]:
         model, teacher = None, None
         if args.eval_teacher:
@@ -330,6 +347,7 @@ def evaluate(args):
             iteration, sha = teacher.iteration, teacher.sha256
         else:
             model, ck = read_student(path)
+            vision_seed_mode = _vision_seed_mode(args, ck["config"])
             iteration, sha = ck["iteration"], ck["sha256"]
             model.to(args.device).eval()
         rows, total = [], None
@@ -341,7 +359,8 @@ def evaluate(args):
                 env.begin_rollout(i + 1)
                 if model is not None:
                     _model_limits(model, env.legs)
-                totals = Stream(env, teacher, model, seed, args.vision_dr).evaluate().cpu()
+                totals = Stream(env, teacher, model, seed, args.vision_dr,
+                                vision_seed_mode=vision_seed_mode).evaluate().cpu()
                 _verify_graph(env, args.lab_graph)
                 total = totals if total is None else total + totals
                 row = dict(seed=seed, **report(totals), **env.fault_stats())
@@ -361,6 +380,8 @@ def evaluate(args):
     summary = dict(task=TASK, mode="teacher" if args.eval_teacher else "student",
                    toys=args.toys, num_envs=args.num_envs, dr="deploy", vision_dr=args.vision_dr,
                    results=results)
+    if not args.eval_teacher:
+        summary["vision_seed_mode"] = vision_seed_mode
     tmp = args.out / "evaluation.json.tmp"
     tmp.write_text(json.dumps(summary, indent=2, allow_nan=False))
     tmp.replace(args.out / "evaluation.json")
@@ -460,6 +481,7 @@ def train(args, root):
 
     model, ck = read_student(args.resume) if args.resume else (None, {})
     saved = ck.get("config", {})
+    vision_seed_mode = _vision_seed_mode(args, saved)
     auxiliary = _aux_config(args, saved)
     imitation = _imitation_config(args, saved)
     teacher = _training_teacher(args)
@@ -468,6 +490,8 @@ def train(args, root):
                                             "lr", "teacher_only_iters", "anneal_iters", "vision_dr")}
     config.update(auxiliary, **imitation, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
                   teacher_iteration=teacher.iteration, robot_sha256=digest(root / "assets/t1.xml"))
+    if not args.resume or "vision_seed_mode" in saved:
+        config["vision_seed_mode"] = vision_seed_mode
     optimizer = heads = writer = env = stream = None
     start = 0
     if not args.resume or "teacher_toys" in saved:
@@ -525,7 +549,7 @@ def train(args, root):
                     optimizer, heads = _training_modules(model, args, teacher)
                 _model_limits(model, env.legs)
                 stream = Stream(env, teacher, model, seed, args.vision_dr,
-                                demo_fraction=args.demo_fraction)
+                                demo_fraction=args.demo_fraction, vision_seed_mode=vision_seed_mode)
 
             env.begin_rollout(iteration)
             beta = probability(args, iteration)
@@ -561,7 +585,8 @@ def train(args, root):
                           teacher_iteration=teacher.iteration, teacher_only_iters=args.teacher_only_iters,
                           anneal_iters=args.anneal_iters, teacher_demo_lanes=stream.demo_count,
                           demo_fraction=args.demo_fraction, swing_weight=args.swing_weight, teacher_only=demos,
-                          profile=args.profile, vision_dr=args.vision_dr, dr_profile="deploy",
+                          profile=args.profile, vision_dr=args.vision_dr, vision_seed_mode=vision_seed_mode,
+                          dr_profile="deploy",
                           terrain_weight=args.terrain_weight, risk_weight=args.risk_weight,
                           num_envs=args.num_envs, rollout=args.steps, elapsed_s=round(t2 - t0, 5),
                           student_only=scores, teacher_fraction=fraction,

@@ -56,7 +56,7 @@ def _vision_dr(camera, control_steps):
 class Stream:
     """Keep memories and control authority across truncations, never across episodes."""
 
-    def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0.):
+    def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout"):
         self.env, self.teacher, self.model = env, teacher, model
         n = env.num_envs
         self.reset = torch.ones(n, device=env.device, dtype=torch.bool)
@@ -73,7 +73,13 @@ class Stream:
         if model is not None:
             self.state = model.initial(n)
             self.previous_q = model.home.expand(n, 12)
-            self.camera = ToyCamera(env.legs.task.toys, n, env.device, seed, vision_dr=vision_dr)
+            # Episodes adds the lane index to its seed. Reserve 32 low bits
+            # for lanes, so consecutive layouts cannot reuse a shifted batch.
+            # Leave the map, physical DR and takeover generators unchanged.
+            if vision_seed_mode not in ("layout", "legacy"):
+                raise ValueError("Unknown ToF seed mode")
+            camera_seed = (int(seed) << 32) if vision_seed_mode == "layout" else seed
+            self.camera = ToyCamera(env.legs.task.toys, n, env.device, camera_seed, vision_dr=vision_dr)
 
     def _student(self, legs, measured, control_steps):
         _, rotation, _, omega, q, qd = measured
