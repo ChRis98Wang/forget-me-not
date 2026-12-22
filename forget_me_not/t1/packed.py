@@ -55,34 +55,41 @@ def odometer_steps(a, p, init_odo, done, cuts=None):
     return started * (0.5 * torch.stack((x + mx, y - my, z - mz), dim=-1))
 
 
-def integrated_steps(step, done):
-    """Exclusive reset at done, matching a running SE(2) sum inclusive of this tick."""
-    t = torch.arange(len(done), device=done.device)[:, None]
+def _reset_origin(done, t):
     # For tick i subtract the prefix ending at the most recent done strictly before i.
     stop = torch.where(done, t + 1, 0).cummax(0).values
-    origin = torch.cat((torch.zeros_like(stop[:1]), stop[:-1]))
+    return torch.cat((torch.zeros_like(stop[:1]), stop[:-1]))
 
+
+def integrated_steps(step, done):
+    """Exclusive reset at done, matching a running SE(2) sum inclusive of this tick."""
+    times = torch.arange(len(done), device=done.device)[:, None]
+    return _integrate(step, _reset_origin(done, times))
+
+
+def _integrate(step, origin):
     def segmented_sum(x):
         prefix = x.cumsum(0)
+        if origin is None:
+            return prefix
         baseline = torch.cat((torch.zeros_like(prefix[:1]), prefix))
         return prefix - baseline.gather(0, origin)
 
     dx, dy, yaw = step.unbind(-1)
     heading = segmented_sum(yaw)
-    c, s = (heading - yaw).cos(), (heading - yaw).sin()
+    prior = heading - yaw
+    c, s = prior.cos(), prior.sin()
     return torch.stack((segmented_sum(c*dx - s*dy), segmented_sum(s*dx + c*dy), heading), -1)
 
 
-def _metadata(a, mem, flags, frame_t, valid, episode, choices, motion):
+def _metadata(a, mem, flags, schedule, choices, motion):
     """All camera queries see exactly the keys retained before their own update."""
+    frame_t, valid, rows = schedule.frame_t, schedule.valid, schedule.rows
     count, frames = frame_t.shape
     size, long = a.memory_length, a.long_term_length
     dev = mem.device
     j = torch.arange(frames, device=dev)[None, :]
     keys = torch.arange(size + frames, device=dev)
-    rows = torch.arange(count, device=dev)[:, None]
-    ep = episode[frame_t, rows]
-    key_ep = torch.cat((ep.new_zeros((count, size)), ep), 1)
     key_ok = torch.cat((flags > .5, valid), 1)
     # Query j sees the preceding 40 plus itself. Its selection can replace
     # a long-term slot with key long+j, but only *after* this query.
@@ -92,7 +99,11 @@ def _metadata(a, mem, flags, frame_t, valid, episode, choices, motion):
     writes = torch.where(replace, long + j[..., None], -1)
     slots = torch.cat((initial, writes[:, :-1]), 1).cummax(1).values
     visible = recent.expand(count, -1, -1).scatter(2, slots, True)
-    visible = visible & (ep[..., None] == key_ep[:, None]) & key_ok[:, None]
+    if schedule.frame_ep is not None:
+        ep = schedule.frame_ep
+        key_ep = torch.cat((ep.new_zeros((count, size)), ep), 1)
+        visible = visible & (ep[..., None] == key_ep[:, None])
+    visible = visible & key_ok[:, None]
 
     # All keys left over from previous episodes are masked. A shared clock
     # offset per new episode cancels in pairwise ages, including after reset.
@@ -110,7 +121,7 @@ def _metadata(a, mem, flags, frame_t, valid, episode, choices, motion):
     return age, visible, poses
 
 
-def packed_replay(model, initial, batch, frames=None, cuts=None):
+def packed_replay(model, initial, batch, frames=None, cuts=None, *, schedule=None):
     """Jointly evaluate all new tokens, holding the readout between arrivals."""
     a = model.actor
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
@@ -123,18 +134,22 @@ def packed_replay(model, initial, batch, frames=None, cuts=None):
     p = batch["proprio"] * model.scale
     increment = odometer_steps(a, p, odo, done, cuts)
 
-    frame_t, valid, episode, hold = _frame_schedule(batch, frames)
-    b = torch.arange(count, device=p.device)
-    frames = frame_t.shape[1]
+    if schedule is None:
+        schedule = _frame_schedule(batch, frames, cuts=cuts)
+        motion = schedule.integrate(increment.detach())
+    else:
+        # Only the odometer loss backpropagates through pose integration.
+        schedule.actor_motion = schedule.integrate(increment)
+        motion = schedule.actor_motion.detach()
+    frames = schedule.frame_t.shape[1]
     if "depth_frames" in batch:
         image = batch["depth_frames"][:frames].transpose(0, 1)
     else:
-        image = batch["depth"][frame_t, b[:, None]]
+        image = batch["depth"][schedule.frame_t, schedule.rows]
     image = image.flatten(2)
     latent = a.observation_encoders["actor_obs_camera_depth"](model.encode_depth(image))
-    features = torch.cat((p, model.encode_command(batch["command"]), hold(vision, latent)), -1)
-    readout = _memory_readout(a, memory, features, frame_t, valid, episode, batch["choice"],
-                              increment, done, hold)
+    features = torch.cat((p, model.encode_command(batch["command"]), schedule.hold(vision, latent)), -1)
+    readout = _memory_readout(a, memory, features, schedule, batch["choice"], motion)
     hidden = a._head_input(readout, a.residual_encoder(features))
     # The T1 head explicitly masks the integrated odometry estimate.
     head = torch.cat((hidden, hidden.new_zeros(steps, count, a.odometer_width)), -1)
@@ -147,13 +162,11 @@ def packed_replay(model, initial, batch, frames=None, cuts=None):
     return out
 
 
-def _memory_readout(a, memory, features, frame_t, valid, episode, choices, increment, done, hold):
+def _memory_readout(a, memory, features, schedule, choices, motion):
     """Read a single FMN bank. Actor and critic never share inputs, weights or slot choices."""
     cache, flags, held, _ = a._unpack(memory[None])
-    b = torch.arange(frame_t.shape[0], device=frame_t.device)
-    h = a.embedding(a.memory_encoder(features[frame_t, b[:, None]]))
-    age, mask, poses = _metadata(a, memory, flags, frame_t, valid, episode,
-                                 choices, integrated_steps(increment.detach(), done))
+    h = a.embedding(a.memory_encoder(features[schedule.frame_t, schedule.rows]))
+    age, mask, poses = _metadata(a, memory, flags, schedule, choices, motion)
     codes = a.age_codes(age)
     if a.age_rel:
         lifetime = a.learned_age_offset(torch.cat((cache[:, 0], h), 1))
@@ -164,23 +177,45 @@ def _memory_readout(a, memory, features, frame_t, valid, episode, choices, incre
             pose=(poses, a.pose_proj[layer], a.pose_bias[layer], a.pose_read[layer]),
             rel=(rel, a.age_rel_map[layer]) if a.age_rel else None,
         )
-    return hold(held, a.down_projection(a.final_norm(h)))
+    return schedule.hold(held, a.down_projection(a.final_norm(h)))
 
 
-def packed_value(model, batch, frames=None):
+def packed_value(model, batch, frames=None, *, schedule=None):
     """Replay the training-only value function using true *past* body increments."""
     from .fmn_value import features
     c = model.critic
-    done = batch["done"]
-    frame_t, valid, episode, hold = _frame_schedule(batch, frames)
+    if schedule is None:
+        schedule = _frame_schedule(batch, frames)
+    schedule.critic_motion = schedule.integrate(batch["target_step"])
     x = features(c, batch["proprio"] * model.scale, model.encode_command(batch["command"]),
                  batch["height"], batch["velocity"])
-    h = _memory_readout(c, batch["critic_initial"][0].detach(), x, frame_t, valid, episode,
-                        batch["critic_choice"], batch["target_step"], done, hold)
+    h = _memory_readout(c, batch["critic_initial"][0].detach(), x, schedule,
+                        batch["critic_choice"], schedule.critic_motion.detach())
     return c.module(c._head_input(h, c.residual_encoder(x))).squeeze(-1)
 
 
-def _frame_schedule(batch, frames):
+class _FrameSchedule:
+    """One microbatch's camera ticks, held readout indices and exclusive resets."""
+
+    def __init__(self, frame_t, valid, rows, frame_ep, origin, index, reuse):
+        self.frame_t, self.valid, self.rows = frame_t, valid, rows
+        self.frame_ep, self.origin = frame_ep, origin
+        # Flatten the camera table once for all three gathers (depth, actor,
+        # critic). Slot zero within each environment holds its initial state.
+        self.index = (rows.T * (frame_t.shape[1] + 1) + index).flatten()
+        self.reuse = reuse
+        self.actor_motion = self.critic_motion = None
+
+    def integrate(self, step):
+        return _integrate(step, self.origin)
+
+    def hold(self, start, values):
+        table = torch.cat((start[:, None], values), 1).flatten(0, 1)
+        held = table.index_select(0, self.index).view(-1, *start.shape)
+        return held if self.reuse is None else held * self.reuse
+
+
+def _frame_schedule(batch, frames, *, cuts=None):
     fresh, done = batch["fresh"], batch["done"]
     steps, count = fresh.shape
     # Use real arrivals. Resets may give extra frames midway through a rollout.
@@ -191,13 +226,14 @@ def _frame_schedule(batch, frames):
     ordered = torch.where(fresh, times, steps).T.sort(1).values[:, :frames]
     valid = ordered < steps
     frame_t = ordered.clamp_max(steps - 1)
-    b = torch.arange(count, device=fresh.device)
-    episode = done.long().cumsum(0) - done.long()
-    frame_ep = episode[frame_t, b[:, None]]
-    last_ep = torch.cat((frame_ep.new_zeros(count, 1), frame_ep), 1)[b, index]
-    reuse = (episode == last_ep)[..., None]
-
-    def hold(start, values):
-        return torch.cat((start[:, None], values), 1)[b, index] * reuse
-
-    return frame_t, valid, episode, hold
+    rows = torch.arange(count, device=fresh.device)[:, None]
+    # Empty cuts were already checked on the host by update(). A final-tick
+    # done affects only the next rollout. Never rescan CUDA flags on the host.
+    frame_ep = origin = reuse = None
+    if cuts is None or len(cuts):
+        origin = _reset_origin(done, times)
+        # The first tick of each episode is also its unique ID in this batch.
+        frame_ep = origin[frame_t, rows]
+        last_ep = torch.cat((frame_ep.new_zeros(count, 1), frame_ep), 1)[rows.T, index]
+        reuse = (origin == last_ep)[..., None]
+    return _FrameSchedule(frame_t, valid, rows, frame_ep, origin, index, reuse)

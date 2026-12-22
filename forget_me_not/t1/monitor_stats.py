@@ -23,6 +23,7 @@ TOY_MEANS = ("toy_near_cost", "toy_lookahead_cost", "toy_contact_cost", "toy_cle
              "toy_map_loss", "toy_map_precision", "toy_map_recall", "toy_map_positive_rate",
              "toy_occ_front_precision", "toy_occ_front_recall", "toy_occ_near_precision",
              "toy_occ_near_recall", "toy_occ_loss")
+REPLAY_METRICS = ("ppo_microbatches", "batch_envs_used", "batch_retries")
 COURSE = ("level", "promotion_threshold", "promotion_streak", "last_window_rate",
           "last_window_level", "window_episodes", "window_wins", "stair_height_cm",
           "toy_count", "window_size")
@@ -137,6 +138,16 @@ def _window(rows, previous):
         if observed:
             stats[key] = int(sum(observed))
     stats.update({k: _mean(rows, k) for k in MEANS})
+    # F/B passes are a per-update mean, retries a window total. Report the
+    # actual final width after any OOM fallback, never a fractional average.
+    passes = _mean(rows, "ppo_microbatches")
+    if passes is not None:
+        stats["ppo_microbatches"] = passes
+    retries = [r["batch_retries"] for r in rows if r.get("batch_retries") is not None]
+    if retries:
+        stats["batch_retries"] = int(sum(retries))
+    if rows and rows[-1].get("batch_envs_used") is not None:
+        stats["batch_envs_used"] = rows[-1]["batch_envs_used"]
     for key in TOY_MEANS:
         value = _mean(rows, key)
         if value is not None:
@@ -277,7 +288,7 @@ def summarize(rows, config, fallback_target=None):
     row = rows.get(step, {})
     cutoff = {k: row[k] for k in ("episodes", "reward", "timeouts", "falls", "outside",
                                   "level", "toy_events", "approx_kl", "toy_first_back_hits",
-                                  "toy_first_out_wait_hits", *TOY_MEANS) if k in row}
+                                  "toy_first_out_wait_hits", *TOY_MEANS, *REPLAY_METRICS) if k in row}
     cutoff.update(_toy_trips([row]))
     event = _event(row, "successes", "success_rate")
     if event:

@@ -10,7 +10,7 @@ from torch.distributions import Normal
 from .curriculum import EpisodeTracker
 from . import challenges, route, stair_speed, waypoint
 from .vector import VectorEnv
-from .packed import integrated_steps, packed_replay, packed_value
+from .packed import _frame_schedule, integrated_steps, packed_replay, packed_value
 
 
 def stack_obs(rows, device):
@@ -207,8 +207,9 @@ def collect(model, stream, steps, *, compact=False):
             raise ValueError("FMN toys needs packed replay and a toy waypoint task")
         if stream.critic_state is None:
             stream.critic_state = model.critic.initial_state(len(initial))[0]
-        # The online critic updates rows in place. Carry one detached starting
-        # bank for this rollout, never a full copy for each tick.
+        # Both live banks advance in place. Preserve one detached snapshot
+        # for replay, including the poses and held observations at tick zero.
+        initial = initial.clone()
         critic_initial = stream.critic_state.detach().clone()
     if compact:
         camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride)
@@ -216,11 +217,15 @@ def collect(model, stream, steps, *, compact=False):
         stream.envs.faults = 0
     for tick in range(steps):
         obs = stream.obs
-        mean, new_state, choice = _sample_action(model, obs, stream.state, stream.fresh_ids)
         target_step = _local_step(stream.prior_pose, obs["pose"])
         if model.fmn_toys:
+            ids = torch.as_tensor(stream.fresh_ids, dtype=torch.long).to(device, non_blocking=True)
+            mean, new_state, choice = model.sample_inplace(
+                obs["proprio"], obs["command"], obs["depth"], obs["fresh"], stream.state, ids)
             v, stream.critic_state, critic_choice = online_value(
-                model, obs, stream.critic_state, target_step, stream.fresh_ids)
+                model, obs, stream.critic_state, target_step, ids)
+        else:
+            mean, new_state, choice = _sample_action(model, obs, stream.state, stream.fresh_ids)
         dist = _distribution(model, mean)
         raw = dist.sample()
         # Keep the pre-clipping Gaussian variable for likelihood ratios.
@@ -268,7 +273,8 @@ def collect(model, stream, steps, *, compact=False):
         if model.fmn_toys:
             data[-1].update(value=v, critic_choice=critic_choice)
             if done.any():
-                reset_ids = torch.as_tensor(np.flatnonzero(done), device=device)
+                reset_ids = torch.from_numpy(np.flatnonzero(done)).to(device, non_blocking=True)
+                new_state.index_fill_(0, reset_ids, 0.)
                 stream.critic_state.index_fill_(0, reset_ids, 0.)
         if compact:
             data[-1].pop("depth")
@@ -279,7 +285,7 @@ def collect(model, stream, steps, *, compact=False):
                 stream.obs["depth"] = camera.advance(images, fresh)
         stream.fresh_ids = fresh.tolist()
         if done.any():
-            stream.state = new_state.masked_fill_(mask[:, None], 0.)
+            stream.state = new_state if model.fmn_toys else new_state.masked_fill_(mask[:, None], 0.)
             stream.prior_pose = torch.where(mask[:, None], stream.obs["pose"], obs["pose"])
         else:
             stream.state, stream.prior_pose = new_state, obs["pose"]
@@ -335,11 +341,14 @@ def _integrate(pose, step):
     return pose + torch.stack((dx*c - dy*s, dx*s + dy*c, da), -1)
 
 
-def odometer_loss(prediction, target, done, *, packed=False):
+def odometer_loss(prediction, target, done, *, packed=False, schedule=None):
     # Re-anchor each replay segment. Pose integration uses each path's own heading.
     delta = ((prediction - target) / .01).square().mean()
     if packed:
-        residual = integrated_steps(prediction, done) - integrated_steps(target, done)
+        if schedule is not None:
+            residual = schedule.actor_motion - schedule.critic_motion
+        else:
+            residual = integrated_steps(prediction, done) - integrated_steps(target, done)
         return delta + 10 * residual.square().mean()
     q = p = torch.zeros_like(target[0])
     errors = []
@@ -400,22 +409,27 @@ def occupancy_loss(logits, height, pose, fresh):
 
 
 def _loss(model, initial, batch, *, frames=None, cuts=None):
+    schedule = None
     if frames is None:
         out = replay(model, initial, batch)
     else:
-        out = packed_replay(model, initial, batch, frames, cuts)
+        if model.fmn_toys:
+            schedule = _frame_schedule(batch, frames, cuts=cuts)
+        out = packed_replay(model, initial, batch, frames, cuts, schedule=schedule)
     dist = _distribution(model, out["mean"])
     logratio = dist.log_prob(batch["raw"]).sum(-1) - batch["old_logp"]
     ratio = logratio.exp()
     adv = batch["adv"]
     policy = -torch.minimum(ratio * adv, ratio.clamp(.9, 1.1) * adv).mean()
-    values = packed_value(model, batch, frames) if model.fmn_toys else _value(model, batch)
+    values = (packed_value(model, batch, frames, schedule=schedule)
+              if model.fmn_toys else _value(model, batch))
     critic = .5 * F.mse_loss(values, batch["returns"])
     height = F.smooth_l1_loss(out["height"], batch["height"], beta=.05)
     velocity = F.mse_loss(out["velocity"], batch["velocity"][..., :2])
     still = (batch["velocity"][..., :2].norm(dim=-1) < .05).float()
     stationary = F.binary_cross_entropy_with_logits(out["stationary"], still)
-    odo = odometer_loss(out["step"], batch["target_step"], batch["done"], packed=frames is not None)
+    odo = odometer_loss(out["step"], batch["target_step"], batch["done"], packed=frames is not None,
+                        schedule=schedule)
     entropy = dist.entropy().sum(-1).mean()
     loss = policy + critic + 2 * height + velocity + .1 * stationary + odo - .002 * entropy
     stats = dict(loss=loss, policy=policy, critic=critic, height_loss=height, velocity_loss=velocity,
@@ -432,7 +446,50 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
     return loss, {k: v.detach() for k, v in stats.items()}
 
 
-def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=False, minibatches=1, target_kl=0.):
+# Diagnostics stay in the rollout and are reduced once after PPO. toy_events
+# selects the toy map objective. It is not a policy input.
+_REPLAY_KEYS = ("fresh", "done", "proprio", "command", "height", "velocity", "pose",
+                "target_step", "depth_frames", "depth", "choice", "critic_choice",
+                "critic_initial", "raw", "adv", "returns", "old_logp", "toy_events")
+
+
+def _backward_minibatch(model, initial, replay_data, start, size, width, order, indices, arrivals, done):
+    """Accumulate complete sequences. All results are local until the whole minibatch fits."""
+    sums = None
+    for lo in range(start, start + size, width):
+        part = slice(lo, min(lo + width, start + size))
+        host = order[part] if order is not None else part
+        rows = indices[part] if indices is not None else part
+        frames = max(1, int(arrivals[host].max())) if arrivals is not None else None
+        cuts = (np.flatnonzero(done[:-1, host].any(axis=1)) + 1).tolist() if done is not None else None
+        if indices is None:
+            state = initial[rows]
+            data = {k: v[:, rows] for k, v in replay_data.items()}
+        else:
+            state = initial.index_select(0, rows)
+            data = {}
+            for key, value in replay_data.items():
+                if key == "critic_initial":
+                    data[key] = value[0].index_select(0, rows)[None]
+                else:
+                    if key == "depth_frames":
+                        value = value[:frames]
+                    data[key] = value[:, rows]
+        loss, metrics = _loss(model, state, data, frames=frames, cuts=cuts)
+        weight = (part.stop - part.start) / size
+        (weight * loss).backward()
+        # A single vector accumulation instead of two kernels per scalar.
+        values = torch.stack(tuple(metrics.values()))
+        if sums is None:
+            sums = values * weight
+        else:
+            sums.add_(values, alpha=weight)
+        del state, data, loss
+    return tuple(metrics), sums
+
+
+def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=False, minibatches=1,
+           target_kl=0., auto_batch_envs=False):
     """One optimizer step per minibatch. Microbatches keep complete trajectories."""
     if model.fmn_toys and not packed:
         raise ValueError("FMN toys needs packed replay")
@@ -440,38 +497,42 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
     if minibatches < 1 or count % minibatches:
         raise ValueError("minibatches must be a positive divisor of the environment count")
     size = count // minibatches
-    width = batch_envs or size
-    # Fetch timing flags once for all epochs. Use each slice's own maximum
-    # so a frequently resetting robot doesn't pad the entire rollout.
+    width = min(batch_envs or size, size)
+    replay_data = {k: batch[k] for k in _REPLAY_KEYS if k in batch}
+    arrivals = done = order = indices = None
     if packed:
         fresh, done = torch.stack((batch["fresh"], batch["done"])).cpu().numpy()
         arrivals = fresh.sum(0)
-    applied = 0
+    applied = retries = microbatches = 0
     stopped = False
-    stats = {}
+    totals = None
     for _ in range(epochs):
-        # Default to zero-copy slices and the original single update per epoch.
-        # With several updates, reshuffle environments without copying the full
-        # rollout or changing the order of ticks within any episode.
         if minibatches > 1:
-            order = torch.randperm(count, device="cpu")
-            indices = order.to(initial.device, non_blocking=True)
+            shuffle = torch.randperm(count, device="cpu")
+            order = shuffle.numpy()
+            indices = shuffle.to(initial.device, non_blocking=True)
         for start in range(0, count, size):
-            optimizer.zero_grad(set_to_none=True)
-            kl = 0.
-            for lo in range(start, start + size, width):
-                part = slice(lo, min(lo + width, start + size))
-                host = order[part].numpy() if minibatches > 1 else part
-                rows = indices[part] if minibatches > 1 else part
-                frames = max(1, int(arrivals[host].max())) if packed else None
-                cuts = (np.flatnonzero(done[:-1, host].any(axis=1)) + 1).tolist() if packed else None
-                data = {k: v[:, rows] for k, v in batch.items()}
-                loss, metrics = _loss(model, initial[rows], data, frames=frames, cuts=cuts)
-                n = part.stop - part.start
-                ((n / size) * loss).backward()
-                kl = kl + (n / size) * metrics["approx_kl"]
-                for key, value in metrics.items():
-                    stats[key] = stats.get(key, 0.) + (n / size) * value
+            while True:
+                optimizer.zero_grad(set_to_none=True)
+                try:
+                    keys, sums = _backward_minibatch(
+                        model, initial, replay_data, start, size, width, order, indices, arrivals, done)
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    if not auto_batch_envs or width == 1:
+                        raise
+                # Leave the exception scope to release its traceback. Discard
+                # the entire partial gradient, never redo an Adam step or shuffle.
+                optimizer.zero_grad(set_to_none=True)
+                model.actor.aux_terrain_prediction = None
+                model.actor.aux_odometry_prediction = None
+                model.actor.aux_stationary_logit = None
+                torch.cuda.empty_cache()
+                width //= 2
+                retries += 1
+            microbatches += math.ceil(size / width)
+            totals = sums.clone() if totals is None else totals.add_(sums)
+            kl = sums[keys.index("approx_kl")]
             if target_kl and kl.item() > target_kl:
                 optimizer.zero_grad(set_to_none=True)
                 stopped = True
@@ -483,7 +544,10 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
             applied += 1
         if stopped:
             break
-    stats = {k: v/(applied + int(stopped)) for k, v in stats.items()}
+    stats = dict(zip(keys, (totals / (applied + int(stopped))).unbind()))
+    if model.fmn_toys:
+        stats.update(batch_envs_used=kl.new_tensor(width), batch_retries=kl.new_tensor(retries),
+                     ppo_microbatches=kl.new_tensor(microbatches))
     if target_kl:
         stats.update(ppo_steps=kl.new_tensor(applied), kl_stop=kl.new_tensor(int(stopped)),
                      last_minibatch_kl=kl)

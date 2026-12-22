@@ -6,6 +6,7 @@ from math import gcd
 import os
 from pathlib import Path
 import signal
+from statistics import median
 import sys
 import time
 
@@ -65,7 +66,9 @@ def parser(server):
     p.add_argument("--num-envs", type=int)
     p.add_argument("--workers", type=int, help="CPU physics processes, 0 for in-process")
     p.add_argument("--threads", type=int, default=1, help="Intra-op threads in learner")
-    p.add_argument("--batch-envs", type=int, help="Split PPO by environments, preserving each full sequence")
+    p.add_argument("--batch-envs", type=lambda v: v if v == "auto" else int(v), metavar="N|auto",
+                   help="Full sequences per PPO microbatch. FMN toys: auto compares actual PPO times "
+                        "and halves the width on CUDA memory pressure")
     p.add_argument("--steps", type=int, help="Control ticks per rollout")
     count = p.add_mutually_exclusive_group()
     count.add_argument("--iterations", type=int, help="Additional updates (train default 10)")
@@ -139,7 +142,7 @@ def configure(args, ckpt, server):
             args.vision_dr = args.vision_dr or "v25"
             if args.num_envs is None:
                 args.num_envs = 1024 if server else 4
-            defaults = dict(steps=512, epochs=4, batch_envs=8, minibatches=gcd(8, args.num_envs),
+            defaults = dict(steps=512, epochs=4, minibatches=gcd(8, args.num_envs),
                             lr=2.e-5 if args.init_from else 3.e-5)
             for key, default in defaults.items():
                 if getattr(args, key) is None:
@@ -229,10 +232,23 @@ def configure(args, ckpt, server):
     if args.profile != ckpt.get("profile", args.profile):
         raise ValueError("The checkpoint profile cannot be changed when resuming")
     args.replay = args.replay or stored.get("replay", "packed" if server else "serial")
+    args.device = str(resolve_device(args.device))
+    args.auto_batch_envs = args.batch_tuned = False
     if args.batch_envs is None:
         default = (16 if args.replay == "packed" else 4) if args.profile == "paper" else 32
-        args.batch_envs = stored.get("batch_envs", default)
-    args.device = str(resolve_device(args.device))
+        if args.fmn_toys:
+            default = "auto" if args.device.startswith("cuda") else 8
+            args.auto_batch_envs = stored.get("auto_batch_envs", False)
+            args.batch_tuned = stored.get("batch_tuned", False)
+        if args.auto_batch_envs and not args.batch_tuned:
+            args.batch_envs = stored.get("batch_limit", "auto")
+        else:
+            args.batch_envs = stored.get("batch_envs", default)
+    if args.batch_envs == "auto":
+        if not args.fmn_toys:
+            raise ValueError("--batch-envs auto requires --fmn-toys")
+        args.auto_batch_envs = True
+        args.batch_envs = max(1, min(64, 4096 // max(1, args.steps)))
     args.engine = args.engine or ("mjx-warp" if server and args.device.startswith("cuda") else "mujoco")
     if args.engine == "isaaclab":
         if args.workers:
@@ -416,6 +432,36 @@ def recover_log(path, start):
             return
 
 
+class _BatchTuner:
+    """Compare normal full PPO updates without any extra passes over the data."""
+
+    def __init__(self, width, tuned=False):
+        self._restart(width)
+        self.finished = tuned or self.finished
+
+    def _restart(self, width):
+        self.limit = self.width = width
+        self.finished = width <= 8
+        self.samples = {}
+        self.medians = {}
+
+    def observe(self, metrics):
+        if metrics["batch_retries"]:
+            # No timing from a partial retry. Never revisit an unsafe width.
+            self._restart(int(metrics["batch_envs_used"]))
+        elif not self.finished and not metrics.get("kl_stop"):
+            times = self.samples.setdefault(self.width, [])
+            times.append(metrics["update_s"])
+            if len(times) == 4:
+                self.medians[self.width] = median(times[1:])  # one warm-up per shape
+                if self.width <= 8:
+                    self.width = min(self.medians, key=self.medians.get)
+                    self.finished = True
+                else:
+                    self.width = max(8, self.width // 2)
+        return self.width
+
+
 def run(args, server=False):
     if (args.stair_velocity or args.fmn_toys) and args.fresh and args.init_from is not None:
         raise ValueError("Use --fresh for a random start or --init-from for weight transfer")
@@ -466,8 +512,10 @@ def run(args, server=False):
     del ckpt
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
     training["tof_sampling"] = depth.sampling_info(env["camera"])
+    tuner = _BatchTuner(args.batch_envs, args.batch_tuned) if args.auto_batch_envs else None
     if args.fmn_toys:
-        training.update(fmn_toys=True, critic_memory="copy_actor", critic_memory_tag="true_step",
+        training.update(fmn_toys=True, auto_batch_envs=args.auto_batch_envs,
+                        critic_memory="copy_actor", critic_memory_tag="true_step",
                         gae_lambda=.7, max_grad_norm=3., toy_occ_weight=.2)
     randomization = dict(domain_randomization=domain.describe(args.dr_preset),
                          vision_randomization=vision_dr.describe(args.vision_dr))
@@ -530,12 +578,17 @@ def run(args, server=False):
                 torch.cuda.synchronize(args.device)
             collected = time.perf_counter()
             metrics = update(model, optimizer, initial, batch, args.epochs, args.batch_envs,
-                             packed=args.replay == "packed", minibatches=args.minibatches, target_kl=args.target_kl)
+                             packed=args.replay == "packed", minibatches=args.minibatches,
+                             target_kl=args.target_kl, auto_batch_envs=args.auto_batch_envs)
             del initial, batch  # Free rollout storage before collecting the next one.
             finish = time.perf_counter()
             samples += args.num_envs * args.steps
             metrics.update(stream.tracker.metrics(), total_samples=samples, collect_s=collected-begin,
                            update_s=finish-collected, samples_per_s=args.num_envs * args.steps / (finish-begin))
+            if tuner is not None:
+                args.batch_envs = tuner.observe(metrics)
+                training.update(batch_envs=args.batch_envs, batch_limit=tuner.limit, batch_tuned=tuner.finished)
+                metrics.update(batch_envs_next=args.batch_envs, batch_tuned=int(tuner.finished))
             if args.device.startswith("cuda"):
                 if args.engine != "mujoco":
                     free, total = torch.cuda.mem_get_info(args.device)

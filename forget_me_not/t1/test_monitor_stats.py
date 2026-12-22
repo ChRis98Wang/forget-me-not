@@ -56,6 +56,25 @@ class FeedbackTests(unittest.TestCase):
         rows[4] = dict(episodes=0, toy_occ_loss=0.)
         self.assertEqual(summarize(rows, {})["cutoff"], rows[4])
 
+    def test_replay_performance_counts_updates_and_preserves_final_width(self):
+        rows = {1: dict(episodes=3, samples_per_s=1000)}
+        current = dict(ppo_microbatches=128, batch_envs_used=16, batch_retries=0)
+        legacy = summarize(rows, {})
+        self.assertFalse(current.keys() & legacy["windows"]["20"].keys())
+        self.assertFalse(current.keys() & legacy["cutoff"].keys())
+        rows[2] = dict(episodes=100, ppo_microbatches=64, batch_envs_used=32, batch_retries=1)
+        rows[3] = dict(episodes=0, **current)
+        view = summarize(rows, {})
+        self.assertEqual(view["cutoff"], rows[3])
+        for window in view["windows"].values():
+            self.assertEqual(window["ppo_microbatches"], 96)
+            self.assertEqual(window["batch_envs_used"], 16)
+            self.assertEqual(window["batch_retries"], 1)
+        rows[4] = dict(episodes=0)
+        # Never assign a previous update's effective width to a selected point.
+        self.assertNotIn("batch_envs_used", summarize(rows, {})["windows"]["20"])
+        self.assertEqual(summarize({3: rows[3]}, {})["windows"]["20"]["batch_retries"], 0)
+
     def test_setup_only_exposes_supported_scalar_options(self):
         config = dict(engine="mjx-warp", profile="paper", steps=64, epochs=3, minibatches=8,
                       lr=3e-5, target_kl=.015, seed=0, adaptive_speed=False, speed=None,

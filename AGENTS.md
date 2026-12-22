@@ -2,7 +2,9 @@
 
 ## 玩具往返 FMN
 
-当前分支为 `t1-toy-fmn`。新任务按 [TOY_FMN.md](TOY_FMN.md) 执行，入口 `./t1.sh toys-fmn`，五维 TGI 航点，512 步整段重放。先确认已分配设备和进程占用。保留运行中的基线，独立检出和输出。本次从零训练用 `./t1.sh toys-fmn --fresh --start-level 4 --toy-corridor --engine mjx-warp --out runs/t1_toys_fmn_v3_l4 --until 50000`，不传 `--init-from` 或 `--resume`。确认 `fmn_toys=true`、`critic_memory_tag=true_step`、`toy_objective=footprint_v3`，初始 L4 和首轮 `toy_count=16`。记录每轮样本量与峰值显存。L0 仍是 4 个玩具，请对齐等级做效果对比。仅同目录 v3 续训去掉 `--fresh`，保留已保存的课程进度。监控器从本分支启动，比较同样本量的无碰进入回程率、无碰进入后的成功率、摔倒和出界。以下旧分卡表只供定位历史实验。
+当前分支为 `t1-toy-fmn`。新任务按 [TOY_FMN.md](TOY_FMN.md) 执行，入口 `./t1.sh toys-fmn`，五维 TGI 航点，新任务默认 512 步整段重放。先确认已分配设备和进程占用。保留运行中的基线，独立检出和输出。本次从零训练用 `./t1.sh toys-fmn --fresh --start-level 4 --toy-corridor --engine mjx-warp --out runs/t1_toys_fmn_v3_l4 --until 50000`，不传 `--init-from` 或 `--resume`。确认 `fmn_toys=true`、`critic_memory_tag=true_step`、`toy_objective=footprint_v3`，初始 L4 和首轮 `toy_count=16`。记录每轮样本量与峰值显存。L0 仍是 4 个玩具，请对齐等级做效果对比。仅同目录 v3 续训去掉 `--fresh`，保留已保存的课程进度。监控器从本分支启动，比较同样本量的无碰进入回程率、无碰进入后的成功率、摔倒和出界。以下旧分卡表只供定位历史实验。
+
+**已有 FMN V3 加速续训**用 [TOY_FMN.md](TOY_FMN.md) 的加速步骤。核对原卡、分支、实际输出路径和存档，保留同一任务的训练超参数。不要把当前 512 环境 × 128 步覆盖成新任务默认配置。原进程正常退出后再带 `--resume "$OUT/latest.pt" --batch-envs auto` 续训。检查 `batch_tuned` 和 `batch_envs_next`，选档完成后比较采样、更新、总吞吐、显存和 KL。仅改代码时不要停止或另开任务。
 
 ## Isaac Lab 独立训练
 

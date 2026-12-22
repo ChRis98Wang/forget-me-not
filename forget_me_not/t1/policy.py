@@ -16,6 +16,9 @@ import yaml
 from .depth import FAR, NEAR
 
 from forget_me_not.algorithms.modules.memory import AuxTerrainTarget
+from forget_me_not.algorithms.modules.memory_backbones.odometer import (
+    MIRROR_STEP_SIGNS, lt_pose_estimate_torch, lt_pose_move_torch,
+)
 from forget_me_not.algorithms.modules.memory_backbones.forget_me_not_memory import (
     ForgetMeNotMemory, pose_advance_torch,
 )
@@ -84,6 +87,10 @@ class T1Policy(nn.Module):
         a.set_odometer_mirror(*_mirror())
         a.init_backbone_parameters()
         a.init_side_odometer()
+        # Rollout constants follow the module to CUDA. Creating them from
+        # Python tuples inside the 50 Hz loop forces host-to-device copies.
+        self.register_buffer("step_bounds", torch.tensor(a.odometer_step_bounds), persistent=False)
+        self.register_buffer("mirror_signs", torch.tensor(MIRROR_STEP_SIGNS), persistent=False)
         # Start close to the T1 IK baseline, not a random absolute posture.
         nn.init.orthogonal_(a.module[-1].weight, gain=0.01)
         nn.init.zeros_(a.module[-1].bias)
@@ -158,6 +165,113 @@ class T1Policy(nn.Module):
         x = torch.cat((proprio * self.scale, self.encode_command(command), 5 * height, velocity), -1)
         return self.critic(x).squeeze(-1)
 
+    def _rollout_odometer(self, x, odo):
+        """Same mirrored GRU and LT pose as _side_odometer_step, in one batch."""
+        a = self.actor
+        width = a.odometer_hidden_dim
+        h, mirrored, total, started = odo.split((width, width, 3, 1), -1)
+        hidden = a._side_odometer_gate(x, torch.cat((h, mirrored)))
+        raw = a.odometer_increment_scale * a.odo_head(hidden)
+        bounded = self.step_bounds * torch.tanh(raw / self.step_bounds)
+        left, right = bounded.chunk(2)
+        step = .5 * (started * left + self.mirror_signs * (started * right))
+        # T1 reference_step=none. Keep all six dimensions of the upstream
+        # odometer and leave the stationary reference displacement at zero.
+        step = torch.cat((step[:, :3], torch.zeros_like(step[:, 3:])), -1)
+        total = lt_pose_move_torch(total, step)
+        increments = torch.cat((step, lt_pose_estimate_torch(total)), -1)
+        state = torch.cat((*hidden.chunk(2), total, torch.ones_like(started)), -1)
+        return increments, state[None]
+
+    def _tick_features(self, proprio, command, depth, fresh, state, fresh_ids, *, inplace=False):
+        """Compute all 50 Hz features together and encode only newly delivered frames."""
+        a = self.actor
+        n = a.state_dim - a.odometer_side_state_dim
+        memory, odo, vision = state.split((n, a.odometer_side_state_dim, self.depth_dim), dim=-1)
+        p = proprio * self.scale
+        x = a.odo_encoder(torch.cat((p, a.mirror_observation(p)), dim=0))
+        # Recurrent Linear and LayerNorm save their inputs for backward.
+        # A tiny view would pin the whole 200-token state for every 50 Hz tick.
+        if torch.is_grad_enabled():
+            odo = odo.clone()
+        if inplace and a.odometer_integrate == "lt_pose" and a.odometer_reference_step == "none":
+            increments, next_odo = self._rollout_odometer(x, odo)
+        else:
+            increments, next_odo = a._side_odometer_step(
+                torch.cat(x.chunk(2), dim=-1), odo[None], a.reference_step_input(p)
+            )
+        ids = fresh.nonzero(as_tuple=True)[0] if fresh_ids is None else fresh_ids
+        count = len(ids)
+        full = count > 0 and count == len(p)
+        if count:
+            if not full:
+                ids = torch.as_tensor(ids, dtype=torch.long).to(p.device, non_blocking=True)
+            image = (depth if full else depth.index_select(0, ids)).flatten(1)
+            latent = a.observation_encoders["actor_obs_camera_depth"](self.encode_depth(image))
+            if inplace:
+                if full:
+                    vision.copy_(latent)
+                else:
+                    vision.index_copy_(0, ids, latent)
+            else:
+                vision = latent if full else vision.index_copy(0, ids, latent)
+        features = torch.cat((p, self.encode_command(command), vision), dim=-1)
+        residual = a.residual_encoder(features)
+        token = None
+        if count:
+            token = a.memory_encoder(features if full else features.index_select(0, ids))
+        if inplace:
+            odo.copy_(next_odo[0])
+        return memory, next_odo, vision, increments, residual, token, ids
+
+    @torch.no_grad()
+    def sample_inplace(self, proprio, command, depth, fresh, state, fresh_ids=None):
+        """Sample a rollout tick in the caller's live state. Snapshot before collection.
+
+        The caller resets finished rows. As in act(), fresh_ids, if supplied,
+        are the indices of the True entries of fresh, in ascending order.
+        """
+        a = self.actor
+        memory, _, _, increments, residual, token, ids = self._tick_features(
+            proprio, command, depth, fresh, state, fresh_ids, inplace=True)
+        step = increments[:, :3]
+        count = len(ids)
+        full = count == len(state)
+        if not full:
+            # Move only the small pose tags, never the held Transformer cache.
+            # The backbone advances fresh rows itself, exactly once.
+            tags = a._split_pose(memory)
+            valid = memory[:, a.cache_state_dim - a.memory_length:a.cache_state_dim] > .5
+            moved = pose_advance_torch(tags, step) * valid[:, None]
+            tags.copy_(torch.where(fresh[:, None, None], tags, moved) if count else moved)
+
+        choice = state.new_zeros((len(state), a.long_term_length), dtype=torch.bool)
+        for start in range(0, count, 128):
+            # Bound peak memory even on synchronized first frames.
+            part = slice(start, start + 128)
+            if full:
+                active = memory[part]
+                a._pose_step = step[part]
+            else:
+                rows = ids[part]
+                active = memory.index_select(0, rows)
+                a._pose_step = step.index_select(0, rows)
+            active[:, a.cache_state_dim + a.memory_dim] = a.frame_stride
+            _, new, selected = a._backbone_step(
+                token[part], active[None], sequence_grad=True, return_choice=True)
+            if full:
+                memory[part].copy_(new[0])
+                choice[part].copy_(selected)
+            else:
+                memory.index_copy_(0, rows, new[0])
+                choice.index_copy_(0, rows, selected)
+            del active, new
+
+        # Skip the auxiliary training decoders. Keep the same action head.
+        readout = memory[:, a.cache_state_dim:a.cache_state_dim + a.memory_dim]
+        combined = a._combine_memory(a._memory_features(readout), residual)
+        return a.module(a._with_estimate(combined, increments)), state, choice
+
     def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None):
         """Process one 20 ms tick. Inputs are batched; depth is optical Z in metres.
 
@@ -168,31 +282,12 @@ class T1Policy(nn.Module):
         avoids a device-to-host synchronization on each CUDA control tick.
         """
         a = self.actor
-        n = a.state_dim - a.odometer_side_state_dim
-        memory, odo, vision = state.split((n, a.odometer_side_state_dim, self.depth_dim), dim=-1)
-        p = proprio * self.scale
-        x = a.odo_encoder(torch.cat((p, a.mirror_observation(p)), dim=0))
-        # Recurrent Linear and LayerNorm save their inputs for backward.
-        # A tiny view would pin the whole 200-token state for every 50 Hz tick.
-        if torch.is_grad_enabled():
-            odo = odo.clone()
-        increments, next_odo = a._side_odometer_step(
-            torch.cat(x.chunk(2), dim=-1), odo[None], a.reference_step_input(p)
-        )
+        memory, next_odo, vision, increments, residual, token, ids = self._tick_features(
+            proprio, command, depth, fresh, state, fresh_ids)
         step = increments[:, :3]
-        ids = fresh.nonzero(as_tuple=True)[0] if fresh_ids is None else fresh_ids
         count = len(ids)
-        full = count > 0 and count == len(p)
+        full = count > 0 and count == len(state)
         if count:
-            if not full:
-                ids = torch.as_tensor(ids, dtype=torch.long).to(p.device, non_blocking=True)
-            image = (depth if full else depth.index_select(0, ids)).flatten(1)
-            latent = a.observation_encoders["actor_obs_camera_depth"](self.encode_depth(image))
-            vision = latent if full else vision.index_copy(0, ids, latent)
-        features = torch.cat((p, self.encode_command(command), vision), dim=-1)
-        residual = a.residual_encoder(features)
-        if count:
-            token = a.memory_encoder(features if full else features.index_select(0, ids))
             # Only change the counter on a private copy. index_select already
             # returns independent storage for asynchronous arrivals.
             active = memory.clone() if full else memory.index_select(0, ids)
@@ -214,9 +309,9 @@ class T1Policy(nn.Module):
             valid = memory[:, a.cache_state_dim - a.memory_length:a.cache_state_dim] > .5
             tags = pose_advance_torch(a._split_pose(memory), step.detach()) * valid[:, None]
             updated = torch.cat((memory[:, :-3*a.memory_length], tags.flatten(1), next_odo[0], vision), -1)
-            choice = p.new_zeros((len(p), a.long_term_length), dtype=torch.bool)
+            choice = state.new_zeros((len(state), a.long_term_length), dtype=torch.bool)
             if count:
-                updated[:, :n].index_copy_(0, ids, new[0])
+                updated[:, :memory.shape[-1]].index_copy_(0, ids, new[0])
                 choice.index_copy_(0, ids, selected)
         readout = updated[:, a.cache_state_dim:a.cache_state_dim + a.memory_dim]
         if torch.is_grad_enabled():
