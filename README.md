@@ -9,6 +9,8 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 ## QYRO T1-V2 四足版
 
+**当前分支 `t1-toy-fmn`** 使用 [单一 FMN 策略记忆的玩具训练与评测](TOY_FMN.md)，入口 `./t1.sh toys-fmn`。下方为旧基线与其他任务说明。
+
 **[Isaac Lab 3.1 独立环境、R580 预检与 288×190 ToF 对照](LAB31.md)**
 
 本分支用 `./t1.sh lab` 启动 Newton 训练。下文原有命令继续用于 MJX-Warp。

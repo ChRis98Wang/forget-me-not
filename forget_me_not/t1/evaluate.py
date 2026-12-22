@@ -65,11 +65,27 @@ def _viewer(env):
     return viewer
 
 
+def _clear_long_term(actor, state):
+    """Once at reversal remove only the old entries. Keep GRU, clock, FIFO and held readout."""
+    cache, flags, _, _ = actor._unpack(state[None])
+    _, _, timestamps, scores = actor._split_selection(state)
+    width = actor.long_term_length
+    removed = int((flags[:, :width] > .5).sum())
+    cache[:, :, :width].zero_()
+    flags[:, :width].zero_()
+    timestamps[:, :width].zero_()
+    scores[:, :width].zero_()
+    actor._split_pose(state)[:, :, :width].zero_()
+    return removed
+
+
 @torch.inference_mode()
-def episode(env, model, *, blind_return=False, clear_return=False, occlude_return=False, viewer=False):
+def episode(env, model, *, blind_return=False, clear_return=False, clear_long_return=False,
+            occlude_return=False, viewer=False):
     obs = env.reset()
     state = model.initial(1) if model is not None else None
     first_reverse = None
+    removed = 0
     waypoint = getattr(env, "command_mode", "velocity") == "waypoint"
     direct = getattr(env, "stair_velocity", False)
     if direct:
@@ -103,6 +119,8 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
                 first_reverse = step
                 if clear_return:
                     state = model.initial(1)
+                elif clear_long_return:
+                    removed = _clear_long_term(model.actor, state)
             if model is not None:
                 # Stable route feedback uses pose to generate the command only.
                 blind = blind_return and first_reverse is not None
@@ -174,6 +192,8 @@ def episode(env, model, *, blind_return=False, clear_return=False, occlude_retur
         "mean_gait_match": gait_match / steps,
         "mean_xy_velocity_error_m_s": error / steps,
     }
+    if clear_long_return:
+        result["long_entries_removed"] = removed
     if waypoint:
         result.update(waypoint_path_xy_m=env.path.tolist(), waypoint_events=events, **_waypoint_metrics(events))
     if direct:
@@ -248,13 +268,18 @@ def main(argv=None):
     camera = parser.add_mutually_exclusive_group()
     camera.add_argument("--occlude-return", action="store_true", help="10 Hz constant far depth on return")
     camera.add_argument("--blind-return", action="store_true", help="stop receiving new camera frames at reversal")
-    parser.add_argument("--clear-return", action="store_true", help="reset all actor state once at reversal")
+    reset = parser.add_mutually_exclusive_group()
+    reset.add_argument("--clear-return", action="store_true", help="reset all actor state once at reversal")
+    reset.add_argument("--clear-long-return", action="store_true",
+                       help="remove only the long-term slots once at reversal, keeping recent history")
     parser.add_argument("--viewer", action="store_true", help="open the local MuJoCo viewer")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     if args.episodes < 1 or args.seed < 0:
         parser.error("Use a positive episode count and nonnegative seed")
-    if args.reference and (args.blind_return or args.clear_return or args.occlude_return):
+    if args.blind_return and args.clear_long_return:
+        parser.error("Keep the 10 Hz queries for --clear-long-return. Use --occlude-return for constant depth")
+    if args.reference and (args.blind_return or args.clear_return or args.occlude_return or args.clear_long_return):
         parser.error("Ablations require a checkpoint. The reference uses neither memory nor vision.")
     if args.output and args.checkpoint and args.output.resolve() == args.checkpoint.resolve():
         parser.error("Choose an output path different from the checkpoint")
@@ -275,7 +300,7 @@ def main(argv=None):
             parser.error(f"--command-mode differs from checkpoint ({saved_mode})")
         model = T1Policy(profile=ckpt["profile"], command_mode=saved_mode,
                          camera=config.get("camera", "legacy")).eval()
-        model.load_state_dict(ckpt["model"])
+        model.load_deployment(ckpt)
     elif args.command_mode == "waypoint":
         config["stable"] = True
     for key in ("dr_preset", "vision_dr"):
@@ -323,7 +348,7 @@ def main(argv=None):
     except ValueError as exc:
         parser.error(str(exc))
 
-    options = dict(blind_return=args.blind_return, clear_return=args.clear_return,
+    options = dict(blind_return=args.blind_return, clear_return=args.clear_return, clear_long_return=args.clear_long_return,
                    occlude_return=args.occlude_return, viewer=args.viewer)
     rows = []
     for seed in range(args.seed, args.seed + args.episodes):

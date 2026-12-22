@@ -118,21 +118,80 @@ def packed_replay(model, initial, batch, frames=None, cuts=None):
         raise ValueError("Packed T1 replay requires the T1 small or paper actor configuration")
     memory, odo, vision = initial.detach().split(
         (a.state_dim - a.odometer_side_state_dim, a.odometer_side_state_dim, model.depth_dim), -1)
-    cache, flags, held, _ = a._unpack(memory[None])
-    fresh, done = batch["fresh"], batch["done"]
-    steps, count = fresh.shape
+    done = batch["done"]
+    steps, count = done.shape
     p = batch["proprio"] * model.scale
     increment = odometer_steps(a, p, odo, done, cuts)
 
+    frame_t, valid, episode, hold = _frame_schedule(batch, frames)
+    b = torch.arange(count, device=p.device)
+    frames = frame_t.shape[1]
+    if "depth_frames" in batch:
+        image = batch["depth_frames"][:frames].transpose(0, 1)
+    else:
+        image = batch["depth"][frame_t, b[:, None]]
+    image = image.flatten(2)
+    latent = a.observation_encoders["actor_obs_camera_depth"](model.encode_depth(image))
+    features = torch.cat((p, model.encode_command(batch["command"]), hold(vision, latent)), -1)
+    readout = _memory_readout(a, memory, features, frame_t, valid, episode, batch["choice"],
+                              increment, done, hold)
+    hidden = a._head_input(readout, a.residual_encoder(features))
+    # The T1 head explicitly masks the integrated odometry estimate.
+    head = torch.cat((hidden, hidden.new_zeros(steps, count, a.odometer_width)), -1)
+    out = dict(mean=a.module(head), height=a.aux_terrain_prediction,
+               velocity=a.aux_odometry_prediction, stationary=a.aux_stationary_logit,
+               step=increment, choice=batch["choice"])
+    if model.fmn_toys:
+        # Supervise h_k alone, never the 50 Hz bypass or the privileged critic.
+        out["toy_logits"] = model.toy_occ(a._memory_features(readout))
+    return out
+
+
+def _memory_readout(a, memory, features, frame_t, valid, episode, choices, increment, done, hold):
+    """Read a single FMN bank. Actor and critic never share inputs, weights or slot choices."""
+    cache, flags, held, _ = a._unpack(memory[None])
+    b = torch.arange(frame_t.shape[0], device=frame_t.device)
+    h = a.embedding(a.memory_encoder(features[frame_t, b[:, None]]))
+    age, mask, poses = _metadata(a, memory, flags, frame_t, valid, episode,
+                                 choices, integrated_steps(increment.detach(), done))
+    codes = a.age_codes(age)
+    if a.age_rel:
+        lifetime = a.learned_age_offset(torch.cat((cache[:, 0], h), 1))
+        rel = age_rel_features_torch(age, lifetime[:, None], a.age_rel_seconds, a.recent_length)
+    for layer, block in enumerate(a.layers):
+        h, _ = a._selection_block(
+            block, h, cache[:, layer], a.relative_table, codes, mask, None,
+            pose=(poses, a.pose_proj[layer], a.pose_bias[layer], a.pose_read[layer]),
+            rel=(rel, a.age_rel_map[layer]) if a.age_rel else None,
+        )
+    return hold(held, a.down_projection(a.final_norm(h)))
+
+
+def packed_value(model, batch, frames=None):
+    """Replay the training-only value function using true *past* body increments."""
+    from .fmn_value import features
+    c = model.critic
+    done = batch["done"]
+    frame_t, valid, episode, hold = _frame_schedule(batch, frames)
+    x = features(c, batch["proprio"] * model.scale, model.encode_command(batch["command"]),
+                 batch["height"], batch["velocity"])
+    h = _memory_readout(c, batch["critic_initial"][0].detach(), x, frame_t, valid, episode,
+                        batch["critic_choice"], batch["target_step"], done, hold)
+    return c.module(c._head_input(h, c.residual_encoder(x))).squeeze(-1)
+
+
+def _frame_schedule(batch, frames):
+    fresh, done = batch["fresh"], batch["done"]
+    steps, count = fresh.shape
     # Use real arrivals. Resets may give extra frames midway through a rollout.
     index = fresh.long().cumsum(0)
     if frames is None:
         frames = len(batch["depth_frames"]) if "depth_frames" in batch else max(1, int(index[-1].max()))
-    times = torch.arange(steps, device=p.device)[:, None]
+    times = torch.arange(steps, device=fresh.device)[:, None]
     ordered = torch.where(fresh, times, steps).T.sort(1).values[:, :frames]
     valid = ordered < steps
     frame_t = ordered.clamp_max(steps - 1)
-    b = torch.arange(count, device=p.device)
+    b = torch.arange(count, device=fresh.device)
     episode = done.long().cumsum(0) - done.long()
     frame_ep = episode[frame_t, b[:, None]]
     last_ep = torch.cat((frame_ep.new_zeros(count, 1), frame_ep), 1)[b, index]
@@ -141,30 +200,4 @@ def packed_replay(model, initial, batch, frames=None, cuts=None):
     def hold(start, values):
         return torch.cat((start[:, None], values), 1)[b, index] * reuse
 
-    if "depth_frames" in batch:
-        image = batch["depth_frames"][:frames].transpose(0, 1)
-    else:
-        image = batch["depth"][frame_t, b[:, None]]
-    image = image.flatten(2)
-    latent = a.observation_encoders["actor_obs_camera_depth"](model.encode_depth(image))
-    features = torch.cat((p, model.encode_command(batch["command"]), hold(vision, latent)), -1)
-    h = a.embedding(a.memory_encoder(features[frame_t, b[:, None]]))
-    age, mask, poses = _metadata(a, memory, flags, frame_t, valid, episode,
-                                 batch["choice"], integrated_steps(increment.detach(), done))
-    codes = a.age_codes(age)
-    lifetime = a.learned_age_offset(torch.cat((cache[:, 0], h), 1))
-    rel = age_rel_features_torch(age, lifetime[:, None], a.age_rel_seconds, a.recent_length)
-    relative = a.relative_table
-    for layer, block in enumerate(a.layers):
-        h, _ = a._selection_block(
-            block, h, cache[:, layer], relative, codes, mask, None,
-            pose=(poses, a.pose_proj[layer], a.pose_bias[layer], a.pose_read[layer]),
-            rel=(rel, a.age_rel_map[layer]),
-        )
-    readout = hold(held, a.down_projection(a.final_norm(h)))
-    hidden = a._head_input(readout, a.residual_encoder(features))
-    # The T1 head explicitly masks the integrated odometry estimate.
-    head = torch.cat((hidden, hidden.new_zeros(steps, count, a.odometer_width)), -1)
-    return dict(mean=a.module(head), height=a.aux_terrain_prediction,
-                velocity=a.aux_odometry_prediction, stationary=a.aux_stationary_logit,
-                step=increment, choice=batch["choice"])
+    return frame_t, valid, episode, hold

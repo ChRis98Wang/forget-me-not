@@ -93,6 +93,30 @@ class T1Policy(nn.Module):
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
         self.register_buffer("scale", torch.tensor([.25] * 3 + [1.] * 15 + [.05] * 12 + [1.] * 14))
 
+    def enable_fmn_toys(self):
+        """Attach training modules only. The deployable actor and its state stay identical."""
+        from .fmn_value import build_critic
+        if self.command_mode != "waypoint":
+            raise ValueError("FMN toys requires a 5D waypoint")
+        self.critic = build_critic(actor_config(self.profile), self.command_dim)
+        self.toy_occ = nn.Linear(self.actor.memory_dim, 81)
+        # Start near the observed sparse L0 prior. Keep a gradient to h_k at step one.
+        nn.init.normal_(self.toy_occ.weight, std=.02)
+        nn.init.constant_(self.toy_occ.bias, -3.)
+
+    @property
+    def fmn_toys(self):
+        return hasattr(self, "toy_occ")
+
+    def load_deployment(self, ckpt):
+        """Never construct or run a privileged memory critic for evaluation."""
+        weights = ckpt["model"]
+        if ckpt.get("training", {}).get("fmn_toys"):
+            self.critic = None
+            weights = {k: v for k, v in weights.items()
+                       if not k.startswith(("critic.", "toy_occ."))}
+        self.load_state_dict(weights, strict=True)
+
     def load_transfer(self, state_dict, source_mode):
         """Load weights for a fresh run. Normal checkpoint resumes always load strictly."""
         if source_mode == self.command_mode:
@@ -129,6 +153,8 @@ class T1Policy(nn.Module):
         return self.scale.new_zeros((batch_size, self.actor.state_dim + self.depth_dim))
 
     def value(self, proprio, command, height, velocity):
+        if self.fmn_toys:
+            raise ValueError("Use online_value with the critic's own history")
         x = torch.cat((proprio * self.scale, self.encode_command(command), 5 * height, velocity), -1)
         return self.critic(x).squeeze(-1)
 

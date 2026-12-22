@@ -528,7 +528,7 @@ function gpu(r){
  return label.length>20?label.slice(0,10)+'…'+label.slice(-4):label;
 }
 const terrain=r=>labels[r.terrain]||r.terrain||r.name.split('/').pop();
-const desc=r=>[terrain(r),modes[r.mode]].filter(Boolean).join(' · ');
+const desc=r=>[terrain(r),modes[r.mode],r.setup?.fmn_toys?'FMN':null].filter(Boolean).join(' · ');
 const short=r=>gpu(r)+' · '+desc(r);
 const progress=r=>r.target?r.step/r.target:null;
 const stageInfo=r=>{
@@ -797,6 +797,7 @@ function details(r){
  ${validation?`<div class="warn">${esc(validation)}</div>`:''}
  ${r.warning?`<small class="warn">${esc(r.warning)}</small>`:''}<div class="note">${esc(analyze(r))}</div>${split}${rule}`);
  $('inspectName').textContent=short(r)+' · 近 '+win+' 轮';
+ const precisionRecall=(p,r)=>ok(p)||ok(r)?pct(p)+' / '+pct(r):'—';
  const values=[
   ['累计样本',fmt(l.total_samples)],['训练进程显存峰值',unit(l.peak_cuda_mib,' MiB')],['设备显存占用',unit(l.device_used_mib,' MiB')],
   ['采样耗时',unit(a.collect_s,' s',2)],['更新耗时',unit(a.update_s,' s',2)],['平均奖励',fmt(a.reward,3)],['步态匹配率',pct(a.gait_match)],
@@ -805,7 +806,10 @@ function details(r){
   ['纵向速度 MAE',unit(a.vx_mae,' m/s',3)],['横向速度 MAE',unit(a.vy_mae,' m/s',3)],['转速 MAE',unit(a.wz_mae,' rad/s',3)],
   ['玩具接触事件',fmt(a.toy_events)],['首次碰撞回合',fmt(a.toy_first_hits)],['回程接触事件',fmt(a.toy_back_events)],['玩具峰值力',unit(a.toy_peak_n,' N',1)],
   ['去程及等待首碰',fmt(a.toy_first_out_wait_hits)],['回程首碰',fmt(a.toy_first_back_hits)],
-  ['玩具网格查准率',pct(a.toy_map_precision)],['玩具网格召回率',pct(a.toy_map_recall)],
+  ['前方占用 · 查准 / 召回',precisionRecall(a.toy_occ_front_precision,a.toy_occ_front_recall)],
+  ['近身占用 · 查准 / 召回',precisionRecall(a.toy_occ_near_precision,a.toy_occ_near_recall)],
+  ['占用分类损失',fmt(a.toy_occ_loss,6)],
+  ['玩具高度网格查准率',pct(a.toy_map_precision)],['玩具高度网格召回率',pct(a.toy_map_recall)],
   ['预判扣分 / 步',fmt(a.toy_lookahead_cost,4)],['接触扣分 / 步',fmt(a.toy_contact_cost,4)],
   ['命中航点',fmt(a.waypoint_hits)],['获得阶段奖励',fmt(a.gates_paid)],['去程超时',fmt(a.timeout_out)],['等待超时',fmt(a.timeout_wait)],['回程超时',fmt(a.timeout_back)],['回家时超时',fmt(a.timeout_home)],
   ['近似 KL',fmt(a.approx_kl,4)],['PPO 裁剪比例',pct(a.clip_fraction)],['Critic 损失',fmt(a.critic,3)],['策略损失',fmt(a.policy,4)],['数值重置',fmt(a.numeric_reset)]
@@ -1082,7 +1086,8 @@ function reportBody(r,width){
  const toyDiagnostics=(scope,t)=>{
   values(scope+'首次碰撞',[['去程及等待',fmt(t.toy_first_out_wait_hits)],['回程',fmt(t.toy_first_back_hits)]]);
   values(scope+'玩具奖惩（每控制步）',[['近距离扣分',fmt(t.toy_near_cost,5)],['预判扣分',fmt(t.toy_lookahead_cost,5)],['接触扣分',fmt(t.toy_contact_cost,5)],['无碰撞航点加分',fmt(t.toy_clean_gate,5)]]);
-  values(scope+'玩具网格（新帧）',[['查准率',pct(t.toy_map_precision)],['召回率',pct(t.toy_map_recall)],['标签正格占比',pct(t.toy_map_positive_rate)],['辅助损失',fmt(t.toy_map_loss,6)]]);
+  values(scope+(s.fmn_toys?'FMN 占用辅助头（新帧）':'玩具占用'),[['前方查准率',pct(t.toy_occ_front_precision)],['前方召回率',pct(t.toy_occ_front_recall)],['近身查准率',pct(t.toy_occ_near_precision)],['近身召回率',pct(t.toy_occ_near_recall)],['分类损失',fmt(t.toy_occ_loss,6)]]);
+  values(scope+'玩具高度网格（新帧）',[['查准率',pct(t.toy_map_precision)],['召回率',pct(t.toy_map_recall)],['标签正格占比',pct(t.toy_map_positive_rate)],['辅助损失',fmt(t.toy_map_loss,6)]]);
  };
  const level=x=>ok(x)?'L'+x:'—';
  const spread=(lo,hi)=>!ok(lo)?'—':lo===hi?level(lo):`${level(lo)}–${level(hi)}`;

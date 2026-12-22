@@ -327,7 +327,7 @@ class ForgetMeNotMemory(TransformerXLModule):
         bias = None
         if p is not None:
             bias = torch.cat((self.decay_bias(p, age.to(torch.float32)), p.new_zeros((batch, 1))), dim=1)
-        if self.age_rel:
+        if hasattr(self, "relative_table"):
             relative = self.relative_table
         else:
             relative = relative_encodings(self.code_count, self.d_model, x.device, self.code_positions().to(x.device))

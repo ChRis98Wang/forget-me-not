@@ -48,6 +48,8 @@ def parser(server):
     p.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=None,
                    help="Capture the Newton physics substeps in a CUDA graph (default on CUDA)")
     p.add_argument("--profile", choices=["small", "paper"])
+    p.add_argument("--fmn-toys", action="store_true",
+                   help="Toy waypoint training with a single FMN actor, supervised readout and independent memory critic")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--command-mode", choices=("velocity", "waypoint"),
                       help="Policy input. Inherits the checkpoint mode, otherwise velocity")
@@ -66,7 +68,7 @@ def parser(server):
     count = p.add_mutually_exclusive_group()
     count.add_argument("--iterations", type=int, help="Additional updates (train default 10)")
     count.add_argument("--until", type=int,
-                       help="Total updates (server default 50000 for Isaac Lab or direct velocity, 10000 otherwise)")
+                       help="Total updates (server default 50000 for FMN toys, Isaac Lab or direct velocity, 10000 otherwise)")
     p.add_argument("--epochs", type=int)
     p.add_argument("--minibatches", type=int, help="Optimizer steps per epoch, must divide num-envs (default 1)")
     p.add_argument("--stable", action="store_true", help="Random starts, route feedback and stable curriculum")
@@ -113,6 +115,33 @@ def parser(server):
 
 def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
+    previous_fmn = ckpt.get("training", {}).get("fmn_toys", False)
+    if args.resume:
+        if args.fmn_toys and not previous_fmn:
+            raise ValueError("Use --init-from and a new --out for the FMN memory critic")
+        args.fmn_toys = previous_fmn
+    if args.fmn_toys:
+        if ckpt.get("training", {}).get("toy_memory", False):
+            raise ValueError("Choose the original waypoint model, without an external toy cache")
+        if args.command_mode not in (None, "waypoint") or args.stair_velocity:
+            raise ValueError("FMN toys uses 5D waypoint commands")
+        if args.terrain or args.challenge not in (None, "toys"):
+            raise ValueError("FMN toys requires --challenge toys")
+        if args.replay not in (None, "packed"):
+            raise ValueError("FMN toys needs packed replay")
+        args.challenge, args.command_mode, args.replay = "toys", "waypoint", "packed"
+        if not args.resume:
+            args.profile = args.profile or ckpt.get("profile", "paper")
+            args.camera = args.camera or "tof_v25"
+            args.dr_preset = args.dr_preset or "deploy"
+            args.vision_dr = args.vision_dr or "v25"
+            if args.num_envs is None:
+                args.num_envs = 1024 if server else 4
+            defaults = dict(steps=512, epochs=4, batch_envs=8, minibatches=gcd(8, args.num_envs),
+                            lr=2.e-5 if args.init_from else 3.e-5)
+            for key, default in defaults.items():
+                if getattr(args, key) is None:
+                    setattr(args, key, default)
     if args.init_from is not None:
         # Keep camera, gait and architecture, never the source course or optimizer settings.
         ckpt = dict(profile=ckpt["profile"], env=ckpt["env"])
@@ -220,7 +249,7 @@ def configure(args, ckpt, server):
         cpu_count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         args.workers = min(max(cpu_count - 1, 0), 8, args.num_envs) if server else 0
     if args.iterations is None and args.until is None:
-        args.until = (50000 if args.stair_velocity or args.engine == "isaaclab" else 10000) if server else start + 10
+        args.until = (50000 if args.fmn_toys or args.stair_velocity or args.engine == "isaaclab" else 10000) if server else start + 10
     end = start + args.iterations if args.iterations is not None else args.until
     if min(args.num_envs, args.epochs, args.threads, args.batch_envs, args.save_every, end) < 1 or args.steps < 5:
         raise ValueError("Use positive counts and at least 5 steps per rollout")
@@ -371,7 +400,7 @@ def recover_log(path, start):
 
 
 def run(args, server=False):
-    if args.stair_velocity and args.fresh and args.init_from is not None:
+    if (args.stair_velocity or args.fmn_toys) and args.fresh and args.init_from is not None:
         raise ValueError("Use --fresh for a random start or --init-from for weight transfer")
     if args.fresh or args.init_from is not None:
         if args.resume:
@@ -396,10 +425,19 @@ def run(args, server=False):
         return
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed + start)
-    model = T1Policy(args.profile, command_mode=args.command_mode, camera=env["camera"]).to(args.device)
-    optimizer = make_optimizer(model, args.lr)
-    if args.init_from:
+    model = T1Policy(args.profile, command_mode=args.command_mode, camera=env["camera"])
+    source_fmn = ckpt.get("training", {}).get("fmn_toys", False)
+    if args.init_from and not source_fmn:
+        # Verify the full legacy state strictly before replacing its value MLP.
         model.load_transfer(ckpt["model"], ckpt["env"].get("command_mode", "velocity"))
+    if args.fmn_toys:
+        model.enable_fmn_toys()
+    if args.init_from and source_fmn:
+        if not args.fmn_toys:
+            raise ValueError("Use toys-fmn to transfer an FMN toys checkpoint")
+        model.load_state_dict(ckpt["model"], strict=True)
+    model = model.to(args.device)
+    optimizer = make_optimizer(model, args.lr)
     if args.resume:
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
@@ -410,6 +448,9 @@ def run(args, server=False):
     del ckpt
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
     training["tof_sampling"] = depth.sampling_info(env["camera"])
+    if args.fmn_toys:
+        training.update(fmn_toys=True, critic_memory="copy_actor", critic_memory_tag="true_step",
+                        gae_lambda=.7, max_grad_norm=3., toy_occ_weight=.2)
     randomization = dict(domain_randomization=domain.describe(args.dr_preset),
                          vision_randomization=vision_dr.describe(args.vision_dr))
     options = {}
@@ -419,7 +460,7 @@ def run(args, server=False):
         from .lab_tof import describe
         randomization["vision_randomization"] = describe(
             args.vision_dr, "warp_terrain", enhanced=args.lab_tof == "enhanced")
-    cfg = dict(vars(args), env=env, start=start, end=end, tof_sampling=training["tof_sampling"],
+    cfg = dict(vars(args), env=env, start=start, end=end, **training,
                torch=str(torch.__version__), **randomization,
                runtime=launch_metadata(args.device, torch.cuda),
                course=course.state() if course else None)
@@ -489,8 +530,8 @@ def run(args, server=False):
             archive = args.archive_every and iteration % args.archive_every == 0
             stopping = bool(stop)
             due = (archive or iteration % args.save_every == 0 or iteration == end or stopping
-                   or (args.engine == "isaaclab" and iteration == 1))
-            if due or args.engine == "isaaclab":
+                   or ((args.engine == "isaaclab" or args.fmn_toys) and iteration == 1))
+            if due or args.engine == "isaaclab" or args.fmn_toys:
                 saved_env = dict(env)
                 if args.vision_dr == "v25":
                     saved_env["vision_steps"] = vision_steps
@@ -529,6 +570,11 @@ def main(argv=None):
         p.description = (f"Direct velocity training on {direct}. Defaults to paper, 1024 environments, "
                          "deploy and V25, 50000 updates.")
     args = p.parse_args(argv)
+    if args.fmn_toys:
+        if shortcut:
+            p.error("Use ./t1.sh toys-fmn or server --fmn-toys")
+        if args.out == p.get_default("out"):
+            args.out = Path("runs/t1_toys_fmn_waypoint")
     if args.engine == "isaaclab":
         if shortcut:
             p.error("Use ./t1.sh lab <task> or server --engine isaaclab for isolated outputs")

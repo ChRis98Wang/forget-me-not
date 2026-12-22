@@ -1,8 +1,8 @@
 # T1 多卡训练操作指南
 
-## 玩具避障分支
+## 玩具往返 FMN
 
-当前分支为 `t1-toy-avoidance`，仅更新此分支。按 [TOY_AVOIDANCE.md](TOY_AVOIDANCE.md) 核实已分配设备、旧五点检查点以及训练解释器。使用独立检出和新输出目录，首次从旧权重迁移用 `--init-from`，后续仅续训新版存档。下方旧任务分配表供定位原实验用。记录无碰撞往返率、到达率、首碰阶段和网格查准率、召回率。
+当前分支为 `t1-toy-fmn`。新任务按 [TOY_FMN.md](TOY_FMN.md) 执行，入口 `./t1.sh toys-fmn`，五维 TGI 航点，512 步整段重放。先确认已分配设备和进程占用。保留运行中的基线，独立检出和输出。首次从零用 `--fresh`，从旧五点策略迁移用 `--init-from`，仅对新版记录使用 `--resume`。核对 `fmn_toys=true`、`critic_memory_tag=true_step`、每轮样本量与峰值显存。以下旧分卡表只供定位历史实验。
 
 ## Isaac Lab 独立训练
 

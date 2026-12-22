@@ -36,6 +36,26 @@ class FeedbackTests(unittest.TestCase):
         rows[4] = dict(episodes=0, toy_clean_gate=0.)
         self.assertEqual(summarize(rows, {})["cutoff"], rows[4])
 
+    def test_fmn_occupancy_is_separate_from_height_and_uses_observed_updates(self):
+        metrics = dict(toy_occ_front_precision=.8, toy_occ_front_recall=.6,
+                       toy_occ_near_precision=.4, toy_occ_near_recall=.3, toy_occ_loss=.144)
+        rows = {1: dict(episodes=60, toy_map_precision=.1, toy_map_recall=.3)}
+        legacy = summarize(rows, {"challenge": "toys"})
+        self.assertFalse(metrics.keys() & legacy["windows"]["100"].keys())
+        self.assertFalse(metrics.keys() & legacy["cutoff"].keys())
+        rows[2] = dict(episodes=40, **dict.fromkeys(metrics, 0.))
+        rows[3] = dict(episodes=0, **metrics)
+        view = summarize(rows, {"challenge": "toys", "fmn_toys": True})
+        self.assertTrue(view["setup"]["fmn_toys"])
+        self.assertEqual(view["cutoff"], rows[3])
+        for window in view["windows"].values():
+            for key, value in metrics.items():
+                self.assertAlmostEqual(window[key], value / 2.)
+            self.assertEqual(window["toy_map_precision"], .1)
+            self.assertEqual(window["toy_map_recall"], .3)
+        rows[4] = dict(episodes=0, toy_occ_loss=0.)
+        self.assertEqual(summarize(rows, {})["cutoff"], rows[4])
+
     def test_setup_only_exposes_supported_scalar_options(self):
         config = dict(engine="mjx-warp", profile="paper", steps=64, epochs=3, minibatches=8,
                       lr=3e-5, target_kl=.015, seed=0, adaptive_speed=False, speed=None,
@@ -47,7 +67,7 @@ class FeedbackTests(unittest.TestCase):
                                      lr=3e-5, target_kl=.015, seed=0, adaptive_speed=False, speed=.2,
                                      dr_preset="deploy", vision_dr="v25"))
         bad = dict(profile="/private/profile", engine="run this", speed={"cmd": "private"},
-                   steps="64;run", lr=float("inf"), adaptive_speed="yes", env={"vision_dr": ["secret"]})
+                   steps="64;run", lr=float("inf"), adaptive_speed="yes", fmn_toys="yes", env={"vision_dr": ["secret"]})
         self.assertEqual(summarize({}, bad)["setup"], {})
 
     def test_current_and_previous_windows_preserve_observed_course_ranges(self):

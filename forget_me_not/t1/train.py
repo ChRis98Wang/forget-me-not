@@ -1,5 +1,6 @@
 """Recurrent PPO on MuJoCo, MJX-Warp or Isaac Lab with the upstream Forget-Me-Not Torch actor."""
 from dataclasses import dataclass
+import math
 
 import numpy as np
 import torch
@@ -9,7 +10,7 @@ from torch.distributions import Normal
 from .curriculum import EpisodeTracker
 from . import challenges, route, stair_speed, waypoint
 from .vector import VectorEnv
-from .packed import integrated_steps, packed_replay
+from .packed import integrated_steps, packed_replay, packed_value
 
 
 def stack_obs(rows, device):
@@ -121,6 +122,7 @@ class Stream:
     fresh_ids: list
     tracker: EpisodeTracker
     engine: str = "mujoco"
+    critic_state: torch.Tensor | None = None
 
     @classmethod
     def start(cls, model, count, env_cfg, seed, workers=0, course=None, engine="mujoco",
@@ -166,6 +168,15 @@ def collect(model, stream, steps, *, compact=False):
     deadline = cfg.get("terrain") in challenges.TASKS and (
         cfg.get("command_mode") == "waypoint" or cfg.get("stair_velocity", False))
     device = initial.device
+    if model.fmn_toys:
+        from .fmn_value import online_value
+        if not compact or cfg.get("terrain") != "toys" or cfg.get("command_mode") != "waypoint":
+            raise ValueError("FMN toys needs packed replay and a toy waypoint task")
+        if stream.critic_state is None:
+            stream.critic_state = model.critic.initial_state(len(initial))[0]
+        # The online critic updates rows in place. Carry one detached starting
+        # bank for this rollout, never a full copy for each tick.
+        critic_initial = stream.critic_state.detach().clone()
     if compact:
         camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride)
     if stream.engine != "mujoco":
@@ -173,6 +184,10 @@ def collect(model, stream, steps, *, compact=False):
     for tick in range(steps):
         obs = stream.obs
         mean, new_state, choice = _sample_action(model, obs, stream.state, stream.fresh_ids)
+        target_step = _local_step(stream.prior_pose, obs["pose"])
+        if model.fmn_toys:
+            v, stream.critic_state, critic_choice = online_value(
+                model, obs, stream.critic_state, target_step, stream.fresh_ids)
         dist = _distribution(model, mean)
         raw = dist.sample()
         # Keep the pre-clipping Gaussian variable for likelihood ratios.
@@ -216,7 +231,12 @@ def collect(model, stream, steps, *, compact=False):
                 images = rows.pop("depth")
             stream.obs = _device_obs(rows, device)
         data.append(dict(**obs, raw=raw, choice=choice, old_logp=dist.log_prob(raw).sum(-1),
-                         target_step=_local_step(stream.prior_pose, obs["pose"]), **info))
+                         target_step=target_step, **info))
+        if model.fmn_toys:
+            data[-1].update(value=v, critic_choice=critic_choice)
+            if done.any():
+                reset_ids = torch.as_tensor(np.flatnonzero(done), device=device)
+                stream.critic_state.index_fill_(0, reset_ids, 0.)
         if compact:
             data[-1].pop("depth")
             camera.record(stream.fresh_ids)
@@ -238,14 +258,22 @@ def collect(model, stream, steps, *, compact=False):
     del data, values, first
     if compact:
         batch["depth_frames"] = camera.result()
-    # The critic is feed-forward. Evaluate the entire sequence in one pass.
-    batch["value"] = _value(model, batch)
-    bootstrap = torch.cat((batch["value"][1:], _value(model, stream.obs)[None]))
+    if model.fmn_toys:
+        batch["critic_initial"] = critic_initial[None]
+        # Do not write the next observation twice at a rollout boundary.
+        final, _, _ = online_value(model, stream.obs, stream.critic_state,
+                                   _local_step(stream.prior_pose, stream.obs["pose"]),
+                                   stream.fresh_ids, peek=True)
+    else:
+        batch["value"] = _value(model, batch)
+        final = _value(model, stream.obs)
+    bootstrap = torch.cat((batch["value"][1:], final[None]))
     bootstrap.masked_fill_(batch["done"], 0.)
     for tick, ids, values in time_limits:
         bootstrap[tick, ids] = values
     batch["bootstrap"] = bootstrap
-    gae = advantages(batch["reward"], batch["value"], bootstrap, batch["done"])
+    gae = advantages(batch["reward"], batch["value"], bootstrap, batch["done"],
+                     lam=.7 if model.fmn_toys else .95)
     batch["returns"] = gae + batch["value"]
     batch["adv"] = (gae - gae.mean()) / gae.std(unbiased=False).clamp_min(1e-6)
     return initial, batch
@@ -318,6 +346,24 @@ def toy_map_loss(pred, target, pose, fresh):
                       map_valid=fresh.float().mean())
 
 
+def occupancy_loss(logits, height, pose, fresh):
+    """Classify toy cells from h_k. Simulation labels are training targets only."""
+    valid = fresh[..., None]
+    occupied = (height - (.4 - pose[..., 2:3])) > .0125
+    # Correct for the positive-class weight so the decision boundary at
+    # unshifted logit 0 corresponds to a probability of one half.
+    err = F.binary_cross_entropy_with_logits(logits + math.log(4.), occupied.float(), reduction="none")
+    loss = (err * (1. + 3.*occupied)).mean(-1)
+    loss = ((loss*fresh).sum(0) / fresh.sum(0).clamp_min(1)).mean()
+    stats = {"toy_occ_loss": loss}
+    for zone, cells in (("near", slice(0, 54)), ("front", slice(54, 81))):
+        pred = (logits[..., cells].detach() > 0) & valid
+        target = occupied[..., cells] & valid
+        for label, mask in (("tp", pred & target), ("pred", pred), ("target", target)):
+            stats[f"occ_{zone}_{label}"] = mask.float().mean()
+    return loss, stats
+
+
 def _loss(model, initial, batch, *, frames=None, cuts=None):
     if frames is None:
         out = replay(model, initial, batch)
@@ -328,7 +374,8 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
     ratio = logratio.exp()
     adv = batch["adv"]
     policy = -torch.minimum(ratio * adv, ratio.clamp(.9, 1.1) * adv).mean()
-    critic = .5 * F.mse_loss(_value(model, batch), batch["returns"])
+    values = packed_value(model, batch, frames) if model.fmn_toys else _value(model, batch)
+    critic = .5 * F.mse_loss(values, batch["returns"])
     height = F.smooth_l1_loss(out["height"], batch["height"], beta=.05)
     velocity = F.mse_loss(out["velocity"], batch["velocity"][..., :2])
     still = (batch["velocity"][..., :2].norm(dim=-1) < .05).float()
@@ -343,11 +390,17 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
         aux, metrics = toy_map_loss(out["height"], batch["height"], batch["pose"], batch["fresh"])
         loss = loss + 6.*aux
         stats.update(metrics, loss=loss)
+    if model.fmn_toys:
+        occ, metrics = occupancy_loss(out["toy_logits"], batch["height"], batch["pose"], batch["fresh"])
+        loss = loss + .2*occ
+        stats.update(metrics, loss=loss)
     return loss, {k: v.detach() for k, v in stats.items()}
 
 
 def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=False, minibatches=1, target_kl=0.):
     """One optimizer step per minibatch. Microbatches keep complete trajectories."""
+    if model.fmn_toys and not packed:
+        raise ValueError("FMN toys needs packed replay")
     count = len(initial)
     if minibatches < 1 or count % minibatches:
         raise ValueError("minibatches must be a positive divisor of the environment count")
@@ -390,7 +443,7 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
                 break
             # Clip optimizer groups separately, keeping the supervised GRU independent.
             for group in optimizer.param_groups:
-                torch.nn.utils.clip_grad_norm_(group["params"], 1., error_if_nonfinite=True)
+                torch.nn.utils.clip_grad_norm_(group["params"], 3. if model.fmn_toys else 1., error_if_nonfinite=True)
             optimizer.step()
             applied += 1
         if stopped:
@@ -417,6 +470,12 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
         stats.update(waypoint_hits=hits, waypoint_switches=batch["waypoint_switch"].sum(),
                      mean_waypoint_hit_error_m=(batch["waypoint_error_m"] * batch["waypoint_hit"]).sum()
                      / hits.clamp_min(1))
+    if model.fmn_toys:
+        for zone in ("near", "front"):
+            tp = stats.pop(f"occ_{zone}_tp")
+            for key, metric in (("pred", "precision"), ("target", "recall")):
+                denom = stats.pop(f"occ_{zone}_{key}")
+                stats[f"toy_occ_{zone}_{metric}"] = tp / denom.clamp_min(1.e-9)
     if "toy_events" in batch:
         tp, actual = stats.pop("map_tp"), stats.pop("map_true")
         stats.update(toy_map_precision=tp/stats.pop("map_found").clamp_min(1.e-9),

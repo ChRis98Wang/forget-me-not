@@ -1,5 +1,7 @@
 # T1 玩具往返训练
 
+**当前分支 `t1-toy-fmn`** 使用 [单一 FMN 策略记忆的玩具训练与评测](TOY_FMN.md)，入口 `./t1.sh toys-fmn`。下方为旧基线与其他任务说明。
+
 `t1-toy-avoidance` 从 `isaaclab-3.1` 的 `051db6f` 分出。玩具五点航点和直接速度模式共用这套奖励与地形监督。原生 MuJoCo、MJX-Warp 和 Isaac Lab 的任务计算使用相同定义。楼梯和踏石沿用原目标。
 
 ## 用已有五点权重开始

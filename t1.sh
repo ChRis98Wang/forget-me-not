@@ -70,6 +70,10 @@ export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 export OPENBLAS_NUM_THREADS="${T1_BLAS_THREADS:-1}"
 py="${T1_PYTHON:-python3}"
 case "$command" in
+    toys-fmn)
+        # One FMN actor. Start from scratch in a separate directory unless a
+        # checkpoint is explicitly requested or that directory can resume.
+        exec "$root/t1.sh" server --fmn-toys "$@" ;;
     stable)
         exec "$root/t1.sh" server --stable --fresh --engine mjx-warp --profile paper \
             --num-envs 1024 --steps 64 --batch-envs 32 --minibatches 8 --epochs 3 \
@@ -91,5 +95,5 @@ case "$command" in
     test) exec "$py" -m unittest discover -s "$root/forget_me_not/t1" -t "$root" -v "$@" ;;
     monitor) exec "$py" -m forget_me_not.t1.monitor "$@" ;;
     board) exec "$py" -m tensorboard.main --logdir runs "$@" ;;
-    *) echo "Usage: $0 {lab|install mjx|install cu128|install cpu|doctor|test|stable|bridge|stairs-velocity|toys|toys-velocity|server|train|eval|monitor|board} [options]. See T1.md." >&2; exit 2 ;;
+    *) echo "Usage: $0 {lab|install mjx|install cu128|install cpu|doctor|test|stable|bridge|stairs-velocity|toys|toys-fmn|toys-velocity|server|train|eval|monitor|board} [options]. See T1.md." >&2; exit 2 ;;
 esac

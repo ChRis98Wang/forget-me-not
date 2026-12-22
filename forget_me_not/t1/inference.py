@@ -62,7 +62,7 @@ class T1Controller:
         env = ckpt["env"]
         model = T1Policy(profile=ckpt["profile"], command_mode=env.get("command_mode", "velocity"),
                          camera=env.get("camera", "legacy"))
-        model.load_state_dict(ckpt["model"], strict=True)
+        model.load_deployment(ckpt)
         return cls(model, device=device, frequency=env["frequency"], duty=env["duty"],
                    stable=env.get("stable", False), speed=env.get("speed", .2),
                    stair_velocity=env.get("stair_velocity", False),
