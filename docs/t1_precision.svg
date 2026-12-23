@@ -1,0 +1,856 @@
+<svg xmlns="http://www.w3.org/2000/svg" lang="zh-CN" viewBox="0 0 1480 1040" width="1480" height="1040" font-family="Inter, Noto Sans CJK SC, Microsoft YaHei, sans-serif">
+<title>T1 全向精准落足 · 周期玩具场与组合几何</title>
+<rect x="0.00" y="0.00" width="1480.00" height="1040.00" fill="#ecf2f5" />
+<text x="44" y="46" font-size="17" fill="#007d73" font-weight="700" text-anchor="start">FORGET-ME-NOT   /   T1</text>
+<text x="42" y="92" font-size="34" fill="#122b41" font-weight="700" text-anchor="start">全向精准落足 · 玩具场</text>
+<text x="43" y="126" font-size="17" fill="#526e80" font-weight="500" text-anchor="start">课程 L4    /    种子 42    /    速度上限 0.35 m/s</text>
+<text x="550" y="60" font-size="16" fill="#526e80" font-weight="500" text-anchor="start">折算密度 · 每 2.6 m × 1.1 m</text>
+<text x="550" y="105" font-size="30" fill="#122b41" font-weight="700" text-anchor="start">16 件</text>
+<text x="785" y="60" font-size="16" fill="#526e80" font-weight="500" text-anchor="start">本周期玩具</text>
+<text x="785" y="105" font-size="30" fill="#122b41" font-weight="700" text-anchor="start">336 件</text>
+<text x="1020" y="60" font-size="16" fill="#526e80" font-weight="500" text-anchor="start">其中组合玩具</text>
+<text x="1020" y="105" font-size="30" fill="#122b41" font-weight="700" text-anchor="start">259 件</text>
+<text x="1255" y="60" font-size="16" fill="#526e80" font-weight="500" text-anchor="start">有效碰撞体</text>
+<text x="1255" y="105" font-size="30" fill="#122b41" font-weight="700" text-anchor="start">672 块</text>
+<rect x="38.00" y="154.00" width="750.00" height="840.00" fill="#fff" rx="18"/>
+<rect x="810.00" y="154.00" width="632.00" height="840.00" fill="#fff" rx="18"/>
+<text x="64" y="198" font-size="21" fill="#122b41" font-weight="700" text-anchor="start">周期地图  /  7.8 m × 7.8 m</text>
+<text x="762" y="197" font-size="16" fill="#526e80" font-weight="500" text-anchor="end">↑  +X 前方     ←  +Y 左侧</text>
+<text x="830" y="198" font-size="21" fill="#122b41" font-weight="700" text-anchor="start">本场组合玩具</text>
+<text x="1420" y="197" font-size="15" fill="#526e80" font-weight="500" text-anchor="end">X 尺寸 × Y 尺寸 × 最大高度</text>
+<rect x="68.00" y="224.00" width="690.00" height="690.00" fill="#f4f8fa" />
+<path d="M68.0,224 v690 M68,224.0 h690" stroke="#dce6ea" fill="none"/>
+<path d="M125.5,224 v690 M68,281.5 h690" stroke="#dce6ea" fill="none"/>
+<path d="M183.0,224 v690 M68,339.0 h690" stroke="#dce6ea" fill="none"/>
+<path d="M240.5,224 v690 M68,396.5 h690" stroke="#dce6ea" fill="none"/>
+<path d="M298.0,224 v690 M68,454.0 h690" stroke="#dce6ea" fill="none"/>
+<path d="M355.5,224 v690 M68,511.5 h690" stroke="#dce6ea" fill="none"/>
+<path d="M413.0,224 v690 M68,569.0 h690" stroke="#dce6ea" fill="none"/>
+<path d="M470.5,224 v690 M68,626.5 h690" stroke="#dce6ea" fill="none"/>
+<path d="M528.0,224 v690 M68,684.0 h690" stroke="#dce6ea" fill="none"/>
+<path d="M585.5,224 v690 M68,741.5 h690" stroke="#dce6ea" fill="none"/>
+<path d="M643.0,224 v690 M68,799.0 h690" stroke="#dce6ea" fill="none"/>
+<path d="M700.5,224 v690 M68,856.5 h690" stroke="#dce6ea" fill="none"/>
+<path d="M758.0,224 v690 M68,914.0 h690" stroke="#dce6ea" fill="none"/>
+<path d="M68,310.99456168936285 L413,543.7 L758,310.99456168936285 V224 H68 Z" fill="#d5e9ff" opacity=".72"/>
+<path d="M68,310.99456168936285 L413,543.7 L758,310.99456168936285" fill="none" stroke="#3976bb" stroke-width="2"/>
+<rect x="372.46" y="546.89" width="7.88" height="2.80" fill="#388e97" />
+<rect x="374.90" y="544.40" width="2.99" height="2.49" fill="#3f9f9f" />
+<rect x="374.90" y="549.69" width="2.99" height="2.49" fill="#3f9f9f" />
+<rect x="374.66" y="517.21" width="6.94" height="6.11" fill="#3d9a9c" />
+<rect x="305.88" y="516.20" width="1.61" height="7.30" fill="#4cc0ac" />
+<rect x="303.46" y="516.20" width="2.42" height="7.30" fill="#3e9c9d" />
+<rect x="301.73" y="516.20" width="1.73" height="7.30" fill="#4cc0ac" />
+<rect x="349.40" y="558.81" width="5.38" height="8.42" fill="#1b4278" />
+<rect x="294.03" y="542.07" width="2.55" height="7.90" fill="#2b6d8a" />
+<rect x="289.49" y="544.60" width="4.54" height="2.85" fill="#235881" />
+<rect x="243.96" y="547.73" width="7.61" height="3.24" fill="#368895" />
+<rect x="243.96" y="545.09" width="7.61" height="2.65" fill="#183c75" />
+<rect x="275.07" y="522.12" width="7.71" height="1.92" fill="#398f98" />
+<rect x="277.53" y="518.71" width="2.78" height="3.41" fill="#338092" />
+<rect x="212.42" y="530.55" width="5.42" height="2.05" fill="#358694" />
+<rect x="212.42" y="532.60" width="1.46" height="5.03" fill="#2c6e8a" />
+<rect x="216.38" y="532.60" width="1.46" height="5.03" fill="#2c6e8a" />
+<rect x="202.93" y="543.80" width="4.73" height="5.32" fill="#21537e" />
+<rect x="228.68" y="565.40" width="5.52" height="3.03" fill="#368895" />
+<rect x="231.28" y="562.38" width="5.52" height="3.03" fill="#3d9a9c" />
+<rect x="129.44" y="523.20" width="5.96" height="1.84" fill="#40a09f" />
+<rect x="128.69" y="519.44" width="7.45" height="3.76" fill="#296887" />
+<rect x="129.44" y="517.37" width="5.96" height="2.07" fill="#3d9a9c" />
+<rect x="172.55" y="513.71" width="7.49" height="6.00" fill="#245b82" />
+<rect x="176.97" y="530.02" width="1.93" height="8.31" fill="#21537f" />
+<rect x="178.90" y="532.68" width="3.43" height="2.99" fill="#173974" />
+<rect x="115.95" y="534.24" width="1.40" height="4.93" fill="#3b949a" />
+<rect x="117.35" y="533.63" width="2.87" height="6.17" fill="#21527e" />
+<rect x="120.22" y="534.24" width="1.58" height="4.93" fill="#388d97" />
+<rect x="101.73" y="555.76" width="7.60" height="6.40" fill="#3b959a" />
+<rect x="84.80" y="557.94" width="2.52" height="6.68" fill="#338192" />
+<rect x="87.32" y="560.08" width="4.49" height="2.40" fill="#2c6f8a" />
+<rect x="726.16" y="519.01" width="1.55" height="6.13" fill="#41a4a0" />
+<rect x="723.84" y="519.01" width="2.32" height="6.13" fill="#276385" />
+<rect x="722.18" y="519.01" width="1.66" height="6.13" fill="#41a4a0" />
+<rect x="745.82" y="518.17" width="8.01" height="3.70" fill="#3a9299" />
+<rect x="688.38" y="516.25" width="1.52" height="5.70" fill="#42a6a2" />
+<rect x="689.91" y="515.54" width="3.11" height="7.12" fill="#2e748c" />
+<rect x="693.02" y="516.25" width="1.71" height="5.70" fill="#40a19f" />
+<rect x="674.09" y="512.57" width="5.26" height="7.77" fill="#348393" />
+<rect x="663.34" y="540.58" width="2.10" height="5.92" fill="#40a19f" />
+<rect x="659.61" y="542.47" width="3.74" height="2.13" fill="#3b959a" />
+<rect x="586.83" y="526.94" width="2.17" height="8.44" fill="#348393" />
+<rect x="589.00" y="526.94" width="5.31" height="2.28" fill="#2b6b89" />
+<rect x="589.00" y="533.10" width="5.31" height="2.28" fill="#2b6b89" />
+<rect x="602.84" y="542.31" width="3.14" height="7.17" fill="#399098" />
+<rect x="546.11" y="530.76" width="7.23" height="1.59" fill="#41a4a0" />
+<rect x="546.11" y="528.38" width="7.23" height="2.38" fill="#276385" />
+<rect x="546.11" y="526.67" width="7.23" height="1.70" fill="#41a4a0" />
+<rect x="545.36" y="514.48" width="8.23" height="6.35" fill="#398f98" />
+<rect x="489.27" y="555.81" width="6.59" height="3.00" fill="#22547f" />
+<rect x="493.42" y="558.80" width="2.44" height="4.69" fill="#2d718b" />
+<rect x="514.98" y="541.64" width="4.62" height="7.63" fill="#48b4a7" />
+<rect x="519.61" y="541.64" width="3.78" height="7.63" fill="#388d97" />
+<rect x="451.61" y="526.42" width="2.61" height="6.63" fill="#245a82" />
+<rect x="446.96" y="528.54" width="4.65" height="2.39" fill="#1a4278" />
+<rect x="356.55" y="454.63" width="5.38" height="4.46" fill="#40a19f" />
+<rect x="356.55" y="459.09" width="5.38" height="3.65" fill="#2a6a88" />
+<rect x="387.08" y="471.44" width="7.74" height="4.00" fill="#45ada4" />
+<rect x="387.08" y="475.44" width="7.74" height="3.28" fill="#337f91" />
+<rect x="374.44" y="474.20" width="2.63" height="7.16" fill="#378a95" />
+<rect x="370.32" y="478.72" width="4.12" height="2.65" fill="#3e9c9d" />
+<rect x="345.45" y="473.61" width="2.00" height="7.17" fill="#2c6f8a" />
+<rect x="347.45" y="475.83" width="1.78" height="2.73" fill="#368794" />
+<rect x="343.67" y="475.83" width="1.78" height="2.73" fill="#368794" />
+<rect x="331.41" y="455.91" width="5.97" height="5.79" fill="#1d487a" />
+<rect x="351.30" y="488.33" width="2.56" height="7.10" fill="#1a4077" />
+<rect x="347.29" y="488.33" width="4.01" height="2.63" fill="#276185" />
+<rect x="263.78" y="484.16" width="2.26" height="5.89" fill="#47b3a7" />
+<rect x="260.38" y="484.16" width="3.40" height="5.89" fill="#338192" />
+<rect x="257.96" y="484.16" width="2.43" height="5.89" fill="#47b3a7" />
+<rect x="257.20" y="475.48" width="6.58" height="6.33" fill="#3a9199" />
+<rect x="213.03" y="459.81" width="5.67" height="3.55" fill="#3b969a" />
+<rect x="213.03" y="463.36" width="5.67" height="2.91" fill="#22557f" />
+<rect x="192.03" y="472.97" width="3.62" height="7.57" fill="#3f9e9e" />
+<rect x="189.07" y="472.97" width="2.97" height="7.57" fill="#286486" />
+<rect x="131.12" y="476.64" width="3.01" height="5.10" fill="#388c97" />
+<rect x="128.44" y="478.22" width="2.68" height="1.94" fill="#3f9e9e" />
+<rect x="134.13" y="478.22" width="2.68" height="1.94" fill="#3f9e9e" />
+<rect x="170.46" y="500.68" width="7.54" height="7.86" fill="#20517e" />
+<rect x="100.74" y="457.37" width="2.37" height="8.04" fill="#348393" />
+<rect x="103.11" y="463.24" width="5.80" height="2.17" fill="#2a6a88" />
+<rect x="103.11" y="457.37" width="5.80" height="2.17" fill="#2a6a88" />
+<rect x="87.47" y="461.08" width="7.15" height="3.85" fill="#255c82" />
+<rect x="736.09" y="454.75" width="5.96" height="2.00" fill="#46b0a5" />
+<rect x="736.09" y="456.75" width="5.96" height="3.00" fill="#317b8f" />
+<rect x="736.09" y="459.75" width="5.96" height="2.14" fill="#46b0a5" />
+<rect x="721.83" y="468.74" width="3.37" height="5.81" fill="#2e738c" />
+<rect x="737.59" y="488.97" width="4.26" height="7.32" fill="#48b5a8" />
+<rect x="734.10" y="488.97" width="3.48" height="7.32" fill="#398e97" />
+<rect x="644.88" y="489.60" width="1.47" height="6.13" fill="#3b939a" />
+<rect x="646.36" y="488.83" width="3.01" height="7.67" fill="#20517e" />
+<rect x="649.36" y="489.60" width="1.66" height="6.13" fill="#388c96" />
+<rect x="663.69" y="472.59" width="4.10" height="5.75" fill="#3a9198" />
+<rect x="630.97" y="456.60" width="2.30" height="6.93" fill="#3d9a9c" />
+<rect x="633.27" y="456.60" width="3.45" height="6.93" fill="#1f4f7d" />
+<rect x="636.72" y="456.60" width="2.46" height="6.93" fill="#3d9a9c" />
+<rect x="614.73" y="468.99" width="8.20" height="8.06" fill="#1f4d7c" />
+<rect x="615.51" y="499.26" width="5.69" height="3.99" fill="#21527e" />
+<rect x="618.19" y="503.25" width="5.69" height="3.99" fill="#2c6f8b" />
+<rect x="533.18" y="498.88" width="4.16" height="1.60" fill="#4cbfac" />
+<rect x="532.66" y="500.48" width="5.21" height="3.26" fill="#3f9f9f" />
+<rect x="533.18" y="503.74" width="4.16" height="1.80" fill="#4abbaa" />
+<rect x="549.51" y="456.78" width="6.39" height="5.33" fill="#358493" />
+<rect x="489.73" y="485.52" width="1.35" height="4.75" fill="#41a4a1" />
+<rect x="486.97" y="484.93" width="2.76" height="5.93" fill="#2c708b" />
+<rect x="485.45" y="485.52" width="1.52" height="4.75" fill="#3f9e9e" />
+<rect x="486.47" y="504.02" width="5.72" height="5.17" fill="#276285" />
+<rect x="432.42" y="459.98" width="7.67" height="3.01" fill="#235881" />
+<rect x="434.87" y="454.63" width="2.76" height="5.35" fill="#194077" />
+<rect x="417.05" y="500.52" width="4.06" height="7.25" fill="#43aaa3" />
+<rect x="413.73" y="500.52" width="3.32" height="7.25" fill="#307a8f" />
+<rect x="375.87" y="415.84" width="7.27" height="1.79" fill="#286486" />
+<rect x="375.87" y="411.44" width="1.96" height="4.39" fill="#1b4479" />
+<rect x="381.18" y="411.44" width="1.96" height="4.39" fill="#1b4479" />
+<rect x="386.20" y="430.83" width="8.28" height="5.69" fill="#399098" />
+<rect x="389.86" y="417.18" width="5.92" height="2.37" fill="#317a8f" />
+<rect x="393.60" y="419.55" width="2.19" height="3.71" fill="#398f98" />
+<rect x="318.17" y="402.97" width="2.85" height="7.50" fill="#3e9c9d" />
+<rect x="321.02" y="402.97" width="4.46" height="2.77" fill="#44aba3" />
+<rect x="329.31" y="402.91" width="7.22" height="3.63" fill="#3b949a" />
+<rect x="329.31" y="399.94" width="7.22" height="2.97" fill="#21527e" />
+<rect x="314.08" y="414.04" width="5.01" height="2.80" fill="#3a9299" />
+<rect x="316.43" y="416.83" width="5.01" height="2.80" fill="#40a2a0" />
+<rect x="275.23" y="401.37" width="5.98" height="2.33" fill="#358694" />
+<rect x="279.00" y="403.70" width="2.21" height="3.65" fill="#3d999c" />
+<rect x="289.96" y="433.63" width="6.19" height="2.02" fill="#286586" />
+<rect x="291.94" y="435.65" width="2.23" height="3.59" fill="#1f4f7d" />
+<rect x="203.59" y="404.01" width="3.30" height="4.21" fill="#2a6988" />
+<rect x="206.89" y="402.03" width="3.30" height="4.21" fill="#338192" />
+<rect x="192.97" y="447.87" width="2.85" height="3.88" fill="#40a09f" />
+<rect x="190.12" y="449.70" width="2.85" height="3.88" fill="#45aea5" />
+<rect x="171.99" y="430.94" width="5.49" height="3.80" fill="#4cc0ac" />
+<rect x="171.99" y="427.83" width="5.49" height="3.11" fill="#40a19f" />
+<rect x="155.63" y="440.30" width="2.99" height="7.42" fill="#327d90" />
+<rect x="158.62" y="442.68" width="5.31" height="2.67" fill="#2b6b89" />
+<rect x="130.68" y="414.31" width="8.15" height="2.35" fill="#399098" />
+<rect x="133.28" y="416.65" width="2.93" height="4.17" fill="#338192" />
+<rect x="76.39" y="430.93" width="5.19" height="1.94" fill="#398e97" />
+<rect x="78.00" y="432.86" width="1.97" height="1.72" fill="#3fa09f" />
+<rect x="78.00" y="429.20" width="1.97" height="1.72" fill="#3fa09f" />
+<rect x="86.41" y="414.73" width="7.67" height="7.53" fill="#266084" />
+<rect x="706.96" y="443.26" width="5.24" height="2.86" fill="#3c979b" />
+<rect x="708.64" y="446.12" width="1.89" height="5.09" fill="#378995" />
+<rect x="701.96" y="398.69" width="2.47" height="7.72" fill="#276285" />
+<rect x="704.43" y="403.55" width="3.87" height="2.86" fill="#327d90" />
+<rect x="689.44" y="441.69" width="5.64" height="2.37" fill="#30798f" />
+<rect x="693.00" y="444.06" width="2.09" height="3.71" fill="#398f98" />
+<rect x="668.59" y="427.99" width="2.63" height="5.77" fill="#388e97" />
+<rect x="665.96" y="430.71" width="2.63" height="5.77" fill="#3f9f9e" />
+<rect x="607.78" y="427.16" width="2.61" height="7.90" fill="#3f9f9e" />
+<rect x="603.14" y="429.69" width="4.64" height="2.84" fill="#3a9399" />
+<rect x="590.03" y="430.08" width="2.70" height="7.58" fill="#3c969b" />
+<rect x="592.73" y="432.51" width="4.80" height="2.73" fill="#368895" />
+<rect x="545.71" y="425.89" width="2.04" height="8.00" fill="#43a9a3" />
+<rect x="547.75" y="428.45" width="3.63" height="2.88" fill="#3f9e9e" />
+<rect x="530.82" y="403.90" width="4.83" height="2.52" fill="#338192" />
+<rect x="533.09" y="401.38" width="4.83" height="2.52" fill="#3b959a" />
+<rect x="561.45" y="433.78" width="5.47" height="2.44" fill="#1a4177" />
+<rect x="561.45" y="429.96" width="2.02" height="3.82" fill="#276285" />
+<rect x="503.80" y="404.38" width="6.19" height="2.05" fill="#1d497a" />
+<rect x="505.72" y="402.56" width="2.35" height="1.82" fill="#296887" />
+<rect x="505.72" y="406.42" width="2.35" height="1.82" fill="#296887" />
+<rect x="507.78" y="428.21" width="5.24" height="5.28" fill="#307a8f" />
+<rect x="433.18" y="397.92" width="2.20" height="8.20" fill="#30778e" />
+<rect x="435.38" y="400.55" width="3.92" height="2.95" fill="#286486" />
+<rect x="458.35" y="427.23" width="8.37" height="4.64" fill="#3f9f9e" />
+<rect x="458.35" y="431.87" width="8.37" height="3.79" fill="#286586" />
+<rect x="358.25" y="342.15" width="2.18" height="5.53" fill="#2a6888" />
+<rect x="360.43" y="342.15" width="5.33" height="1.49" fill="#1d497b" />
+<rect x="360.43" y="346.19" width="5.33" height="1.49" fill="#1d497b" />
+<rect x="402.05" y="340.89" width="7.43" height="4.41" fill="#368895" />
+<rect x="302.49" y="341.53" width="3.87" height="2.69" fill="#348292" />
+<rect x="300.67" y="344.22" width="3.87" height="2.69" fill="#3b969b" />
+<rect x="336.18" y="360.16" width="2.78" height="5.31" fill="#338192" />
+<rect x="331.83" y="360.16" width="4.35" height="1.96" fill="#3b959a" />
+<rect x="320.64" y="385.50" width="4.05" height="8.45" fill="#4bbdab" />
+<rect x="317.32" y="385.50" width="3.31" height="8.45" fill="#3e9d9e" />
+<rect x="262.23" y="343.29" width="4.64" height="7.49" fill="#45ada4" />
+<rect x="258.43" y="343.29" width="3.80" height="7.49" fill="#338091" />
+<rect x="261.90" y="384.95" width="1.87" height="7.38" fill="#255c82" />
+<rect x="263.76" y="387.31" width="3.32" height="2.66" fill="#1b4478" />
+<rect x="187.51" y="386.10" width="6.30" height="2.89" fill="#1a4077" />
+<rect x="189.46" y="388.99" width="2.39" height="2.57" fill="#276185" />
+<rect x="189.46" y="383.53" width="2.39" height="2.57" fill="#276185" />
+<rect x="232.87" y="341.85" width="6.79" height="5.06" fill="#3c969b" />
+<rect x="150.80" y="344.87" width="2.97" height="5.63" fill="#2d718b" />
+<rect x="147.83" y="342.22" width="2.97" height="5.63" fill="#368895" />
+<rect x="134.76" y="384.69" width="2.03" height="6.74" fill="#368995" />
+<rect x="131.15" y="386.85" width="3.61" height="2.43" fill="#30798f" />
+<rect x="102.78" y="339.70" width="5.32" height="2.88" fill="#41a3a0" />
+<rect x="102.78" y="342.58" width="5.32" height="2.36" fill="#2c6d8a" />
+<rect x="72.59" y="374.16" width="8.02" height="4.15" fill="#3f9f9f" />
+<rect x="72.59" y="370.76" width="8.02" height="3.40" fill="#296687" />
+<rect x="733.68" y="371.72" width="1.45" height="4.43" fill="#4cbfac" />
+<rect x="735.13" y="371.17" width="2.96" height="5.54" fill="#3f9f9f" />
+<rect x="738.08" y="371.72" width="1.63" height="4.43" fill="#4abbaa" />
+<rect x="750.83" y="344.38" width="5.13" height="5.72" fill="#1d487a" />
+<rect x="648.89" y="378.59" width="7.46" height="2.50" fill="#21537f" />
+<rect x="651.27" y="374.14" width="2.68" height="4.45" fill="#173a74" />
+<rect x="647.65" y="353.65" width="6.38" height="2.84" fill="#255c82" />
+<rect x="651.67" y="356.48" width="2.36" height="4.44" fill="#2f778e" />
+<rect x="586.16" y="389.26" width="5.37" height="1.95" fill="#40a09f" />
+<rect x="586.16" y="391.21" width="5.37" height="2.92" fill="#245b82" />
+<rect x="586.16" y="394.13" width="5.37" height="2.09" fill="#40a09f" />
+<rect x="589.01" y="362.80" width="8.26" height="3.46" fill="#2a6988" />
+<rect x="557.50" y="384.13" width="8.23" height="2.15" fill="#46b1a6" />
+<rect x="557.50" y="386.28" width="8.23" height="3.22" fill="#327e91" />
+<rect x="557.50" y="389.50" width="8.23" height="2.30" fill="#46b1a6" />
+<rect x="576.29" y="355.26" width="4.52" height="8.20" fill="#3a9299" />
+<rect x="535.34" y="339.41" width="6.48" height="4.53" fill="#3f9e9e" />
+<rect x="535.34" y="343.94" width="6.48" height="3.71" fill="#286385" />
+<rect x="490.17" y="353.76" width="1.52" height="5.05" fill="#44aba3" />
+<rect x="486.43" y="353.76" width="3.73" height="1.36" fill="#3e9d9d" />
+<rect x="486.43" y="357.45" width="3.73" height="1.36" fill="#3e9d9d" />
+<rect x="505.83" y="369.64" width="5.37" height="3.36" fill="#1d4a7b" />
+<rect x="519.40" y="374.52" width="4.10" height="6.26" fill="#42a7a2" />
+<rect x="516.04" y="374.52" width="3.36" height="6.26" fill="#2e758d" />
+<rect x="421.02" y="385.33" width="2.55" height="7.77" fill="#358694" />
+<rect x="416.49" y="387.82" width="4.53" height="2.80" fill="#2f758d" />
+<rect x="444.38" y="368.64" width="7.62" height="2.16" fill="#327f91" />
+<rect x="444.38" y="370.80" width="2.82" height="3.38" fill="#3a9399" />
+<rect x="389.77" y="330.11" width="2.80" height="6.27" fill="#368794" />
+<rect x="392.57" y="330.11" width="2.29" height="6.27" fill="#173a74" />
+<rect x="361.95" y="288.55" width="3.40" height="6.01" fill="#48b6a8" />
+<rect x="365.35" y="288.55" width="2.78" height="6.01" fill="#398f98" />
+<rect x="305.05" y="288.50" width="2.20" height="5.99" fill="#4abbaa" />
+<rect x="301.76" y="288.50" width="3.29" height="5.99" fill="#3a9199" />
+<rect x="299.40" y="288.50" width="2.35" height="5.99" fill="#4abbaa" />
+<rect x="302.69" y="297.96" width="4.61" height="7.66" fill="#399098" />
+<rect x="290.66" y="315.72" width="3.05" height="5.52" fill="#245b82" />
+<rect x="285.88" y="315.72" width="4.78" height="2.04" fill="#2f778e" />
+<rect x="284.86" y="282.98" width="3.14" height="7.38" fill="#358694" />
+<rect x="288.00" y="282.98" width="2.57" height="7.38" fill="#163873" />
+<rect x="285.18" y="299.11" width="3.69" height="7.28" fill="#47b2a6" />
+<rect x="288.87" y="299.11" width="3.02" height="7.28" fill="#368895" />
+<rect x="202.06" y="288.28" width="5.43" height="3.61" fill="#378b96" />
+<rect x="202.06" y="285.33" width="5.43" height="2.95" fill="#1a4177" />
+<rect x="231.58" y="300.50" width="3.66" height="3.42" fill="#348493" />
+<rect x="233.30" y="297.08" width="3.66" height="3.42" fill="#3c979b" />
+<rect x="220.57" y="302.91" width="2.75" height="3.81" fill="#255d83" />
+<rect x="217.82" y="301.12" width="2.75" height="3.81" fill="#30788e" />
+<rect x="161.93" y="284.42" width="2.17" height="8.33" fill="#43a8a2" />
+<rect x="158.07" y="287.08" width="3.86" height="3.00" fill="#3e9d9e" />
+<rect x="148.27" y="298.71" width="2.40" height="6.27" fill="#2b6d89" />
+<rect x="144.52" y="302.66" width="3.75" height="2.32" fill="#358593" />
+<rect x="169.80" y="329.35" width="3.84" height="8.14" fill="#3d999c" />
+<rect x="173.65" y="329.35" width="3.14" height="8.14" fill="#255c82" />
+<rect x="111.99" y="328.57" width="6.08" height="2.30" fill="#42a7a2" />
+<rect x="111.99" y="330.87" width="6.08" height="3.45" fill="#2a6888" />
+<rect x="111.99" y="334.32" width="6.08" height="2.46" fill="#42a7a2" />
+<rect x="100.04" y="302.80" width="6.96" height="5.44" fill="#368895" />
+<rect x="744.92" y="332.91" width="7.81" height="1.75" fill="#3c979b" />
+<rect x="744.92" y="330.29" width="7.81" height="2.62" fill="#1d497b" />
+<rect x="744.92" y="328.42" width="7.81" height="1.87" fill="#3c979b" />
+<rect x="744.54" y="315.48" width="6.67" height="8.08" fill="#173a74" />
+<rect x="717.99" y="327.44" width="2.71" height="8.39" fill="#2d718b" />
+<rect x="720.70" y="332.73" width="4.24" height="3.11" fill="#368895" />
+<rect x="678.87" y="328.74" width="1.95" height="5.98" fill="#30798e" />
+<rect x="680.83" y="333.11" width="4.78" height="1.61" fill="#255e83" />
+<rect x="680.83" y="328.74" width="4.78" height="1.61" fill="#255e83" />
+<rect x="690.83" y="329.25" width="7.82" height="5.17" fill="#1f4d7c" />
+<rect x="617.23" y="304.12" width="6.11" height="2.97" fill="#47b2a6" />
+<rect x="617.23" y="301.70" width="6.11" height="2.43" fill="#368895" />
+<rect x="593.61" y="313.96" width="5.19" height="2.52" fill="#255d83" />
+<rect x="595.27" y="316.47" width="1.87" height="4.48" fill="#1c4579" />
+<rect x="590.98" y="293.07" width="7.44" height="1.91" fill="#3a9299" />
+<rect x="593.36" y="289.67" width="2.68" height="3.40" fill="#348493" />
+<rect x="533.21" y="331.81" width="4.55" height="2.64" fill="#1f4f7d" />
+<rect x="531.07" y="334.46" width="4.55" height="2.64" fill="#2b6d89" />
+<rect x="543.59" y="320.77" width="5.83" height="2.24" fill="#40a19f" />
+<rect x="545.45" y="316.79" width="2.10" height="3.97" fill="#3b969a" />
+<rect x="493.20" y="331.33" width="5.22" height="2.85" fill="#348393" />
+<rect x="490.75" y="334.18" width="5.22" height="2.85" fill="#3c969b" />
+<rect x="507.15" y="315.36" width="3.76" height="4.16" fill="#2a6988" />
+<rect x="505.38" y="311.20" width="3.76" height="4.16" fill="#338292" />
+<rect x="413.54" y="299.30" width="7.09" height="3.01" fill="#317c90" />
+<rect x="415.81" y="302.30" width="2.55" height="5.35" fill="#2a6a88" />
+<rect x="429.45" y="286.56" width="7.49" height="2.83" fill="#1c477a" />
+<rect x="429.45" y="282.13" width="2.77" height="4.43" fill="#296787" />
+<rect x="386.94" y="230.20" width="5.35" height="3.74" fill="#163773" />
+<rect x="389.46" y="233.93" width="5.35" height="3.74" fill="#245a82" />
+<rect x="359.23" y="253.09" width="3.79" height="6.71" fill="#4abaa9" />
+<rect x="356.13" y="253.09" width="3.10" height="6.71" fill="#3c969b" />
+<rect x="321.20" y="259.89" width="1.95" height="6.16" fill="#3a9399" />
+<rect x="317.74" y="261.86" width="3.46" height="2.22" fill="#358593" />
+<rect x="308.15" y="243.10" width="2.84" height="7.34" fill="#44aba3" />
+<rect x="305.82" y="243.10" width="2.32" height="7.34" fill="#317b90" />
+<rect x="265.11" y="255.41" width="1.56" height="5.99" fill="#358694" />
+<rect x="261.30" y="259.79" width="3.81" height="1.62" fill="#2c6f8a" />
+<rect x="261.30" y="255.41" width="3.81" height="1.62" fill="#2c6f8a" />
+<rect x="246.77" y="259.43" width="7.25" height="3.53" fill="#2b6d8a" />
+<rect x="232.58" y="232.21" width="6.49" height="2.60" fill="#255e83" />
+<rect x="234.66" y="227.60" width="2.34" height="4.61" fill="#1c4679" />
+<rect x="205.99" y="272.21" width="4.45" height="2.68" fill="#204f7d" />
+<rect x="203.90" y="274.89" width="4.45" height="2.68" fill="#2b6d8a" />
+<rect x="145.54" y="238.99" width="5.12" height="3.13" fill="#3fa09f" />
+<rect x="147.95" y="242.12" width="5.12" height="3.13" fill="#45ada4" />
+<rect x="131.47" y="231.81" width="6.74" height="2.75" fill="#2d718b" />
+<rect x="131.47" y="227.52" width="2.49" height="4.29" fill="#368895" />
+<rect x="87.00" y="273.97" width="8.38" height="1.88" fill="#40a2a0" />
+<rect x="87.00" y="275.85" width="8.38" height="2.82" fill="#266084" />
+<rect x="87.00" y="278.67" width="8.38" height="2.02" fill="#40a2a0" />
+<rect x="103.11" y="258.87" width="6.76" height="7.65" fill="#2d718b" />
+<rect x="746.92" y="273.15" width="5.13" height="2.41" fill="#3b949a" />
+<rect x="748.51" y="271.01" width="1.95" height="2.14" fill="#41a4a0" />
+<rect x="748.51" y="275.56" width="1.95" height="2.14" fill="#41a4a0" />
+<rect x="719.44" y="230.91" width="6.14" height="5.14" fill="#2f778e" />
+<rect x="733.62" y="241.96" width="3.06" height="5.93" fill="#358694" />
+<rect x="736.67" y="243.85" width="5.43" height="2.13" fill="#2f768d" />
+<rect x="651.28" y="256.99" width="5.21" height="2.18" fill="#3f9f9e" />
+<rect x="651.28" y="259.17" width="1.41" height="5.34" fill="#388e97" />
+<rect x="655.08" y="259.17" width="1.41" height="5.34" fill="#388e97" />
+<rect x="676.66" y="245.34" width="5.13" height="5.26" fill="#20517e" />
+<rect x="587.49" y="224.33" width="1.90" height="7.11" fill="#337f91" />
+<rect x="589.39" y="226.53" width="1.69" height="2.70" fill="#3b949a" />
+<rect x="585.80" y="226.53" width="1.69" height="2.70" fill="#3b949a" />
+<rect x="617.73" y="240.32" width="8.27" height="5.12" fill="#276385" />
+<rect x="575.91" y="230.63" width="7.17" height="2.70" fill="#2a6b89" />
+<rect x="575.91" y="233.33" width="2.65" height="4.22" fill="#348393" />
+<rect x="551.10" y="276.05" width="5.26" height="3.33" fill="#388c97" />
+<rect x="551.10" y="273.33" width="5.26" height="2.72" fill="#1b4478" />
+<rect x="518.51" y="275.48" width="2.70" height="5.16" fill="#3b959a" />
+<rect x="521.21" y="273.05" width="2.70" height="5.16" fill="#41a5a1" />
+<rect x="479.06" y="273.01" width="4.16" height="2.67" fill="#3b959a" />
+<rect x="477.10" y="275.68" width="4.16" height="2.67" fill="#42a5a1" />
+<rect x="518.59" y="255.50" width="2.55" height="5.09" fill="#348292" />
+<rect x="521.14" y="255.50" width="3.99" height="1.88" fill="#3b959a" />
+<rect x="437.84" y="225.21" width="2.19" height="7.48" fill="#44aca4" />
+<rect x="434.56" y="225.21" width="3.28" height="7.48" fill="#2e748c" />
+<rect x="432.22" y="225.21" width="2.34" height="7.48" fill="#44aca4" />
+<rect x="419.58" y="270.49" width="4.94" height="7.13" fill="#348292" />
+<rect x="381.18" y="904.27" width="1.91" height="5.16" fill="#3a9399" />
+<rect x="377.27" y="903.62" width="3.91" height="6.44" fill="#20507e" />
+<rect x="375.12" y="904.27" width="2.15" height="5.16" fill="#378c96" />
+<rect x="402.01" y="891.43" width="5.81" height="6.79" fill="#368795" />
+<rect x="333.52" y="860.85" width="2.16" height="8.30" fill="#41a4a0" />
+<rect x="335.67" y="863.50" width="3.83" height="2.99" fill="#3d999c" />
+<rect x="320.26" y="903.63" width="5.88" height="2.00" fill="#2f758d" />
+<rect x="320.26" y="900.50" width="2.18" height="3.13" fill="#388c96" />
+<rect x="344.82" y="891.95" width="4.25" height="3.15" fill="#204f7d" />
+<rect x="346.82" y="888.79" width="4.25" height="3.15" fill="#2b6d8a" />
+<rect x="258.29" y="890.75" width="2.91" height="6.85" fill="#265f84" />
+<rect x="261.20" y="892.95" width="5.18" height="2.47" fill="#1c477a" />
+<rect x="288.92" y="907.00" width="3.76" height="6.05" fill="#3b959a" />
+<rect x="285.84" y="907.00" width="3.08" height="6.05" fill="#21537f" />
+<rect x="190.60" y="891.45" width="2.84" height="6.22" fill="#296687" />
+<rect x="193.43" y="893.38" width="2.52" height="2.36" fill="#337f91" />
+<rect x="188.08" y="893.38" width="2.52" height="2.36" fill="#337f91" />
+<rect x="184.09" y="863.48" width="5.40" height="3.46" fill="#22547f" />
+<rect x="212.36" y="858.20" width="5.01" height="3.39" fill="#235981" />
+<rect x="214.72" y="861.59" width="5.01" height="3.39" fill="#2e758d" />
+<rect x="171.17" y="873.25" width="7.08" height="3.04" fill="#368995" />
+<rect x="171.17" y="876.29" width="2.62" height="4.75" fill="#3e9b9d" />
+<rect x="155.22" y="888.70" width="6.40" height="4.24" fill="#3fa09f" />
+<rect x="155.22" y="892.95" width="6.40" height="3.47" fill="#296787" />
+<rect x="88.06" y="875.39" width="2.99" height="5.16" fill="#3a9399" />
+<rect x="91.05" y="875.39" width="2.45" height="5.16" fill="#204f7d" />
+<rect x="71.75" y="891.95" width="6.18" height="1.86" fill="#398f98" />
+<rect x="73.72" y="888.63" width="2.22" height="3.31" fill="#338091" />
+<rect x="719.74" y="867.30" width="6.27" height="2.43" fill="#2d708b" />
+<rect x="721.75" y="862.98" width="2.26" height="4.32" fill="#255c82" />
+<rect x="730.61" y="890.23" width="2.61" height="6.98" fill="#2c6e8a" />
+<rect x="733.22" y="894.63" width="4.09" height="2.58" fill="#358694" />
+<rect x="734.35" y="906.27" width="3.67" height="5.02" fill="#2b6c89" />
+<rect x="730.68" y="903.90" width="3.67" height="5.02" fill="#358493" />
+<rect x="673.89" y="906.15" width="6.24" height="2.21" fill="#3c989b" />
+<rect x="675.82" y="908.36" width="2.37" height="1.96" fill="#42a7a2" />
+<rect x="675.82" y="904.19" width="2.37" height="1.96" fill="#42a7a2" />
+<rect x="643.77" y="862.63" width="7.10" height="7.06" fill="#245b82" />
+<rect x="648.94" y="889.52" width="6.18" height="2.39" fill="#1c4579" />
+<rect x="652.83" y="891.91" width="2.29" height="3.74" fill="#286586" />
+<rect x="633.72" y="876.74" width="1.75" height="5.95" fill="#49b8a9" />
+<rect x="635.46" y="876.00" width="3.57" height="7.44" fill="#3a9299" />
+<rect x="639.03" y="876.74" width="1.96" height="5.95" fill="#47b3a7" />
+<rect x="616.57" y="862.04" width="6.56" height="5.51" fill="#317b8f" />
+<rect x="532.79" y="871.43" width="3.51" height="4.06" fill="#3e9c9d" />
+<rect x="531.14" y="875.49" width="3.51" height="4.06" fill="#44aba3" />
+<rect x="577.73" y="873.79" width="3.81" height="4.00" fill="#3f9e9e" />
+<rect x="575.93" y="877.79" width="3.81" height="4.00" fill="#44aca4" />
+<rect x="529.37" y="890.87" width="6.51" height="2.65" fill="#163873" />
+<rect x="533.47" y="886.73" width="2.41" height="4.14" fill="#245b82" />
+<rect x="514.15" y="862.96" width="4.51" height="5.08" fill="#41a3a0" />
+<rect x="518.66" y="862.96" width="3.69" height="5.08" fill="#2b6d8a" />
+<rect x="486.24" y="889.89" width="8.33" height="2.58" fill="#317c90" />
+<rect x="491.49" y="892.47" width="3.08" height="4.03" fill="#399198" />
+<rect x="492.00" y="857.02" width="2.89" height="6.03" fill="#3a9399" />
+<rect x="486.86" y="858.95" width="5.14" height="2.17" fill="#358493" />
+<rect x="459.24" y="879.55" width="6.96" height="4.52" fill="#358694" />
+<rect x="459.24" y="875.85" width="6.96" height="3.70" fill="#173974" />
+<rect x="414.62" y="907.03" width="4.07" height="5.74" fill="#46b1a6" />
+<rect x="418.70" y="907.03" width="3.33" height="5.74" fill="#368794" />
+<rect x="403.24" y="850.82" width="5.64" height="3.47" fill="#22547f" />
+<rect x="400.58" y="847.36" width="5.64" height="3.47" fill="#2d718b" />
+<rect x="365.86" y="828.67" width="2.33" height="6.56" fill="#348393" />
+<rect x="362.22" y="828.67" width="3.64" height="2.43" fill="#3c979b" />
+<rect x="329.27" y="833.62" width="1.79" height="4.42" fill="#4abcaa" />
+<rect x="331.06" y="833.07" width="3.65" height="5.52" fill="#3d9a9c" />
+<rect x="334.71" y="833.62" width="2.01" height="4.42" fill="#49b8a9" />
+<rect x="334.20" y="802.42" width="5.14" height="8.40" fill="#235981" />
+<rect x="272.84" y="848.46" width="8.24" height="2.13" fill="#4dc2ad" />
+<rect x="272.84" y="850.58" width="8.24" height="3.19" fill="#40a19f" />
+<rect x="272.84" y="853.77" width="8.24" height="2.28" fill="#4dc2ad" />
+<rect x="244.35" y="802.26" width="5.42" height="5.30" fill="#245a81" />
+<rect x="220.79" y="847.80" width="2.11" height="7.43" fill="#3d9a9c" />
+<rect x="215.62" y="847.80" width="5.17" height="2.01" fill="#368794" />
+<rect x="215.62" y="853.23" width="5.17" height="2.01" fill="#368794" />
+<rect x="216.31" y="834.42" width="7.92" height="3.27" fill="#21527e" />
+<rect x="187.18" y="844.28" width="4.09" height="4.66" fill="#20507d" />
+<rect x="191.27" y="846.48" width="4.09" height="4.66" fill="#2c6d8a" />
+<rect x="140.60" y="845.05" width="7.85" height="2.26" fill="#3e9d9d" />
+<rect x="140.60" y="847.31" width="7.85" height="3.39" fill="#22547f" />
+<rect x="140.60" y="850.70" width="7.85" height="2.42" fill="#3e9d9d" />
+<rect x="171.93" y="831.25" width="5.91" height="6.82" fill="#3f9f9e" />
+<rect x="132.71" y="834.55" width="1.94" height="6.79" fill="#2b6c89" />
+<rect x="134.65" y="836.73" width="3.45" height="2.44" fill="#225780" />
+<rect x="113.35" y="839.08" width="5.50" height="2.12" fill="#245b82" />
+<rect x="117.37" y="833.89" width="1.49" height="5.19" fill="#163873" />
+<rect x="113.35" y="833.89" width="1.49" height="5.19" fill="#163873" />
+<rect x="75.27" y="816.09" width="5.23" height="4.22" fill="#368895" />
+<rect x="710.39" y="848.46" width="1.64" height="6.08" fill="#48b5a7" />
+<rect x="707.93" y="848.46" width="2.45" height="6.08" fill="#358493" />
+<rect x="706.18" y="848.46" width="1.75" height="6.08" fill="#48b5a7" />
+<rect x="717.44" y="845.11" width="7.76" height="7.18" fill="#1e4b7b" />
+<rect x="744.45" y="833.91" width="7.98" height="2.04" fill="#399098" />
+<rect x="744.45" y="830.71" width="2.95" height="3.20" fill="#40a19f" />
+<rect x="674.62" y="820.32" width="6.22" height="2.88" fill="#245b82" />
+<rect x="676.55" y="823.20" width="2.36" height="2.56" fill="#2f778e" />
+<rect x="676.55" y="817.75" width="2.36" height="2.56" fill="#2f778e" />
+<rect x="649.63" y="830.89" width="3.99" height="7.32" fill="#20517e" />
+<rect x="623.02" y="843.16" width="2.47" height="5.57" fill="#3f9e9e" />
+<rect x="625.50" y="844.88" width="2.20" height="2.12" fill="#44aca4" />
+<rect x="620.83" y="844.88" width="2.20" height="2.12" fill="#44aca4" />
+<rect x="588.87" y="801.71" width="5.01" height="5.34" fill="#296787" />
+<rect x="617.39" y="802.37" width="3.94" height="5.60" fill="#286486" />
+<rect x="621.33" y="799.74" width="3.94" height="5.60" fill="#327e91" />
+<rect x="562.45" y="818.29" width="2.72" height="6.98" fill="#338192" />
+<rect x="558.20" y="818.29" width="4.25" height="2.58" fill="#3b959a" />
+<rect x="532.24" y="820.28" width="5.90" height="3.04" fill="#255c83" />
+<rect x="534.12" y="814.88" width="2.12" height="5.40" fill="#1b4478" />
+<rect x="475.79" y="844.37" width="3.84" height="5.30" fill="#48b6a8" />
+<rect x="479.63" y="844.37" width="3.14" height="5.30" fill="#399098" />
+<rect x="489.25" y="831.16" width="3.08" height="4.20" fill="#317b8f" />
+<rect x="486.18" y="833.14" width="3.08" height="4.20" fill="#399098" />
+<rect x="520.57" y="848.38" width="3.90" height="5.07" fill="#388e97" />
+<rect x="517.37" y="848.38" width="3.19" height="5.07" fill="#1c477a" />
+<rect x="443.66" y="814.03" width="3.87" height="2.98" fill="#388d97" />
+<rect x="445.48" y="817.00" width="3.87" height="2.98" fill="#3f9f9e" />
+<rect x="417.90" y="845.70" width="6.30" height="2.85" fill="#399098" />
+<rect x="417.90" y="843.37" width="6.30" height="2.33" fill="#1e4a7b" />
+<rect x="434.12" y="813.66" width="6.20" height="2.91" fill="#41a4a1" />
+<rect x="436.10" y="816.57" width="2.23" height="5.17" fill="#3d999c" />
+<rect x="378.03" y="773.62" width="2.98" height="7.39" fill="#2c6d8a" />
+<rect x="373.36" y="778.28" width="4.67" height="2.73" fill="#358594" />
+<rect x="385.06" y="774.04" width="3.94" height="4.20" fill="#3d9a9c" />
+<rect x="389.00" y="772.06" width="3.94" height="4.20" fill="#43a9a2" />
+<rect x="300.83" y="788.99" width="6.97" height="2.67" fill="#245981" />
+<rect x="302.99" y="786.62" width="2.65" height="2.38" fill="#2f758d" />
+<rect x="302.99" y="791.67" width="2.65" height="2.38" fill="#2f758d" />
+<rect x="302.52" y="775.55" width="5.16" height="5.05" fill="#1f4d7c" />
+<rect x="293.35" y="773.16" width="4.26" height="8.46" fill="#388e97" />
+<rect x="289.87" y="773.16" width="3.48" height="8.46" fill="#1c477a" />
+<rect x="270.33" y="758.91" width="8.16" height="3.23" fill="#173974" />
+<rect x="275.47" y="762.14" width="3.02" height="5.05" fill="#245b82" />
+<rect x="245.50" y="758.68" width="4.28" height="5.11" fill="#3d989c" />
+<rect x="242.01" y="758.68" width="3.50" height="5.11" fill="#245a82" />
+<rect x="214.88" y="774.93" width="7.77" height="1.91" fill="#2c6d8a" />
+<rect x="214.88" y="776.85" width="2.10" height="4.69" fill="#20507d" />
+<rect x="220.55" y="776.85" width="2.10" height="4.69" fill="#20507d" />
+<rect x="189.23" y="750.25" width="3.74" height="5.07" fill="#2b6c89" />
+<rect x="179.01" y="745.03" width="2.18" height="7.63" fill="#3a9399" />
+<rect x="175.74" y="745.03" width="3.27" height="7.63" fill="#1a4077" />
+<rect x="173.41" y="745.03" width="2.33" height="7.63" fill="#3a9399" />
+<rect x="156.92" y="762.60" width="6.08" height="7.18" fill="#255d83" />
+<rect x="102.89" y="760.51" width="3.02" height="6.11" fill="#1b4378" />
+<rect x="100.21" y="762.40" width="2.68" height="2.32" fill="#286486" />
+<rect x="105.91" y="762.40" width="2.68" height="2.32" fill="#286486" />
+<rect x="86.00" y="747.23" width="6.58" height="6.56" fill="#368895" />
+<rect x="72.15" y="764.25" width="6.46" height="2.71" fill="#2b6d89" />
+<rect x="76.22" y="760.02" width="2.39" height="4.24" fill="#358593" />
+<rect x="722.40" y="787.78" width="6.53" height="2.50" fill="#2a6a88" />
+<rect x="724.50" y="790.28" width="2.35" height="4.45" fill="#21547f" />
+<rect x="706.03" y="787.97" width="4.09" height="5.37" fill="#388c96" />
+<rect x="710.12" y="785.44" width="4.09" height="5.37" fill="#3f9e9e" />
+<rect x="648.70" y="744.83" width="2.03" height="8.26" fill="#3e9d9e" />
+<rect x="650.73" y="744.83" width="4.96" height="2.23" fill="#378b96" />
+<rect x="650.73" y="750.86" width="4.96" height="2.23" fill="#378b96" />
+<rect x="647.85" y="759.61" width="7.48" height="6.57" fill="#173974" />
+<rect x="589.91" y="759.51" width="6.98" height="2.86" fill="#2e738c" />
+<rect x="592.07" y="756.97" width="2.65" height="2.54" fill="#378a96" />
+<rect x="592.07" y="762.36" width="2.65" height="2.54" fill="#378a96" />
+<rect x="633.56" y="787.20" width="7.63" height="7.46" fill="#398e97" />
+<rect x="575.10" y="751.43" width="7.62" height="4.06" fill="#44aca4" />
+<rect x="575.10" y="748.11" width="7.62" height="3.32" fill="#327e91" />
+<rect x="560.84" y="759.89" width="2.43" height="5.76" fill="#368895" />
+<rect x="563.28" y="761.73" width="4.33" height="2.07" fill="#2f778e" />
+<rect x="502.09" y="785.15" width="2.53" height="4.81" fill="#265f84" />
+<rect x="504.62" y="787.41" width="2.53" height="4.81" fill="#307a8f" />
+<rect x="475.49" y="759.76" width="7.15" height="4.40" fill="#378a96" />
+<rect x="475.49" y="756.17" width="7.15" height="3.60" fill="#193f76" />
+<rect x="459.05" y="786.65" width="7.86" height="1.54" fill="#398f98" />
+<rect x="459.05" y="788.19" width="7.86" height="2.30" fill="#173874" />
+<rect x="459.05" y="790.49" width="7.86" height="1.65" fill="#398f98" />
+<rect x="413.35" y="772.97" width="7.66" height="7.52" fill="#255c82" />
+<rect x="446.60" y="760.76" width="3.99" height="4.35" fill="#235780" />
+<rect x="442.61" y="758.72" width="3.99" height="4.35" fill="#2e738c" />
+<rect x="410.18" y="715.68" width="1.68" height="5.18" fill="#45ada4" />
+<rect x="406.75" y="715.04" width="3.44" height="6.47" fill="#337f91" />
+<rect x="404.85" y="715.68" width="1.89" height="5.18" fill="#43a8a2" />
+<rect x="402.28" y="687.87" width="7.27" height="3.13" fill="#1c4679" />
+<rect x="385.84" y="702.54" width="7.00" height="4.14" fill="#47b3a7" />
+<rect x="385.84" y="699.15" width="7.00" height="3.38" fill="#378a96" />
+<rect x="303.47" y="708.03" width="7.84" height="3.72" fill="#4abaa9" />
+<rect x="303.47" y="704.99" width="7.84" height="3.04" fill="#3c969b" />
+<rect x="345.36" y="694.78" width="6.00" height="2.88" fill="#173a74" />
+<rect x="349.15" y="690.27" width="2.22" height="4.51" fill="#255c82" />
+<rect x="285.65" y="738.45" width="7.48" height="2.34" fill="#3b959a" />
+<rect x="285.65" y="734.95" width="7.48" height="3.51" fill="#1c4579" />
+<rect x="285.65" y="732.44" width="7.48" height="2.51" fill="#3b959a" />
+<rect x="241.66" y="702.66" width="8.39" height="5.24" fill="#338192" />
+<rect x="219.66" y="688.32" width="2.98" height="8.21" fill="#245a81" />
+<rect x="214.99" y="693.50" width="4.67" height="3.04" fill="#2f758d" />
+<rect x="227.34" y="733.30" width="5.64" height="3.93" fill="#41a4a1" />
+<rect x="227.34" y="737.23" width="5.64" height="3.22" fill="#2c708b" />
+<rect x="207.86" y="689.98" width="3.00" height="6.92" fill="#337f91" />
+<rect x="203.17" y="694.34" width="4.69" height="2.56" fill="#3b939a" />
+<rect x="147.37" y="690.52" width="1.93" height="5.47" fill="#45afa5" />
+<rect x="143.44" y="689.83" width="3.94" height="6.84" fill="#348393" />
+<rect x="141.27" y="690.52" width="2.17" height="5.47" fill="#44aaa3" />
+<rect x="172.99" y="720.55" width="3.94" height="5.42" fill="#3a9399" />
+<rect x="89.43" y="715.49" width="1.57" height="5.43" fill="#3fa09f" />
+<rect x="86.22" y="714.81" width="3.20" height="6.79" fill="#296787" />
+<rect x="84.46" y="715.49" width="1.76" height="5.43" fill="#3d999c" />
+<rect x="76.03" y="705.47" width="5.57" height="5.42" fill="#2d728c" />
+<rect x="711.29" y="730.65" width="1.88" height="7.93" fill="#43a8a2" />
+<rect x="708.47" y="730.65" width="2.82" height="7.93" fill="#2b6b89" />
+<rect x="706.45" y="730.65" width="2.01" height="7.93" fill="#43a8a2" />
+<rect x="720.77" y="730.98" width="5.10" height="3.23" fill="#378b96" />
+<rect x="693.69" y="688.21" width="5.61" height="2.60" fill="#193e76" />
+<rect x="697.22" y="690.82" width="2.08" height="4.07" fill="#265f84" />
+<rect x="648.20" y="715.77" width="5.29" height="3.74" fill="#255e83" />
+<rect x="650.69" y="719.51" width="5.29" height="3.74" fill="#30798e" />
+<rect x="609.61" y="686.84" width="3.90" height="5.83" fill="#378b96" />
+<rect x="606.42" y="686.84" width="3.19" height="5.83" fill="#1a4277" />
+<rect x="616.96" y="713.21" width="3.04" height="3.79" fill="#3c969b" />
+<rect x="620.01" y="715.00" width="3.04" height="3.79" fill="#42a6a1" />
+<rect x="578.22" y="691.55" width="6.92" height="2.92" fill="#265f84" />
+<rect x="580.36" y="688.96" width="2.63" height="2.59" fill="#307a8f" />
+<rect x="580.36" y="694.47" width="2.63" height="2.59" fill="#307a8f" />
+<rect x="563.81" y="732.75" width="5.82" height="5.02" fill="#1c477a" />
+<rect x="572.30" y="704.63" width="6.67" height="3.40" fill="#44aca4" />
+<rect x="572.30" y="708.03" width="6.67" height="2.78" fill="#327e91" />
+<rect x="489.55" y="701.48" width="8.48" height="1.88" fill="#49b9a9" />
+<rect x="489.55" y="703.35" width="8.48" height="2.81" fill="#388d97" />
+<rect x="489.55" y="706.16" width="8.48" height="2.01" fill="#49b9a9" />
+<rect x="489.50" y="717.78" width="7.98" height="3.37" fill="#358594" />
+<rect x="435.00" y="690.50" width="5.56" height="1.93" fill="#46b0a5" />
+<rect x="434.31" y="686.57" width="6.95" height="3.93" fill="#358493" />
+<rect x="435.00" y="684.40" width="5.56" height="2.17" fill="#44aba3" />
+<rect x="429.23" y="716.24" width="6.83" height="3.86" fill="#2d728c" />
+<rect x="418.27" y="734.66" width="3.04" height="6.05" fill="#327f91" />
+<rect x="421.31" y="734.66" width="4.76" height="2.24" fill="#3a9399" />
+<rect x="377.14" y="646.18" width="1.98" height="5.41" fill="#46b0a5" />
+<rect x="373.10" y="645.50" width="4.04" height="6.76" fill="#358593" />
+<rect x="370.88" y="646.18" width="2.22" height="5.41" fill="#44aba3" />
+<rect x="386.94" y="674.34" width="6.82" height="4.46" fill="#255c83" />
+<rect x="400.10" y="642.52" width="6.78" height="2.70" fill="#42a7a2" />
+<rect x="402.27" y="645.22" width="2.44" height="4.80" fill="#3e9c9d" />
+<rect x="345.40" y="644.12" width="5.68" height="2.37" fill="#3a9299" />
+<rect x="345.40" y="646.48" width="1.53" height="5.80" fill="#327d90" />
+<rect x="349.55" y="646.48" width="1.53" height="5.80" fill="#327d90" />
+<rect x="302.69" y="629.90" width="7.84" height="5.21" fill="#235881" />
+<rect x="276.50" y="670.74" width="6.71" height="2.24" fill="#4abaaa" />
+<rect x="276.50" y="672.98" width="6.71" height="3.36" fill="#398f98" />
+<rect x="276.50" y="676.35" width="6.71" height="2.40" fill="#4abaaa" />
+<rect x="256.69" y="661.78" width="6.10" height="4.92" fill="#378a96" />
+<rect x="219.09" y="630.84" width="1.60" height="7.67" fill="#3f9e9e" />
+<rect x="220.69" y="636.44" width="3.92" height="2.07" fill="#388c97" />
+<rect x="220.69" y="630.84" width="3.92" height="2.07" fill="#388c97" />
+<rect x="229.80" y="662.97" width="6.58" height="3.78" fill="#40a19f" />
+<rect x="175.83" y="629.92" width="6.38" height="2.22" fill="#2c6f8a" />
+<rect x="177.81" y="627.95" width="2.42" height="1.97" fill="#368794" />
+<rect x="177.81" y="632.13" width="2.42" height="1.97" fill="#368794" />
+<rect x="145.50" y="632.56" width="3.68" height="7.87" fill="#3f9d9e" />
+<rect x="160.68" y="641.41" width="2.65" height="5.18" fill="#358493" />
+<rect x="163.33" y="643.85" width="2.65" height="5.18" fill="#3c989b" />
+<rect x="68.95" y="641.39" width="5.29" height="3.84" fill="#163873" />
+<rect x="71.44" y="645.23" width="5.29" height="3.84" fill="#245a82" />
+<rect x="98.17" y="646.46" width="7.53" height="3.54" fill="#378a96" />
+<rect x="98.17" y="649.99" width="7.53" height="2.89" fill="#194077" />
+<rect x="114.34" y="671.66" width="2.81" height="8.20" fill="#3c989c" />
+<rect x="117.15" y="674.29" width="5.00" height="2.95" fill="#378b96" />
+<rect x="702.08" y="645.44" width="1.88" height="6.39" fill="#47b3a7" />
+<rect x="703.96" y="645.44" width="2.82" height="6.39" fill="#338192" />
+<rect x="706.78" y="645.44" width="2.01" height="6.39" fill="#47b3a7" />
+<rect x="717.03" y="658.25" width="6.05" height="4.79" fill="#2d708b" />
+<rect x="733.52" y="631.78" width="6.17" height="2.81" fill="#265f84" />
+<rect x="735.49" y="626.78" width="2.22" height="5.00" fill="#1d487a" />
+<rect x="687.56" y="630.43" width="5.34" height="2.82" fill="#1e4c7c" />
+<rect x="689.22" y="627.93" width="2.03" height="2.50" fill="#2a6b89" />
+<rect x="689.22" y="633.25" width="2.03" height="2.50" fill="#2a6b89" />
+<rect x="691.52" y="676.71" width="8.48" height="5.20" fill="#3b949a" />
+<rect x="672.84" y="644.59" width="3.15" height="8.04" fill="#3b949a" />
+<rect x="675.99" y="649.66" width="4.93" height="2.98" fill="#41a4a1" />
+<rect x="587.95" y="630.69" width="6.55" height="4.58" fill="#42a7a2" />
+<rect x="587.95" y="635.27" width="6.55" height="3.75" fill="#2f758d" />
+<rect x="605.53" y="666.29" width="3.73" height="3.02" fill="#1b4579" />
+<rect x="607.28" y="663.27" width="3.73" height="3.02" fill="#286586" />
+<rect x="638.79" y="643.86" width="2.90" height="4.60" fill="#1b4478" />
+<rect x="635.89" y="646.03" width="2.90" height="4.60" fill="#286486" />
+<rect x="550.06" y="627.34" width="1.82" height="8.27" fill="#40a2a0" />
+<rect x="551.88" y="629.99" width="3.24" height="2.98" fill="#3c969b" />
+<rect x="534.50" y="674.18" width="5.89" height="1.99" fill="#30788e" />
+<rect x="536.38" y="670.64" width="2.12" height="3.54" fill="#286486" />
+<rect x="473.94" y="655.56" width="5.82" height="3.15" fill="#49b7a8" />
+<rect x="473.94" y="658.71" width="5.82" height="2.58" fill="#3a9199" />
+<rect x="477.94" y="637.21" width="6.17" height="2.85" fill="#235881" />
+<rect x="477.94" y="632.75" width="2.28" height="4.46" fill="#2e758d" />
+<rect x="487.49" y="632.94" width="2.92" height="7.16" fill="#235981" />
+<rect x="490.41" y="635.24" width="5.19" height="2.58" fill="#1a4077" />
+<rect x="448.22" y="642.42" width="2.68" height="7.12" fill="#2d718b" />
+<rect x="445.84" y="644.63" width="2.38" height="2.71" fill="#368895" />
+<rect x="450.90" y="644.63" width="2.38" height="2.71" fill="#368895" />
+<rect x="432.09" y="674.08" width="3.47" height="6.30" fill="#3d999c" />
+<rect x="443.72" y="673.48" width="8.37" height="3.38" fill="#3f9e9e" />
+<rect x="443.72" y="676.87" width="8.37" height="2.77" fill="#286486" />
+<rect x="359.93" y="572.78" width="4.08" height="3.59" fill="#2f768d" />
+<rect x="358.01" y="576.38" width="4.08" height="3.59" fill="#388c97" />
+<rect x="348.09" y="624.39" width="5.58" height="1.76" fill="#44aca4" />
+<rect x="347.40" y="620.79" width="6.98" height="3.60" fill="#327d90" />
+<rect x="348.09" y="618.81" width="5.58" height="1.98" fill="#42a7a2" />
+<rect x="345.64" y="587.75" width="7.36" height="5.02" fill="#1b4479" />
+<rect x="272.55" y="586.36" width="5.70" height="2.61" fill="#358493" />
+<rect x="274.32" y="588.97" width="2.16" height="2.32" fill="#3c989b" />
+<rect x="274.32" y="584.04" width="2.16" height="2.32" fill="#3c989b" />
+<rect x="256.25" y="574.34" width="8.37" height="3.35" fill="#3a9198" />
+<rect x="213.34" y="621.93" width="6.48" height="2.56" fill="#399098" />
+<rect x="215.42" y="617.38" width="2.33" height="4.55" fill="#338192" />
+<rect x="229.66" y="619.14" width="2.89" height="7.07" fill="#4bbeab" />
+<rect x="232.55" y="619.14" width="2.37" height="7.07" fill="#3f9e9e" />
+<rect x="141.85" y="584.03" width="5.79" height="2.21" fill="#48b4a7" />
+<rect x="141.85" y="586.24" width="5.79" height="3.31" fill="#348493" />
+<rect x="141.85" y="589.54" width="5.79" height="2.36" fill="#48b4a7" />
+<rect x="129.96" y="598.90" width="6.89" height="7.82" fill="#245b82" />
+<rect x="100.92" y="613.77" width="5.15" height="1.74" fill="#41a3a0" />
+<rect x="100.92" y="615.51" width="1.39" height="4.26" fill="#3a9299" />
+<rect x="104.68" y="615.51" width="1.39" height="4.26" fill="#3a9299" />
+<rect x="119.10" y="585.92" width="5.65" height="7.86" fill="#3b969b" />
+<rect x="732.30" y="576.15" width="2.75" height="5.22" fill="#3fa09f" />
+<rect x="735.05" y="577.82" width="4.90" height="1.88" fill="#3b939a" />
+<rect x="731.44" y="623.54" width="6.39" height="2.25" fill="#41a5a1" />
+<rect x="733.49" y="619.54" width="2.30" height="4.00" fill="#3d999c" />
+<rect x="647.73" y="586.80" width="4.00" height="4.01" fill="#1b4479" />
+<rect x="643.73" y="584.91" width="4.00" height="4.01" fill="#286486" />
+<rect x="690.40" y="590.63" width="2.25" height="6.07" fill="#183d75" />
+<rect x="686.88" y="590.63" width="3.52" height="2.25" fill="#265f83" />
+<rect x="618.78" y="578.43" width="5.74" height="2.20" fill="#3e9d9d" />
+<rect x="620.56" y="580.63" width="2.18" height="1.95" fill="#44aba3" />
+<rect x="620.56" y="576.48" width="2.18" height="1.95" fill="#44aba3" />
+<rect x="593.68" y="584.87" width="5.33" height="6.14" fill="#20517e" />
+<rect x="535.44" y="577.37" width="3.56" height="5.59" fill="#3b959a" />
+<rect x="539.01" y="577.37" width="2.92" height="5.59" fill="#21537f" />
+<rect x="544.26" y="591.39" width="5.24" height="3.15" fill="#163773" />
+<rect x="544.26" y="586.46" width="1.94" height="4.93" fill="#245a82" />
+<rect x="518.85" y="608.58" width="8.18" height="2.25" fill="#317c90" />
+<rect x="518.85" y="605.06" width="3.03" height="3.52" fill="#3a9199" />
+<rect x="490.09" y="571.74" width="2.66" height="8.11" fill="#3a9299" />
+<rect x="492.74" y="574.33" width="4.73" height="2.92" fill="#348393" />
+<rect x="456.76" y="571.42" width="3.57" height="5.87" fill="#42a5a1" />
+<rect x="460.33" y="571.42" width="2.92" height="5.87" fill="#2d718b" />
+<rect x="457.53" y="587.24" width="2.53" height="6.35" fill="#2a6a88" />
+<rect x="460.06" y="589.27" width="4.50" height="2.29" fill="#21547f" />
+<rect x="381.60" y="537.60" width="62.81" height="62.81" fill="#d5f5e4" stroke="#138368" stroke-dasharray="4 3"/>
+<path d="M413,551 l12,31 -12,-6 -12,6 Z" fill="#122b41"/>
+<circle cx="413" cy="543.7" r="4" fill="#3976bb"/>
+<path d="M381.59615384615387,569.0 L182.99999999999997,569.0" stroke="#bd4a16" stroke-width="2" stroke-dasharray="6 6"/>
+<circle cx="182.99999999999997" cy="569.0" r="8" fill="#fff" stroke="#bd4a16" stroke-width="3"/>
+<rect x="140.00" y="583.00" width="86.00" height="27.00" fill="#fff2df" rx="6"/>
+<text x="182.99999999999997" y="602.0" font-size="15" fill="#bd4a16" font-weight="700" text-anchor="middle">侧向目标</text>
+<path d="M413.0,600.4038461538462 L413.0,799.0" stroke="#bd4a16" stroke-width="2" stroke-dasharray="6 6"/>
+<circle cx="413.0" cy="799.0" r="8" fill="#fff" stroke="#bd4a16" stroke-width="3"/>
+<rect x="370.00" y="813.00" width="86.00" height="27.00" fill="#fff2df" rx="6"/>
+<text x="413.0" y="832.0" font-size="15" fill="#bd4a16" font-weight="700" text-anchor="middle">后方目标</text>
+<text x="68" y="943" font-size="16" fill="#2b66a7" font-weight="700" text-anchor="start">蓝色扇区   ToF 水平 112°</text>
+<text x="307" y="943" font-size="16" fill="#007d73" font-weight="700" text-anchor="start">绿色方框   起步净空</text>
+<text x="530" y="943" font-size="16" fill="#bd4a16" font-weight="700" text-anchor="start">橙色虚线   独立目标示意</text>
+<text x="68" y="975" font-size="15" fill="#526e80" font-weight="500" text-anchor="start">高度</text>
+<rect x="128.00" y="961.00" width="24.00" height="14.00" fill="#4dc2ad" rx="3"/>
+<text x="160" y="975" font-size="15" fill="#526e80" font-weight="500" text-anchor="start">15 mm</text>
+<rect x="246.00" y="961.00" width="24.00" height="14.00" fill="#3f9f9e" rx="3"/>
+<text x="278" y="975" font-size="15" fill="#526e80" font-weight="500" text-anchor="start">30 mm</text>
+<rect x="364.00" y="961.00" width="24.00" height="14.00" fill="#327c90" rx="3"/>
+<text x="396" y="975" font-size="15" fill="#526e80" font-weight="500" text-anchor="start">45 mm</text>
+<rect x="482.00" y="961.00" width="24.00" height="14.00" fill="#245a82" rx="3"/>
+<text x="514" y="975" font-size="15" fill="#526e80" font-weight="500" text-anchor="start">60 mm</text>
+<rect x="600.00" y="961.00" width="24.00" height="14.00" fill="#163773" rx="3"/>
+<text x="632" y="975" font-size="15" fill="#526e80" font-weight="500" text-anchor="start">75 mm</text>
+<rect x="830.00" y="224.00" width="288.00" height="168.00" fill="#f5f8fa" rx="12"/>
+<text x="846" y="249" font-size="16" fill="#122b41" font-weight="700" text-anchor="start">L 形</text>
+<text x="1100" y="249" font-size="14" fill="#526e80" font-weight="500" text-anchor="end">87 × 74 × 62 mm</text>
+<rect x="861.84" y="267.50" width="76.31" height="34.71" fill="#22547f" stroke="#fff" stroke-width=".8"/>
+<rect x="909.92" y="302.21" width="28.24" height="54.29" fill="#2d718b" stroke="#fff" stroke-width=".8"/>
+<polygon points="1024.73,317.26 1068.49,342.53 1068.49,300.25 1024.73,274.99" fill="#163753" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1068.49,342.53 1088.39,331.04 1088.39,288.76 1068.49,300.25" fill="#1d486c" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1068.49,300.25 1088.39,288.76 1044.64,263.50 1024.73,274.99" fill="#22547f" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1021.17,351.15 1037.36,360.50 1037.36,326.68 1021.17,317.33" fill="#1d4a5b" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1037.36,360.50 1068.49,342.53 1068.49,308.71 1037.36,326.68" fill="#266076" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1037.36,326.68 1068.49,308.71 1052.30,299.36 1021.17,317.33" fill="#2d718b" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<text x="900" y="379" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">俯视</text>
+<text x="1041" y="379" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">轴测</text>
+<rect x="1132.00" y="224.00" width="288.00" height="168.00" fill="#f5f8fa" rx="12"/>
+<text x="1148" y="249" font-size="16" fill="#122b41" font-weight="700" text-anchor="start">T 形</text>
+<text x="1402" y="249" font-size="14" fill="#526e80" font-weight="500" text-anchor="end">89 × 80 × 61 mm</text>
+<rect x="1213.18" y="267.50" width="28.75" height="89.00" fill="#2b6d8a" stroke="#fff" stroke-width=".8"/>
+<rect x="1162.07" y="295.98" width="51.11" height="32.04" fill="#235881" stroke="#fff" stroke-width=".8"/>
+<polygon points="1310.59,324.26 1340.20,341.36 1340.20,300.84 1310.59,283.74" fill="#173954" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1340.20,341.36 1358.76,330.64 1358.76,290.12 1340.20,300.84" fill="#1e4b6d" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1340.20,300.84 1358.76,290.12 1329.15,273.03 1310.59,283.74" fill="#235881" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1323.70,350.88 1340.35,360.50 1340.35,326.06 1323.70,316.44" fill="#1c4759" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1340.35,360.50 1391.91,330.73 1391.91,296.29 1340.35,326.06" fill="#255d75" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1340.35,326.06 1391.91,296.29 1375.25,286.67 1323.70,316.44" fill="#2b6d8a" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<text x="1202" y="379" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">俯视</text>
+<text x="1343" y="379" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">轴测</text>
+<rect x="830.00" y="404.00" width="288.00" height="168.00" fill="#f5f8fa" rx="12"/>
+<text x="846" y="429" font-size="16" fill="#122b41" font-weight="700" text-anchor="start">双层台阶</text>
+<text x="1100" y="429" font-size="14" fill="#526e80" font-weight="500" text-anchor="end">67 × 86 × 73 mm</text>
+<rect x="855.50" y="488.56" width="89.00" height="37.84" fill="#368895" stroke="#fff" stroke-width=".8"/>
+<rect x="855.50" y="457.60" width="89.00" height="30.96" fill="#183c75" stroke="#fff" stroke-width=".8"/>
+<polygon points="1018.63,500.60 1067.12,528.60 1067.12,481.24 1018.63,453.24" fill="#10274c" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1067.12,528.60 1083.99,518.85 1083.99,471.50 1067.12,481.24" fill="#143364" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1067.12,481.24 1083.99,471.50 1035.50,443.50 1018.63,453.24" fill="#183c75" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="998.01,512.50 1046.50,540.50 1046.50,514.45 998.01,486.46" fill="#235861" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1046.50,540.50 1067.12,528.60 1067.12,502.55 1046.50,514.45" fill="#2e747e" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1046.50,514.45 1067.12,502.55 1018.63,474.55 998.01,486.46" fill="#368895" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<text x="900" y="559" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">俯视</text>
+<text x="1041" y="559" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">轴测</text>
+<rect x="1132.00" y="404.00" width="288.00" height="168.00" fill="#f5f8fa" rx="12"/>
+<text x="1148" y="429" font-size="16" fill="#122b41" font-weight="700" text-anchor="start">错位积木</text>
+<text x="1402" y="429" font-size="14" fill="#526e80" font-weight="500" text-anchor="end">68 × 92 × 40 mm</text>
+<rect x="1157.50" y="492.00" width="60.52" height="33.21" fill="#368895" stroke="#fff" stroke-width=".8"/>
+<rect x="1185.98" y="458.79" width="60.52" height="33.21" fill="#3d9a9c" stroke="#fff" stroke-width=".8"/>
+<polygon points="1331.47,501.55 1375.03,526.70 1375.03,500.77 1331.47,475.62" fill="#286466" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1375.03,526.70 1398.94,512.90 1398.94,486.97 1375.03,500.77" fill="#348385" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1375.03,500.77 1398.94,486.97 1355.37,461.82 1331.47,475.62" fill="#3d9a9c" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1287.06,503.51 1330.63,528.66 1330.63,496.25 1287.06,471.10" fill="#235861" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1330.63,528.66 1354.53,514.86 1354.53,482.45 1330.63,496.25" fill="#2e737e" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1330.63,496.25 1354.53,482.45 1310.97,457.30 1287.06,471.10" fill="#368895" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<text x="1202" y="559" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">俯视</text>
+<text x="1343" y="559" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">轴测</text>
+<rect x="830.00" y="584.00" width="288.00" height="168.00" fill="#f5f8fa" rx="12"/>
+<text x="846" y="609" font-size="16" fill="#122b41" font-weight="700" text-anchor="start">十字</text>
+<text x="1100" y="609" font-size="14" fill="#526e80" font-weight="500" text-anchor="end">88 × 89 × 37 mm</text>
+<rect x="855.50" y="656.20" width="89.00" height="31.60" fill="#388e97" stroke="#fff" stroke-width=".8"/>
+<rect x="883.09" y="628.10" width="33.82" height="28.09" fill="#3f9f9f" stroke="#fff" stroke-width=".8"/>
+<rect x="883.09" y="687.80" width="33.82" height="28.09" fill="#3f9f9f" stroke="#fff" stroke-width=".8"/>
+<polygon points="1040.26,673.80 1062.85,686.84 1062.85,663.78 1040.26,650.74" fill="#296867" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1062.85,686.84 1081.61,676.01 1081.61,652.94 1062.85,663.78" fill="#368787" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1062.85,663.78 1081.61,652.94 1059.02,639.90 1040.26,650.74" fill="#3f9f9f" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1000.73,675.35 1060.16,709.67 1060.16,680.83 1000.73,646.52" fill="#255c62" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1060.16,709.67 1081.27,697.48 1081.27,668.65 1060.16,680.83" fill="#307981" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1060.16,680.83 1081.27,668.65 1021.84,634.33 1000.73,646.52" fill="#388e97" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1000.39,696.82 1022.98,709.86 1022.98,686.79 1000.39,673.75" fill="#296867" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1022.98,709.86 1041.74,699.03 1041.74,675.96 1022.98,686.79" fill="#368787" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1022.98,686.79 1041.74,675.96 1019.15,662.92 1000.39,673.75" fill="#3f9f9f" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<text x="900" y="739" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">俯视</text>
+<text x="1041" y="739" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">轴测</text>
+<rect x="1132.00" y="584.00" width="288.00" height="168.00" fill="#f5f8fa" rx="12"/>
+<text x="1148" y="609" font-size="16" fill="#122b41" font-weight="700" text-anchor="start">U 形</text>
+<text x="1402" y="609" font-size="14" fill="#526e80" font-weight="500" text-anchor="end">80 × 61 × 51 mm</text>
+<rect x="1167.90" y="627.50" width="68.21" height="25.81" fill="#358694" stroke="#fff" stroke-width=".8"/>
+<rect x="1167.90" y="653.31" width="18.42" height="63.19" fill="#2c6e8a" stroke="#fff" stroke-width=".8"/>
+<rect x="1217.69" y="653.31" width="18.42" height="63.19" fill="#2c6e8a" stroke="#fff" stroke-width=".8"/>
+<polygon points="1333.46,673.55 1375.67,697.92 1375.67,665.26 1333.46,640.89" fill="#235760" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1375.67,697.92 1391.64,688.70 1391.64,656.04 1375.67,665.26" fill="#2d727e" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1375.67,665.26 1391.64,656.04 1349.43,631.67 1333.46,640.89" fill="#358694" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1294.36,696.13 1305.75,702.71 1305.75,661.88 1294.36,655.30" fill="#1c475a" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1305.75,702.71 1344.86,680.13 1344.86,639.30 1305.75,661.88" fill="#255d75" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1305.75,661.88 1344.86,639.30 1333.46,632.72 1294.36,655.30" fill="#2c6e8a" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1325.17,713.92 1336.57,720.50 1336.57,679.67 1325.17,673.09" fill="#1c475a" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1336.57,720.50 1375.67,697.92 1375.67,657.09 1336.57,679.67" fill="#255d75" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1336.57,679.67 1375.67,657.09 1364.27,650.51 1325.17,673.09" fill="#2c6e8a" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<text x="1202" y="739" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">俯视</text>
+<text x="1343" y="739" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">轴测</text>
+<rect x="830.00" y="764.00" width="288.00" height="168.00" fill="#f5f8fa" rx="12"/>
+<text x="846" y="789" font-size="16" fill="#122b41" font-weight="700" text-anchor="start">小车</text>
+<text x="1100" y="789" font-size="14" fill="#526e80" font-weight="500" text-anchor="end">87 × 84 × 54 mm</text>
+<rect x="865.42" y="875.14" width="69.15" height="21.36" fill="#40a09f" stroke="#fff" stroke-width=".8"/>
+<rect x="856.78" y="831.53" width="86.44" height="43.61" fill="#296887" stroke="#fff" stroke-width=".8"/>
+<rect x="865.42" y="807.50" width="69.15" height="24.03" fill="#3d9a9c" stroke="#fff" stroke-width=".8"/>
+<polygon points="1032.72,852.10 1073.32,875.54 1073.32,853.03 1032.72,829.59" fill="#286466" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1073.32,875.54 1087.43,867.40 1087.43,844.88 1073.32,853.03" fill="#348385" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1073.32,853.03 1087.43,844.88 1046.83,821.44 1032.72,829.59" fill="#3d9a9c" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1002.03,863.95 1052.79,893.26 1052.79,855.74 1002.03,826.43" fill="#1b4358" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1052.79,893.26 1078.40,878.47 1078.40,840.95 1052.79,855.74" fill="#235873" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1052.79,855.74 1078.40,840.95 1027.64,811.65 1002.03,826.43" fill="#296887" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="994.57,874.13 1035.17,897.57 1035.17,876.93 994.57,853.49" fill="#296867" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1035.17,897.57 1047.72,890.33 1047.72,869.69 1035.17,876.93" fill="#368887" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1035.17,876.93 1047.72,869.69 1007.11,846.25 994.57,853.49" fill="#40a09f" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<text x="900" y="919" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">俯视</text>
+<text x="1041" y="919" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">轴测</text>
+<rect x="1132.00" y="764.00" width="288.00" height="168.00" fill="#f5f8fa" rx="12"/>
+<text x="1148" y="789" font-size="16" fill="#122b41" font-weight="700" text-anchor="start">阶梯塔</text>
+<text x="1402" y="789" font-size="14" fill="#526e80" font-weight="500" text-anchor="end">83 × 65 × 31 mm</text>
+<rect x="1217.46" y="807.50" width="19.68" height="89.00" fill="#4cc0ac" stroke="#fff" stroke-width=".8"/>
+<rect x="1187.94" y="807.50" width="29.52" height="89.00" fill="#3e9c9d" stroke="#fff" stroke-width=".8"/>
+<rect x="1166.86" y="807.50" width="21.09" height="89.00" fill="#4cc0ac" stroke="#fff" stroke-width=".8"/>
+<polygon points="1284.05,870.46 1299.66,879.47 1299.66,865.01 1284.05,856.00" fill="#327d70" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1299.66,879.47 1365.53,841.44 1365.53,826.97 1299.66,865.01" fill="#41a492" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1299.66,865.01 1365.53,826.97 1349.93,817.96 1284.05,856.00" fill="#4cc0ac" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1299.66,879.47 1321.51,892.09 1321.51,863.16 1299.66,850.55" fill="#286566" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1321.51,892.09 1387.38,854.05 1387.38,825.13 1321.51,863.16" fill="#358586" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1321.51,863.16 1387.38,825.13 1365.53,812.51 1299.66,850.55" fill="#3e9c9d" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1321.51,892.09 1336.07,900.50 1336.07,886.04 1321.51,877.63" fill="#327d70" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1336.07,900.50 1401.95,862.46 1401.95,848.00 1336.07,886.04" fill="#41a492" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<polygon points="1336.07,886.04 1401.95,848.00 1387.38,839.59 1321.51,877.63" fill="#4cc0ac" stroke="#fff" stroke-width=".5" stroke-linejoin="round"/>
+<text x="1202" y="919" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">俯视</text>
+<text x="1343" y="919" font-size="13" fill="#526e80" font-weight="500" text-anchor="middle">轴测</text>
+<text x="830" y="961" font-size="16" fill="#526e80" font-weight="500" text-anchor="start">每件取自本场，局部独立放大。各部件共用一个玩具编号。</text>
+<text x="42" y="1024" font-size="15" fill="#526e80" font-weight="500" text-anchor="start">单次地形采样示例。训练时每个环境会随机拼接地图单元。视场仅示意水平方向，未计遮挡。目标点不代表运动轨迹。</text>
+</svg>

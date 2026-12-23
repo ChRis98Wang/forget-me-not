@@ -53,6 +53,8 @@ def parser(server):
     p.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=None,
                    help="Capture the Newton physics substeps in a CUDA graph (default on CUDA)")
     p.add_argument("--profile", choices=["small", "paper"])
+    p.add_argument("--precision-walk", action="store_true",
+                   help="Isaac Lab-only omnidirectional FMN toy field with continuous 5D waypoints")
     p.add_argument("--fmn-toys", action="store_true",
                    help="Toy waypoint training with a single FMN actor, supervised readout and independent memory critic")
     p.add_argument("--toy-corridor", action=argparse.BooleanOptionalAction, default=None,
@@ -138,6 +140,23 @@ def parser(server):
 def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
     explicit_lr = args.lr is not None
+    saved_walk = ckpt.get("training", {}).get("precision_walk", False)
+    if args.resume:
+        if args.precision_walk and not saved_walk:
+            raise ValueError("Use --init-from in a new directory to switch to precision walk")
+        args.precision_walk = saved_walk
+    if args.precision_walk:
+        if args.engine not in (None, "isaaclab") or args.toy_corridor or args.route_guard:
+            raise ValueError("Precision walk requires Isaac Lab without corridor or route guard")
+        args.engine, args.fmn_toys, args.toy_corridor = "isaaclab", True, False
+        if args.adaptive_speed is False:
+            raise ValueError("Precision walk requires adaptive waypoint speed")
+        if not args.resume:
+            args.lab_tof = args.lab_tof or "enhanced"
+            if args.num_envs is None and server:
+                args.num_envs = 512
+    elif saved_walk:
+        raise ValueError("Transfer precision walk weights only with --precision-walk")
     previous_fmn = ckpt.get("training", {}).get("fmn_toys", False)
     if args.resume:
         if args.fmn_toys and not previous_fmn:
@@ -424,7 +443,7 @@ def configure(args, ckpt, server):
             course = Curriculum(level=args.start_level if args.start_level is not None else first,
                                 window=args.window if args.window is not None else (2048 if args.stable else 64),
                                 stable=args.stable, challenge=args.challenge, toy_warmup=args.fmn_toys,
-                                level_floor=args.level_floor)
+                                level_floor=args.level_floor, precision_walk=args.precision_walk)
         course.apply(env)
     elif args.start_level is not None or args.window is not None:
         raise ValueError("--start-level and --window require a curriculum")
@@ -466,7 +485,16 @@ def configure(args, ckpt, server):
             if not args.adaptive_speed:
                 raise ValueError("FMN --forward-cap requires adaptive waypoints")
             env["waypoint_forward_cap"] = args.forward_cap
+    env.pop("precision_walk", None)
+    if args.precision_walk:
+        if not course or not course.precision_walk or course.min_level < 4 or not args.adaptive_speed:
+            raise ValueError("Use precision walk curriculum L4..9 with a level floor of at least 4")
+        if not .10 <= env["speed"] <= .35:
+            raise ValueError("Nominal walk speed must be between 0.10 and 0.35 m/s")
+        env["wait_s"] = 0.
     T1Env(**env)  # Validate before spawning workers.
+    if args.precision_walk:
+        env["precision_walk"] = True
     return start, end, env, course
 
 
@@ -576,6 +604,9 @@ def run(args, server=False):
     ckpt = torch.load(source, weights_only=True, map_location="cpu") if source else {}
     start, end, env, course = configure(args, ckpt, server)
     toy_objective = TOY_CORRIDOR_OBJECTIVE if args.toy_corridor else TOY_OBJECTIVE
+    if args.precision_walk:
+        from .precision_terrain import OBJECTIVE, PERIOD, LEVELS
+        toy_objective = OBJECTIVE
     if (args.resume and env["terrain"] == "toys"
             and ckpt.get("training", {}).get("toy_objective") != toy_objective):
         raise ValueError(f"Toy reward and map targets changed. Use --init-from {source} with a new --out directory")
@@ -595,11 +626,15 @@ def run(args, server=False):
         # Verify the full legacy state strictly before replacing its value MLP.
         model.load_transfer(ckpt["model"], ckpt["env"].get("command_mode", "velocity"))
     if args.fmn_toys:
-        model.enable_fmn_toys()
+        model.enable_fmn_toys(precision_walk=args.precision_walk)
     if args.init_from and source_fmn:
         if not args.fmn_toys:
             raise ValueError("Use toys-fmn to transfer an FMN toys checkpoint")
-        model.load_state_dict(ckpt["model"], strict=True)
+        weights = ckpt["model"]
+        if args.precision_walk and not ckpt["training"].get("precision_walk"):
+            # Only this new training-only decoder is absent in FMN V3.
+            weights = {**weights, **{"toy_clearance."+k: v for k, v in model.toy_clearance.state_dict().items()}}
+        model.load_state_dict(weights, strict=True)
     model = model.to(args.device)
     # Use CUDA fused Adam on new budgeted runs. Loading a checkpoint restores
     # its optimizer and its step-tensor placement, including on legacy resumes.
@@ -632,6 +667,11 @@ def run(args, server=False):
                         gae_lambda=.7, max_grad_norm=3., toy_occ_weight=.2)
     randomization = dict(domain_randomization=domain.describe(args.dr_preset),
                          vision_randomization=vision_dr.describe(args.vision_dr))
+    if args.precision_walk:
+        training.update(precision_walk=True, clearance_weight=.1, period_m=PERIOD,
+                        density_reference_area_m2=2.6*1.1, walk_schedule=LEVELS, segment="planar_goal")
+        randomization["waypoint_dr"] = (dict(xy_bias_m=.015, yaw_bias_rad=.015, pose_delay_ms=[0, 20, 40])
+                                        if args.dr_preset != "off" else {})
     options = {}
     if args.engine == "isaaclab":
         training.update(lab_tof=args.lab_tof, lab_graph=args.lab_graph, lab_fused_tof=args.lab_fused_tof)
@@ -797,6 +837,10 @@ def main(argv=None):
         p.description = (f"Direct velocity training on {direct}. Defaults to paper, 1024 environments, "
                          "deploy and V25, 50000 updates.")
     args = p.parse_args(argv)
+    if args.precision_walk:
+        args.fmn_toys = True
+        if args.out == p.get_default("out"):
+            args.out = Path("runs/t1_lab31_precision-walk")
     if args.fmn_toys:
         if shortcut:
             p.error("Use ./t1.sh toys-fmn or server --fmn-toys")

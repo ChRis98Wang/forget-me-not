@@ -21,14 +21,18 @@ _PIT_Z = wp.constant(_PIT)
 
 
 @wp.func
-def _cell(x: float, y: float):
+def _cell(x: float, y: float, period: float):
+    if period > 0.0:
+        # The visual layout contains one [0, period)^2 copy. Unwrapped cell
+        # coordinates preserve the tile offset when the ray crosses a seam.
+        return int(wp.floor(x * (32.0 / period))), int(wp.floor(y * (32.0 / period)))
     # 16 x 8 bins (25 cm each), covering x=[0.5,4.5), y=[-1,1).
     return int(wp.floor((x - 0.5) * 4.0)), int(wp.floor((y + 1.0) * 4.0))
 
 
 @wp.kernel(enable_backward=False)
 def _bin_toys(layout: wp.array3d[float], ids: wp.array[wp.int64],
-              heads: wp.array2d[int], links: wp.array2d[int]):
+              period: float, heads: wp.array2d[int], links: wp.array2d[int]):
     b, i = wp.tid()
     lane = ids[b]
     if lane < wp.int64(0) or lane >= wp.int64(layout.shape[0]):
@@ -36,13 +40,17 @@ def _bin_toys(layout: wp.array3d[float], ids: wp.array[wp.int64],
     n = int(lane)
     top = layout[n, i, 4]
     if top > 0.0:
-        x, y = _cell(layout[n, i, 0], layout[n, i, 1])
-        # Non-standard layouts still work via an exact all-box search.
-        if (x < 0 or x >= 16 or y < 0 or y >= 8 or top > 0.079
+        x, y = _cell(layout[n, i, 0], layout[n, i, 1], period)
+        nx, ny = 16, 8
+        if period > 0.0:
+            nx, ny = 32, 32
+            # A coordinate just below the seam can round to cell 32.
+            x, y = wp.min(x, 31), wp.min(y, 31)
+        if (x < 0 or x >= nx or y < 0 or y >= ny or top > 0.079
                 or layout[n, i, 2] > 0.049 or layout[n, i, 3] > 0.049):
-            wp.atomic_max(heads, b, 128, 1)
+            wp.atomic_max(heads, b, nx * ny, 1)
         else:
-            links[b, i] = wp.atomic_exch(heads, b, x * 8 + y, i)
+            links[b, i] = wp.atomic_exch(heads, b, x * ny + y, i)
 
 
 @wp.func
@@ -65,7 +73,7 @@ def _box_hit(layout: wp.array3d[float], n: int, i: int, o: wp.vec3,
 
 @wp.func
 def _trace_hit(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.array3d[float],
-               stones: wp.array[wp.bool], ids: wp.array[wp.int64], challenge: bool, toys: bool,
+               stones: wp.array[wp.bool], ids: wp.array[wp.int64], challenge: bool, toys: bool, period: float,
                heads: wp.array2d[int], links: wp.array2d[int], b: int, row: int, col: int):
     u = ((float(col) + 0.5) * (2.0 / float(_RAW_W)) - 1.0) * _X
     v = ((float(row) + 0.5) * (2.0 / float(_RAW_H)) - 1.0) * _Y
@@ -88,10 +96,14 @@ def _trace_hit(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: 
     if d[2] < 0.0:
         t = (floor_z - o[2]) * inv[2]
         p = o + d * t
-        if 0.0 < t and t < best and wp.abs(p[0]) <= extent and wp.abs(p[1]) <= extent:
+        if 0.0 < t and t < best and (period > 0.0 or (wp.abs(p[0]) <= extent and wp.abs(p[1]) <= extent)):
             best, face, hit_id = t, wp.vec3(0.0, 0.0, 1.0), -1
 
-    if toys and heads[b, 128] == -1:
+    if toys and period > 0.0 and heads[b, heads.shape[1]-1] != -1:
+        # A box outside the terrain generator's contract invalidates the
+        # periodic grid. Surface a numeric fault instead of hiding an object.
+        return float(wp.NAN), wp.vec3(0.0), int(-3)
+    if toys and heads[b, heads.shape[1]-1] == -1:
         # Only the ray segment crossing z=[0,8 cm] can see a toy. Expand
         # its XY envelope by the largest possible half extent in a bin.
         t0 = -o[2] * inv[2]
@@ -99,13 +111,24 @@ def _trace_hit(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: 
         enter, leave = wp.max(wp.min(t0, t1), 0.0), wp.min(wp.max(t0, t1), best)
         if leave >= enter:
             a, c = o + d * enter, o + d * leave
-            x0, y0 = _cell(wp.min(a[0], c[0]) - 0.05, wp.min(a[1], c[1]) - 0.05)
-            x1, y1 = _cell(wp.max(a[0], c[0]) + 0.05, wp.max(a[1], c[1]) + 0.05)
-            for ix in range(wp.max(x0, 0), wp.min(x1 + 1, 16)):
-                for iy in range(wp.max(y0, 0), wp.min(y1 + 1, 8)):
-                    i = heads[b, ix * 8 + iy]
+            x0, y0 = _cell(wp.min(a[0], c[0]) - 0.05, wp.min(a[1], c[1]) - 0.05, period)
+            x1, y1 = _cell(wp.max(a[0], c[0]) + 0.05, wp.max(a[1], c[1]) + 0.05, period)
+            if period <= 0.0:
+                x0, y0 = wp.max(x0, 0), wp.max(y0, 0)
+                x1, y1 = wp.min(x1, 15), wp.min(y1, 7)
+            for ix in range(x0, x1 + 1):
+                for iy in range(y0, y1 + 1):
+                    key = ix * 8 + iy
+                    local = o
+                    if period > 0.0:
+                        # Signed world cells, including negative quadrants.
+                        # Offsets are exact multiples of the layout period.
+                        key = (ix & 31) * 32 + (iy & 31)
+                        local = o - wp.vec3(wp.floor(float(ix) / 32.0) * period,
+                                            wp.floor(float(iy) / 32.0) * period, 0.0)
+                    i = heads[b, key]
                     while i >= 0:
-                        best, face, hit_id = _box_hit(layout, n, i, o, inv, floor_z, best, face, hit_id)
+                        best, face, hit_id = _box_hit(layout, n, i, local, inv, floor_z, best, face, hit_id)
                         i = links[b, i]
     elif challenge or stones[n]:
         for i in range(layout.shape[1]):
@@ -120,21 +143,21 @@ def _trace_hit(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: 
 
 @wp.kernel(enable_backward=False)
 def _trace_z(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.array3d[float],
-             stones: wp.array[wp.bool], ids: wp.array[wp.int64], challenge: bool, toys: bool,
+             stones: wp.array[wp.bool], ids: wp.array[wp.int64], challenge: bool, toys: bool, period: float,
              heads: wp.array2d[int], links: wp.array2d[int], z: wp.array3d[float]):
     b, row, col = wp.tid()
-    best, face, hit_id = _trace_hit(origin, rotation, layout, stones, ids, challenge, toys,
+    best, face, hit_id = _trace_hit(origin, rotation, layout, stones, ids, challenge, toys, period,
                                     heads, links, b, row, col)
     z[b, row, col] = best
 
 
 @wp.kernel(enable_backward=False)
 def _trace(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.array3d[float],
-           stones: wp.array[wp.bool], ids: wp.array[wp.int64], challenge: bool, toys: bool,
+           stones: wp.array[wp.bool], ids: wp.array[wp.int64], challenge: bool, toys: bool, period: float,
            heads: wp.array2d[int], links: wp.array2d[int], z: wp.array3d[float],
            normals: wp.array4d[float], reflectance: wp.array3d[float]):
     b, row, col = wp.tid()
-    best, face, hit_id = _trace_hit(origin, rotation, layout, stones, ids, challenge, toys,
+    best, face, hit_id = _trace_hit(origin, rotation, layout, stones, ids, challenge, toys, period,
                                     heads, links, b, row, col)
     z[b, row, col] = best
     local = wp.transpose(rotation[b]) * face if hit_id != -3 else wp.vec3(0.0)
@@ -154,13 +177,15 @@ def render_chunk(depth_only):
     return lab_tof._RAW_CHUNK * (4 if depth_only else 1)
 
 
-def render(origin, rotation, layout, stones, ids, challenge=None, *, depth_only=False):
+def render(origin, rotation, layout, stones, ids, challenge=None, *, depth_only=False, precision_walk=False):
     """Trace all 190 x 288 pixels for each selected environment on the current stream.
 
     origin[B,3] and rotation[B,3,3] already include mount/extrinsics.
     ids[B] indexes layout[N,K,5] and stones[N], with valid lane IDs supplied
     by the scheduler. Return optical Z [B,H,W], normals [B,3,H,W], albedo [B,H,W].
     V25 without extra artifacts can request depth_only for (Z, None, None).
+    Precision walking supplies a single 2D periodic copy on the infinite
+    floor. Its active parts have half extents <=49 mm and height <=79 mm.
     """
     device, b = origin.device, ids.numel()
     if challenge not in (None, *challenges.TASKS):
@@ -182,18 +207,24 @@ def render(origin, rotation, layout, stones, ids, challenge=None, *, depth_only=
 
     wp.init()
     toys = challenge == "toys"
-    heads = torch.full((b, 129), -1, device=device, dtype=torch.int32)
+    period = 0.
+    if precision_walk:
+        from .precision_terrain import PERIOD
+        if not toys or PERIOD <= 0.:
+            raise ValueError("Precision walking requires a periodic toy terrain")
+        period = float(PERIOD)
+    heads = torch.full((b, 1025 if precision_walk else 129), -1, device=device, dtype=torch.int32)
     links = torch.empty((b, layout.shape[1]), device=device, dtype=torch.int32)
     stream = wp.stream_from_torch(torch.cuda.current_stream(device)) if device.type == "cuda" else None
     args = [wp.from_torch(t.contiguous()) for t in (layout, stones, ids, heads, links)]
     boxes, mask, lanes, grid, next_box = args
     if toys and layout.shape[1]:
-        wp.launch(_bin_toys, dim=(b, layout.shape[1]), inputs=[boxes, lanes, grid, next_box],
+        wp.launch(_bin_toys, dim=(b, layout.shape[1]), inputs=[boxes, lanes, period, grid, next_box],
                   device=str(device), stream=stream)
     outputs = (z,) if depth_only else (z, normals, reflectance)
     wp.launch(_trace_z if depth_only else _trace, dim=(b, h, w), device=str(device), stream=stream,
               inputs=[wp.from_torch(origin.contiguous(), dtype=wp.vec3),
                       wp.from_torch(rotation.contiguous(), dtype=wp.mat33), boxes, mask, lanes,
-                      challenge is not None, toys, grid, next_box],
+                      challenge is not None, toys, period, grid, next_box],
               outputs=[wp.from_torch(t) for t in outputs])
     return z, normals, reflectance

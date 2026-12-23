@@ -8,6 +8,7 @@ import warp as wp
 from . import challenges, depth, domain, gait, lab_rays, lab_task, lab_tof, route, stair_speed, waypoint
 from .env import _BASE_TURN, _CAMERA_STEPS, _layout, _scene
 from .lab_physics import Physics
+from . import precision_terrain as terrain, precision_walk as walk
 
 
 @contextmanager
@@ -22,6 +23,7 @@ def _device(device):
 
 class LabEnv:
     """50 Hz batched rollout with partial reset and 10 Hz per-lane exposures."""
+    walk = False
 
     def __init__(self, count, cfg, seed, device, *, lab_tof_mode="v25", graph=True, fused_tof=False):
         wp.init()
@@ -31,6 +33,9 @@ class LabEnv:
         self.fault_log = None
         self.challenge = cfg["terrain"] if cfg["terrain"] in challenges.TASKS else None
         self.toys = self.challenge == "toys"
+        self.walk = cfg.get("precision_walk", False)
+        if self.walk:
+            self.field = terrain.Field(count, device, seed)
         self.enhanced = lab_tof_mode == "enhanced"
         if lab_tof_mode not in ("v25", "enhanced") or cfg.get("camera") != "tof_v25":
             raise ValueError("Isaac Lab T1 requires the fixed tof_v25 camera")
@@ -46,6 +51,8 @@ class LabEnv:
         rng = np.random.default_rng(0)
         boxes = (challenges.layout(self.challenge, rng, 1., cfg.get("approach_m", .5))
                  if self.challenge else _layout(rng))
+        if self.walk:
+            boxes = np.tile([0., 0., .01, .01, -1.], (terrain.SLOTS, 1))
         self.layouts = np.broadcast_to(boxes, (count, *boxes.shape)).astype(np.float32)
         self.stones = np.zeros(count, bool)
         self.ticks = np.zeros(count, np.int64)
@@ -55,7 +62,8 @@ class LabEnv:
         self.task = lab_task.Task(m, cfg, device)
         self.home = m.key("home").qpos.astype(np.float32)
         with _device(self.device):
-            self.physics = Physics(m, count, self.device, self.challenge, self.dr, graph)
+            self.physics = Physics(m, count, self.device, self.challenge, self.dr, graph,
+                                   precision_walk=self.walk)
         self.state = {}
 
         def allocate(dtype, **shapes):
@@ -64,7 +72,14 @@ class LabEnv:
 
         allocate(torch.float32, phase=(), speed=(), prev=(12,), last_ctrl=(12,))
         allocate(torch.int32, steps=(), waited=(), stage=())
-        if self.task.waypoint:
+        if self.walk:
+            walk.init(self.task, device, seed)
+            allocate(torch.float32, goal=(2,), goal_yaw=(), twist=(3,), length=(), best=(), remaining=(),
+                     cap=(), cmd_hist=(3, 3), cmd_bias=(3,), since_landing=(2,), clean_distance=())
+            allocate(torch.bool, initial_blind=(), dirty=(), touched=(2,), rear_active=(2,))
+            allocate(torch.int32, toy_object=(terrain.SLOTS,), air=(2,), walk_level=())
+            allocate(torch.long, cmd_delay=())
+        elif self.task.waypoint:
             self.wp_rng = [waypoint.generator(seed+i) for i in range(count)]
             self.paths = np.zeros((count, waypoint.COUNT+1, 2), np.float32)
             allocate(torch.int32, wp_index=())
@@ -101,7 +116,7 @@ class LabEnv:
         task, s = self.task, self.state
         starts = np.broadcast_to(self.home, (len(lanes), len(self.home))).copy()
         for row, i in enumerate(lanes):
-            if self.challenge:
+            if self.challenge and not self.walk:
                 self.layouts[i] = challenges.layout(self.challenge, self.rng[i], cfg["difficulty"], task.approach)
             elif self.stones[i]:
                 self.layouts[i] = _layout(self.rng[i], cfg["difficulty"], task.approach)
@@ -111,7 +126,7 @@ class LabEnv:
                 starts[row, 3:7] = (np.cos(yaw/2), 0., 0., np.sin(yaw/2))
             if task.stair_velocity:
                 self.programs[i] = stair_speed.sample(self.speed_rng[i], task.speed, task.fixed_speed)
-            if task.waypoint:
+            if task.waypoint and not self.walk:
                 turn = task.turn if self.challenge else _BASE_TURN + (task.approach if self.stones[i] else 0.)
                 self.paths[i] = waypoint.make_path(cfg["terrain"], turn, self.layouts[i], self.wp_rng[i])
         # Replace rows out of place. Previous commands/residuals may still
@@ -131,7 +146,12 @@ class LabEnv:
 
         update(s, "layout", self.layouts)
         update(s, "stones", self.stones)
-        if task.waypoint:
+        if self.walk:
+            level = challenges.toy_level(cfg["difficulty"])
+            self.field.reset(ids, level)
+            self.field.refresh(s, lanes, starts[:, :2], ids, reset=True)
+            walk.reset(task, s, ids, self.tensor(starts, torch.float32), level, self.dr is not None)
+        elif task.waypoint:
             update(s, "path", self.paths)
             s["wp_index"] = s["wp_index"].index_fill(0, ids, 1)
         if task.stair_velocity:
@@ -170,10 +190,21 @@ class LabEnv:
 
     def _observe(self, data, ids, reset=False):
         s, task = self.state, self.task
-        obs = task.observe(data, s)
+        obs = task.observe(data, s, field=getattr(self, "field", None), reset=reset)
         if self.params is not None:
             obs["proprio"] = self._feedback(obs["proprio"], ids, reset)
-        if task.waypoint:
+        if self.walk:
+            s["wp_command"] = obs["command"]
+            requested = waypoint.walk_velocity(task.xp, obs["command"], task.speed,
+                                               -obs["proprio"][:, 5], forward_cap=s["cap"],
+                                               previous=s["speed"])
+            s["walk_cmd"] = gait.walk_blend(task.xp, s["twist"], requested)
+            # A partial reset recomputes this observation for all rows, including
+            # non-reset rows whose camera is due on that same control tick.
+            fresh_ids = self.tensor(np.flatnonzero(self.ticks % _CAMERA_STEPS == 0)) if reset else ids
+            obs["clearance"] = walk.labels(task, obs["pose"][:, :3], obs["pose"][:, 3],
+                                           s["layout"], fresh_ids)
+        elif task.waypoint:
             s.update(wp_command=obs["command"], wp_cruise=task.cruise(s, obs))
         if task.stair_velocity:
             if task.adaptive_speed and self.params is not None:
@@ -196,8 +227,9 @@ class LabEnv:
                 rotation = pose[:, 3:].view(-1, 3, 3)
                 origin = pose[:, :3] + (rotation @ self.mount[ix, :, None]).squeeze(-1)
                 z, normals, rho = lab_rays.render(origin, rotation @ self.optical[ix],
-                                                  s["layout"], s["stones"], ix, self.challenge,
-                                                  depth_only=depth_only)
+                                                  self.field.maps.flatten(1, 2) if self.walk else s["layout"],
+                                                  s["stones"], ix, self.challenge, depth_only=depth_only,
+                                                  precision_walk=self.walk)
                 if self.visual:
                     image = self.visual.capture(z, ix, normals=normals, reflectance=rho,
                                                 speed=data.qvel[ix, :2].norm(dim=-1))
@@ -218,8 +250,13 @@ class LabEnv:
             data, contact, pit, bad, overflow = self.physics.advance(ctrl, self.state, self.params)
         if timer:
             timer.mark("physics")
-        self.state, metrics, progress = task.finish(data, self.state, action, phase, speed, stance,
-                                                    lift, contact, pit, before)
+        if self.walk:
+            level = challenges.toy_level(tracker.config["difficulty"])
+            self.state, metrics, progress = walk.finish(task, data, self.state, action, phase, speed,
+                                                        stance, lift, contact, before, level)
+        else:
+            self.state, metrics, progress = task.finish(data, self.state, action, phase, speed, stance,
+                                                        lift, contact, pit, before)
         if timer:
             timer.mark("task")
         self.vision_steps += 1
@@ -231,11 +268,15 @@ class LabEnv:
         bad |= ~torch.isfinite(metrics["reward"]) | ~torch.isfinite(progress)
         for key in ("proprio", "command", "height", "velocity", "pose", "depth"):
             bad |= ~torch.isfinite(obs[key].flatten(1)).all(1)
+        if self.walk:
+            bad |= ~torch.isfinite(obs["clearance"]).all(1)
         epa, fatal = self.physics.overflow.masks(overflow)
         stats = [metrics["done"], metrics["timeout"], metrics["reward"], self.state["stage"] == 2,
                  progress, metrics["success"], bad, fatal, bad_action]
         if self.toys:
             stats.extend([metrics["arrived"], metrics["gentle"]])
+        if self.walk:
+            stats.extend(data.qpos[:, :2].T)
         done, timeout, rewards, reverse, fraction, wins, codes, full, invalid, *toy = torch.stack(stats).cpu().numpy()
         if invalid.any():
             raise FloatingPointError("Non-finite policy action before Isaac Lab step")
@@ -251,15 +292,34 @@ class LabEnv:
             ids = self.tensor(np.flatnonzero(failed))
             obs = {k: v.index_fill(0, ids, 0) for k, v in obs.items()}
             for key, value in metrics.items():
-                fallback = -8. if key == "reward" else int(key == "done")
+                fallback = -8. if key == "reward" else int(key in ("done", "segment_done"))
                 metrics[key] = value.index_fill(0, ids, fallback)
             done[failed], rewards[failed] = 1., -8.
             for value in (timeout, reverse, fraction, wins, *toy):
                 value[failed] = 0.
         metrics["numeric_reset"], metrics["epa_reset"] = bad, epa
         done = done.astype(bool)
-        tracker.step_arrays(rewards, done, reverse.astype(bool), fraction, wins.astype(bool),
+        finished = done
+        if self.walk:
+            # Segment completion never resets gait, pose history or attention.
+            finished = done | toy[0].astype(bool)
+            xy = np.column_stack(toy[2:])
+            toy = toy[:2]
+            moved = np.any(np.floor(xy/terrain.CELL) != self.field.center, axis=1)
+            lanes = np.flatnonzero(moved & ~done)
+            if len(lanes):
+                ids = self.tensor(lanes)
+                self.field.refresh(self.state, lanes, xy[lanes], ids)
+                with _device(self.device):
+                    self.physics.update_layout(ids, self.state)
+        if self.walk and tracker.course:
+            prior_generation = tracker.generation[finished & ~done]
+        tracker.step_arrays(rewards, finished, reverse.astype(bool), fraction, wins.astype(bool),
                             *(v.astype(bool) for v in toy))
+        if self.walk and tracker.course:
+            # Do not count an old field against a newly promoted level.
+            stale = finished & ~done
+            tracker.generation[stale] = prior_generation
         return obs, metrics, done, timeout.astype(bool), np.flatnonzero(arrived | done)
 
     def close(self):

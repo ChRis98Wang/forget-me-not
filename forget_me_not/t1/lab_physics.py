@@ -20,7 +20,7 @@ from isaaclab_newton.physics.mjwarp_solver import MJWarpSolver
 from isaaclab_newton.physics.mjwarp_solver_cfg import MJWarpSolverCfg
 from isaaclab_newton.physics.newton_backend import capture_graph
 
-from . import domain, gait, lab_substeps, lab_task
+from . import challenges, domain, gait, lab_substeps, lab_task
 from .env import _PIT
 from .lab_faults import OverflowPolicy, epa_workspace
 
@@ -33,7 +33,8 @@ def _contacts(n: wp.array(dtype=int), world: wp.array(dtype=int),
               force: wp.array(dtype=wp.spatial_vector), body: wp.array(dtype=int),
               foot: wp.array(dtype=int), tiles: wp.array(dtype=int), floor: int,
               toys: bool, loads: wp.array2d(dtype=float), pit: wp.array(dtype=int),
-              peaks: wp.array2d(dtype=float)):
+              peaks: wp.array2d(dtype=float), precision: bool,
+              owners: wp.array2d(dtype=int), part_peaks: wp.array2d(dtype=float)):
     i = wp.tid()
     if i >= n[0]:
         return
@@ -49,8 +50,20 @@ def _contacts(n: wp.array(dtype=int), world: wp.array(dtype=int),
     if foot[limb] >= 0 and (not toys or surface == floor):
         wp.atomic_add(loads, w, foot[limb], sign * force[i][2])
     if toys and tiles[surface] >= 0:
-        # All robot links count. Sum contact events, not manifold points.
-        wp.atomic_max(peaks, w, tiles[surface], wp.length(wp.spatial_top(force[i])))
+        # The event filter works per physical toy, including compound pieces.
+        tile = tiles[surface]
+        magnitude = wp.length(wp.spatial_top(force[i]))
+        if precision:
+            owner = owners[w, tile]
+            if 0 <= owner and owner < peaks.shape[1]:
+                tile = owner
+            # This buffer spans all 10 substeps. A shin/torso collision
+            # invalidates a clean segment without masquerading as a footfall.
+            part = foot[limb]
+            if part < 0:
+                part = 4
+            wp.atomic_max(part_peaks, w, part, magnitude)
+        wp.atomic_max(peaks, w, tile, magnitude)
 
 
 def _mat(q):
@@ -100,7 +113,7 @@ def _build(m, count, device):
 
 
 class Physics:
-    def __init__(self, m, count, device, challenge, dr, graph):
+    def __init__(self, m, count, device, challenge, dr, graph, *, precision_walk=False):
         domain.validate(m)
         self.count, self.device = count, device
         self.model, self.solver = _build(m, count, device)
@@ -113,6 +126,9 @@ class Physics:
         self.wm.opt.warn_overflow &= ~self.overflow.limits
         self.challenge = challenge
         self.toys = challenge == "toys"
+        self.precision_walk = precision_walk
+        if precision_walk and not self.toys:
+            raise ValueError("Precision walking requires the toy terrain")
         self.constants = domain.WarpConstants(self.base, count) if dr else None
         self.home = torch.as_tensor(m.key("home").qpos.copy(), device=device, dtype=torch.float32)
         self.rest = torch.cat((self.home[:3], self.home[4:7], self.home[3:4], self.home[7:]))
@@ -126,6 +142,8 @@ class Physics:
         self.table = {self.base.geom(i).name.split("/")[-1].rsplit("_", 1)[0]: i
                       for i in range(self.base.ngeom)}
         self.floor = self.table["floor"]
+        if precision_walk and self.base.geom_type[self.floor] != mujoco.mjtGeom.mjGEOM_PLANE:
+            raise RuntimeError("Continuous walking requires an infinite ground plane")
         k = sum(key.startswith("tile_") for key in self.table)
         indexes = [self.table[f"tile_{i}"] for i in range(k)]
         self.tiles = torch.tensor(indexes, device=device, dtype=torch.long)
@@ -141,6 +159,9 @@ class Physics:
         self.loads = wp.zeros((count, 4), dtype=float)
         self.pit = wp.zeros(count, dtype=int)
         self.peaks = wp.zeros((count, k if self.toys else 1), dtype=float)
+        # Stable addresses are required for all captured graph arguments.
+        self.owners = wp.zeros((count, k) if precision_walk else (1, 1), dtype=int)
+        self.part_peaks = wp.zeros((count, 5) if precision_walk else (1, 1), dtype=float)
         self.clock = torch.arange(SUBSTEPS, device=device, dtype=torch.int32)
         self.guard = lab_substeps.Guard(self.qpos, self.qvel, self.qacc, self.rest,
                                         self.q, self.qd, self.warmstart)
@@ -148,13 +169,32 @@ class Physics:
             self.peak_view = wp.to_torch(self.peaks)
             self.history = torch.empty(SUBSTEPS, count, k, device=device, dtype=torch.float32)
 
-    def reset(self, mask, ids, state, starts, velocity, params):
-        def field(name):
-            v = wp.to_torch(getattr(self.wm, name))
-            if v.shape[0] != self.count:
-                raise RuntimeError(f"Newton did not expand {name} per world")
-            return v
+    def _field(self, name):
+        v = wp.to_torch(getattr(self.wm, name))
+        if v.shape[0] != self.count:
+            raise RuntimeError(f"Newton did not expand {name} per world")
+        return v
 
+    def update_layout(self, ids, state):
+        """Relocate terrain slots for selected worlds without resetting the robot.
+
+        The fixed-size buffers are shared with the captured MJWarp step. Keep
+        both the model and the cached world transforms of static geoms current.
+        Terrain streaming leaves joint state, warm starts and time untouched.
+        """
+        if not len(ids):
+            return
+        pos, half = lab_task.terrain_boxes(state["layout"][ids], state["stones"][ids], self.challenge)
+        ij = ids[:, None], self.tiles[None, :]
+        self._field("geom_pos")[ij] = pos
+        wp.to_torch(self.d.geom_xpos)[ij] = pos
+        self._field("geom_size")[ij] = half
+        self._field("geom_aabb")[ij[0], ij[1], 1] = half
+        self._field("geom_rbound")[ij] = half.norm(dim=-1)
+        if self.precision_walk:
+            wp.to_torch(self.owners)[ids] = state["toy_object"][ids]
+
+    def reset(self, mask, ids, state, starts, velocity, params):
         fields = {}
         if self.constants is not None:
             fields = domain.model_fields(np, self.base, {k: x[mask] for k, x in params.items()})
@@ -165,21 +205,14 @@ class Physics:
         values = lab_substeps.upload_fields(dict(fields, starts=starts, velocity=velocity), self.device)
         q, qd = values.pop("starts"), values.pop("velocity")
         for name, x in values.items():
-            field(name)[ids] = x
+            self._field(name)[ids] = x
         if self.constants is not None:
             wp.to_torch(self.model.body_com).view(self.count, -1, 3)[ids] = values["body_ipos"][:, 1:]
 
-        stones = state["stones"][ids]
-        pos, half = lab_task.terrain_boxes(state["layout"][ids], stones, self.challenge)
-        ij = ids[:, None], self.tiles[None, :]
-        # World geoms are static in MJWarp. Update both the collision model and
-        # cached world positions, including all inactive boxes and the pit.
-        for x in (field("geom_pos"), wp.to_torch(self.d.geom_xpos)):
-            x[ij] = pos
-            x[ids, self.floor, 2] = torch.where(stones, _PIT, 0.)
-        field("geom_size")[ij] = half
-        field("geom_aabb")[ij[0], ij[1], 1] = half
-        field("geom_rbound")[ij] = half.norm(dim=-1)
+        self.update_layout(ids, state)
+        floor = torch.where(state["stones"][ids], _PIT, 0.)
+        for x in (self._field("geom_pos"), wp.to_torch(self.d.geom_xpos)):
+            x[ids, self.floor, 2] = floor
         # The last Newton mask entry selects unreplicated global bodies.
         worlds = torch.from_numpy(np.append(mask, False)).to(self.device, non_blocking=True)
         self.solver.reset(self.state, wp.from_torch(worlds))
@@ -207,11 +240,13 @@ class Physics:
         wp.launch(_contacts, dim=d.naconmax, inputs=[
             d.nacon, d.contact.worldid, d.contact.geom, d.contact.dist, self.impacts,
             self.wm.geom_bodyid, self.feet, self.toy_ids, self.floor, self.toys,
-            self.loads, self.pit, self.peaks])
+            self.loads, self.pit, self.peaks, self.precision_walk, self.owners, self.part_peaks])
 
     def advance(self, command, state, params):
         self.loads.zero_()
         self.pit.zero_()
+        if self.precision_walk:
+            self.part_peaks.zero_()
         failed = torch.zeros(self.count, dtype=torch.bool, device=self.device)
         # Newton clears d.overflow on each 2 ms step, including graph replays.
         overflow = torch.empty((SUBSTEPS, self.count), dtype=torch.int32, device=self.device)
@@ -243,6 +278,9 @@ class Physics:
         if self.toys:
             state["cooldown"], state["events"], state["peak"] = lab_substeps.toy_contacts(
                 self.clock, self.history, state["cooldown"])
+        if self.precision_walk:
+            hit = wp.to_torch(self.part_peaks) > challenges.TOY_THRESHOLD
+            state["toy_touch"], state["toy_body_touch"] = hit[:, :4], hit[:, 4]
         state["last_ctrl"] = command
         loads = wp.to_torch(self.loads)
         failed |= ~torch.isfinite(loads).all(1)

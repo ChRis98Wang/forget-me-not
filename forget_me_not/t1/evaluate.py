@@ -293,6 +293,8 @@ def main(argv=None):
 
         torch.set_num_threads(1)
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        if ckpt.get("env", {}).get("precision_walk"):
+            raise ValueError("Use ./t1.sh lab eval-precision CHECKPOINT for omnidirectional toy fields")
         enhanced_tof = ckpt.get("training", {}).get("lab_tof") == "enhanced"
         config.update(ckpt["env"])
         saved_mode = ckpt["env"].get("command_mode", "velocity")

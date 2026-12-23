@@ -37,6 +37,7 @@ class GaitState:
     speed: float = 0.0
     recovery: bool = False
     fast: bool = False
+    twist: tuple[float, float, float] | None = None
 
 
 def cadence(xp, speed, frequency):
@@ -123,3 +124,70 @@ def proprio(omega, gravity, q, qd, prev, state):
     if obs.shape != (44,) or not np.isfinite(obs).all():
         raise ValueError("Expected finite 44D T1 observation")
     return obs
+
+
+def walk_speed(xp, cmd):
+    """Equivalent nonnegative clock speed, including turns about the base."""
+    vx, vy, wz = (cmd[..., i] for i in range(3))
+    return xp.minimum(1., xp.sqrt(vx*vx + vy*vy + (.23*wz)**2))
+
+
+def walk_blend(xp, previous, cmd):
+    """Bound vector changes even on 180-degree switches at constant speed."""
+    dv = cmd[..., :2] - previous[..., :2]
+    norm = xp.sqrt((dv*dv).sum(axis=-1) + 1.e-12)
+    step = xp.where((walk_speed(xp, previous) > .280001) |
+                    (walk_speed(xp, cmd) > .280001), FAST_ACCEL*DT, DT)
+    gain = xp.minimum(1., step/norm)
+    v = previous[..., :2] + dv*gain[..., None]
+    w = previous[..., 2] + xp.clip(cmd[..., 2] - previous[..., 2], -4.*DT, 4.*DT)
+    twist = xp.stack((v[..., 0], v[..., 1], w), axis=-1)
+    return xp.where(xp.abs(twist) < 1.e-6, 0., twist)
+
+
+def walk_advance(state, cmd3, frequency=1.65):
+    twist = walk_blend(np, np.asarray(state.twist or (0., 0., 0.)), cmd3)
+    speed = float(walk_speed(np, twist))
+    phase = (state.phase + cadence(np, speed, frequency)*DT) % 1. if speed else state.phase
+    return GaitState(float(phase), speed, fast=True, twist=tuple(twist))
+
+
+def walk_ik(xp, phase, speed, cmd, frequency, duty, constants):
+    """Shared NumPy/Torch diagonal gait with roll compensation for offset hips."""
+    offsets, mid, height, thigh, shank, bias, home, *_ = constants
+    u = (phase[..., None] + offsets - .5*(duty-.5)) % 1.
+    stance = u >= 1. - duty
+    t = xp.clip(u/(1.-duty), 0., 1.)
+    progress = xp.where(stance, (1.-u)/duty, t*t*(3.-2.*t))
+    scale = xp.clip(speed[..., None]/.2, 0., 1.)
+    lift = xp.where(stance, 0., .079*scale*xp.sin(np.pi*t)**2)
+    # Position measured from BASELINK. Lateral distance from each hip roll
+    # joint to its sole is nonzero, so the sagittal leg length changes in roll.
+    x0 = xp.asarray([.18, .18, -.18, -.18], dtype=xp.float32)
+    y0 = xp.asarray([.16615, -.16615, .134065, -.134365], dtype=xp.float32)
+    offset = xp.asarray([.10615, -.10615, .077065, -.077365], dtype=xp.float32)
+    vx, vy, wz = (cmd[..., i, None] for i in range(3))
+    interval = duty / cadence(xp, speed, frequency)[..., None]
+    fore = (vx-wz*y0)*interval
+    side = (vy+wz*x0)*interval
+    stroke_x = xp.clip(xp.where(fore > 0., 2.*fore, fore), -.18, .18)
+    stroke_y = xp.clip(side, -.115, .115)
+    # Passive rear wheels roll freely along X. Shift support aft by up to
+    # another 2 cm in a sidestep; keep the original fore/aft reference.
+    lateral = vy / xp.maximum(speed[..., None], 1.e-6)
+    dx = mid - (.055 + .020*lateral**2)*scale + (progress-.5)*stroke_x
+    dy = offset + (progress-.5)*stroke_y
+    dz = height - lift
+    sagittal = xp.sqrt(xp.maximum(.001, dy*dy + dz*dz - offset*offset))
+    roll = xp.arctan2(dy, dz) - xp.arctan2(offset, sagittal)
+    cosine = (dx*dx + sagittal*sagittal - thigh*thigh - shank*shank)/(2.*thigh*shank)
+    knee = -xp.arccos(xp.clip(cosine, -.999, .999))
+    pitch = xp.arctan2(-dx, sagittal) - xp.arctan2(shank*xp.sin(knee), thigh+shank*xp.cos(knee))
+    q = xp.stack((roll, pitch, knee-bias), axis=-1).reshape((*cmd.shape[:-1], 12))
+    stopped = speed[..., None] == 0.
+    return xp.where(stopped, home, q), stance | stopped, lift
+
+
+def walk_reference(state, cmd3, frequency=1.65, duty=.60):
+    return walk_ik(np, np.asarray(state.phase), np.asarray(state.speed), np.asarray(state.twist or cmd3),
+                   frequency, duty, (_OFFSETS, _X, _HEIGHT, _THIGH, _SHANK, _BIAS, HOME))[0]

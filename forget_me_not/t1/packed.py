@@ -199,7 +199,13 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, schedule=Non
                step=increment, choice=batch["choice"])
     if model.fmn_toys:
         # Supervise h_k alone, never the 50 Hz bypass or the privileged critic.
-        out["toy_logits"] = model.toy_occ(a._memory_features(readout))
+        memory_features = a._memory_features(readout)
+        out["toy_logits"] = model.toy_occ(memory_features)
+        if model.precision_walk:
+            # Keep the 196-wide prediction at camera rate. Padded slots for
+            # asynchronous lanes are masked by schedule.valid in the loss.
+            h = memory_features[schedule.frame_t, schedule.rows]
+            out["clearance_frames"] = model.toy_clearance(h)
     return out
 
 

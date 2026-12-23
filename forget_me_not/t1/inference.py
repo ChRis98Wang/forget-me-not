@@ -27,7 +27,7 @@ class T1Controller:
 
     def __init__(self, policy, *, device="cpu", frequency=1.65, duty=0.60,
                  max_age_s=0.15, timeout_s=0.50, stable=False, speed=0.2, stair_velocity=False,
-                 adaptive_speed=False, enhanced_tof=False, waypoint_forward_cap=None):
+                 adaptive_speed=False, enhanced_tof=False, waypoint_forward_cap=None, precision_walk=False):
         self.stable = stable
         self.command_mode = policy.command_mode
         if stair_velocity and self.command_mode != "velocity":
@@ -39,6 +39,9 @@ class T1Controller:
                 self.command_mode == "waypoint" and adaptive_speed and speed <= waypoint_forward_cap <= 1.):
             raise ValueError("Expected adaptive waypoints with a forward cap from nominal to 1.0 m/s")
         self.waypoint_forward_cap = waypoint_forward_cap
+        if precision_walk and waypoint_forward_cap is None:
+            raise ValueError("Continuous precision walking requires adaptive waypoint control")
+        self.precision_walk = precision_walk
         if policy.camera not in CAMERAS:
             raise ValueError(f"Unknown camera {policy.camera!r}")
         self.camera = policy.camera
@@ -67,11 +70,17 @@ class T1Controller:
         model = T1Policy(profile=ckpt["profile"], command_mode=env.get("command_mode", "velocity"),
                          camera=env.get("camera", "legacy"))
         model.load_deployment(ckpt)
+        precision = env.get("precision_walk", ckpt.get("training", {}).get("precision_walk", False))
+        cap = env.get("waypoint_forward_cap")
+        if precision and cap is not None:
+            from .precision_terrain import LEVELS
+            level = (ckpt.get("curriculum") or {}).get("level", 4)
+            cap = min(cap, LEVELS[level][1])
         return cls(model, device=device, frequency=env["frequency"], duty=env["duty"],
                    stable=env.get("stable", False), speed=env.get("speed", .2),
                    stair_velocity=env.get("stair_velocity", False),
                    enhanced_tof=ckpt.get("training", {}).get("lab_tof") == "enhanced",
-                   waypoint_forward_cap=env.get("waypoint_forward_cap"),
+                   waypoint_forward_cap=cap, precision_walk=precision,
                    adaptive_speed=env.get("adaptive_speed", False), **timing)
 
     @torch.inference_mode()
@@ -119,7 +128,10 @@ class T1Controller:
         Waypoint policies take [x_h, y_h, sin(delta_yaw), cos(delta_yaw), seconds_left]
         relative to the current heading, in metres (5 m radius). Supply the
         desired heading minus the current heading, including while reversing.
-        The caller updates this local target each tick.
+        The caller updates this local target each tick. For precision walking,
+        supply an omnidirectional target, even beyond 5 m. The controller
+        projects longer vectors onto the 5 m radius and rescales travel
+        time, preserving the 2 s settling allowance and expired deadlines.
         Direct velocity policies take [vx, vy, gyro_z] in heading-frame m/s and
         body rad/s, without route_pose. Use all-zero command to stop.
         Legacy velocity policies take [vx, 0, 0] in m/s. Stable legacy policies
@@ -140,17 +152,30 @@ class T1Controller:
             if route_pose is not None:
                 raise ValueError("Waypoint commands already use the heading frame. Omit route_pose")
             command = _vector(command, 5, "waypoint command")
-            if math.hypot(*command[:2]) > waypoint.MAX_DISTANCE + 1.e-6:
+            distance = math.hypot(*command[:2])
+            if distance > waypoint.MAX_DISTANCE and self.precision_walk:
+                gain = waypoint.MAX_DISTANCE / distance
+                command = command.copy()
+                command[:2] *= gain
+                # Match the settling allowance in waypoint.walk_velocity.
+                # In particular, never turn an expired command into a move.
+                if command[4] > 2.:
+                    command[4] = 2. + (command[4] - 2.) * gain
+            elif distance > waypoint.MAX_DISTANCE + 1.e-6:
                 raise ValueError(f"Expected a waypoint within a {waypoint.MAX_DISTANCE:g} m radius")
             if abs(math.hypot(*command[2:4]) - 1.) > 1.e-4:
                 raise ValueError("Expected a unit waypoint heading pair [sin(delta_yaw), cos(delta_yaw)]")
             if not 0. <= command[4] <= np.finfo(np.float32).max:
                 raise ValueError("Expected nonnegative waypoint time in seconds representable in float32")
             command = command.astype(np.float32)
-            cruise = (waypoint.cruise(np, command, self.speed, -np.float32(gravity[2]),
-                                      forward_cap=self.waypoint_forward_cap, previous=self.state.speed)
-                      if self.adaptive_speed else self.speed)
-            vx = waypoint.gait_speed(np, command, cruise)
+            if self.precision_walk:
+                cmd3 = waypoint.walk_velocity(np, command, self.speed, -np.float32(gravity[2]),
+                                               forward_cap=self.waypoint_forward_cap, previous=self.state.speed)
+            else:
+                cruise = (waypoint.cruise(np, command, self.speed, -np.float32(gravity[2]),
+                                          forward_cap=self.waypoint_forward_cap, previous=self.state.speed)
+                          if self.adaptive_speed else self.speed)
+                vx = waypoint.gait_speed(np, command, cruise)
         elif self.stair_velocity:
             if route_pose is not None:
                 raise ValueError("Direct velocity commands do not use route_pose")
@@ -171,9 +196,12 @@ class T1Controller:
                 y, yaw = _vector(route_pose, 2, "route_pose")
                 command = route.command(np, vx, y, yaw)
         x = gait.proprio(omega, gravity, q, qd, self.prev, self.state)
-        recover = self.command_mode == "waypoint" and waypoint.recovery(np, command)
-        next_state = gait.advance(self.state, vx, self.frequency, recovery=recover,
-                                  fast=self.waypoint_forward_cap is not None)
+        if self.precision_walk:
+            next_state = gait.walk_advance(self.state, cmd3, self.frequency)
+        else:
+            recover = self.command_mode == "waypoint" and waypoint.recovery(np, command)
+            next_state = gait.advance(self.state, vx, self.frequency, recovery=recover,
+                                      fast=self.waypoint_forward_cap is not None)
         depth, stamp, fresh = self._frame(time_s, depth_m, depth_time_s)
         mean, memory, _ = self.policy.act(
             torch.as_tensor(x[None], device=self.device),
@@ -181,7 +209,11 @@ class T1Controller:
             depth, torch.tensor([fresh], device=self.device), self.memory,
         )
         action = gait.clipped_action(mean[0].cpu().numpy())
-        angles = gait.targets(next_state, action, self.frequency, self.duty)
+        if self.precision_walk:
+            ref = gait.walk_reference(next_state, cmd3, self.frequency, self.duty)
+            angles = np.clip(ref + gait.SCALE * action, gait.LIMITS[:, 0], gait.LIMITS[:, 1])
+        else:
+            angles = gait.targets(next_state, action, self.frequency, self.duty)
         self.prev, self.state, self.memory = action, next_state, memory
         self._depth, self.depth_time_s, self.time_s = depth, stamp, time_s
         return angles

@@ -114,6 +114,41 @@ def _toy_trips(rows):
     return result
 
 
+def _precision_metrics(rows):
+    """Pool contact exposures, including rollouts with no finished segment."""
+    result = {}
+    for hits, exposure, scale, metric in (
+        ("front_unsafe", "front_landings", 100, "front_unsafe_per_100"),
+        ("rear_hits", "distance_m", 10, "rear_hits_per_10m"),
+    ):
+        # A partial TensorBoard flush must not add distance without contacts
+        # (or vice versa). Include hits on stationary ticks in a moving window.
+        paired = [r for r in rows if r.get(hits) is not None and r.get(exposure) is not None]
+        if paired:
+            result[hits] = int(sum(r[hits] for r in paired))
+            result[exposure] = sum(r[exposure] for r in paired)
+            result[metric] = ratio(scale * result[hits], result[exposure])
+    for key in ("clean_distance_m", "clearance_loss", "clearance_mae_mm",
+                "mean_target_speed_mps", "mean_measured_speed_mps", "goal_outside_fov_rate",
+                "clearance_risk_precision", "clearance_risk_recall"):
+        value = _mean(rows, key)
+        if value is not None:
+            result[key] = value
+    for sector in ("in_fov", "out_of_fov"):
+        wins, ended = sector + "_wins", sector + "_segments"
+        paired = [r for r in rows if r.get(wins) is not None and r.get(ended) is not None]
+        if paired:
+            result[wins] = int(sum(r[wins] for r in paired))
+            result[ended] = int(sum(r[ended] for r in paired))
+            result[sector + "_rate"] = ratio(result[wins], result[ended])
+    resets = [r["walk_resets"] for r in rows if r.get("walk_resets") is not None]
+    if resets:
+        result["walk_resets"] = int(sum(resets))
+    if rows and rows[-1].get("speed_cap_mps") is not None:
+        result["speed_cap_mps"] = rows[-1]["speed_cap_mps"]
+    return result
+
+
 def _benchmark(rows):
     """Only comparable, fully recorded rollouts can qualify for the two-second goal."""
     timed = [r for r in rows if r.get("rollout_samples") == 65536 and r.get("wall_iteration_s", 0) > 0
@@ -276,13 +311,13 @@ def _setup(config):
     result = {}
     for key in (*SETUP_CHOICES, "steps", "epochs", "minibatches", "seed", "target_kl",
                 "speed", "lr", "adaptive_speed", "fmn_toys", "toy_corridor", "level_floor",
-                "tf32", "waypoint_forward_cap", "route_guard"):
+                "tf32", "waypoint_forward_cap", "route_guard", "precision_walk"):
         value = config.get(key)
         if value is None or key in ("waypoint_forward_cap", "route_guard"):
             value = env.get(key)
         if key in SETUP_CHOICES:
             valid = value in SETUP_CHOICES[key]
-        elif key in ("adaptive_speed", "fmn_toys", "toy_corridor", "tf32", "route_guard"):
+        elif key in ("adaptive_speed", "fmn_toys", "toy_corridor", "tf32", "route_guard", "precision_walk"):
             valid = isinstance(value, bool)
         else:
             valid = type(value) in (int, float) and isfinite(value)
@@ -323,6 +358,7 @@ def summarize(rows, config, fallback_target=None):
         target = config.get("start", 0) + config["iterations"]
     terrain, mode = _task(config)
     course = config.get("course") or {}
+    setup = _setup(config)
     windows = {}
     for w in WINDOWS:
         lo = bisect_right(steps, step-w)
@@ -330,6 +366,8 @@ def summarize(rows, config, fallback_target=None):
         current_steps, previous_steps = steps[lo:], steps[earlier:lo]
         current = [rows[k] for k in current_steps]
         stats = _window(current, [rows[k] for k in previous_steps])
+        if setup.get("precision_walk"):
+            stats.update(_precision_metrics(current))
         if current:
             stats.update(_ppo_health(current, config, current_steps[0]))
         stats.update(first_step=current_steps[0] if current_steps else None,
@@ -346,7 +384,6 @@ def summarize(rows, config, fallback_target=None):
     times = [r["wall_iteration_s"] if r.get("wall_iteration_s", 0) > 0 else r["collect_s"] + r["update_s"]
              for r in (rows[k] for k in steps[-50:]) if r.get("wall_iteration_s", 0) > 0
              or (r.get("collect_s", 0) > 0 and r.get("update_s", 0) > 0)]
-    setup = _setup(config)
     # Unlike "latest" (which tolerates a partial TensorBoard flush), the
     # selected iteration must never substitute an older rollout's counters.
     row = rows.get(step, {})
@@ -357,6 +394,8 @@ def summarize(rows, config, fallback_target=None):
     if row.get("fast_cmd_steps", 0) > 0:
         cutoff.update({k: row[k] for k in FAST_SPEEDS if k in row})
     cutoff.update(_benchmark([row]))
+    if setup.get("precision_walk"):
+        cutoff.update(_precision_metrics([row]))
     cutoff.update(_toy_trips([row]))
     event = _event(row, "successes", "success_rate")
     if event:

@@ -9,7 +9,7 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 ## QYRO T1-V2 四足版
 
-**当前分支 `t1-toy-fmn`** 使用 [单一 FMN 策略记忆的玩具训练与评测](TOY_FMN.md)，入口 `./t1.sh toys-fmn`。下方为旧基线与其他任务说明。
+**当前分支 `t1-fmn-precision-walk`** 提供 [全向精准落足训练、4090 配置和离线验收](PRECISION_WALK.md)，入口 `./t1.sh lab precision-walk`。[地形示例](docs/t1_precision.svg) 展示前向 ToF、侧后方航点和组合玩具。原有 [FMN 往返](TOY_FMN.md) 保留独立入口。
 
 **[Isaac Lab 3.1 独立环境、R580 预检与 288×190 ToF 对照](LAB31.md)**
 

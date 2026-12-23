@@ -527,13 +527,21 @@ function gpu(r){
  const label=(!r.device.mapped&&checks.get(r.id)?.verified)||r.device.label||'—';
  return label.length>20?label.slice(0,10)+'…'+label.slice(-4):label;
 }
-const terrain=r=>labels[r.terrain]||r.terrain||r.name.split('/').pop();
-const desc=r=>[terrain(r),modes[r.mode],r.setup?.fmn_toys?'FMN':null].filter(Boolean).join(' · ');
+const precision=r=>r.setup?.precision_walk===true;
+const resultUnit=r=>precision(r)?'路段':'回合';
+const successTitle=r=>precision(r)?'无碰撞段通过率':r.terrain==='toys'?'零碰撞成功率':'成功率';
+const terrain=r=>precision(r)?'全向精准落足':labels[r.terrain]||r.terrain||r.name.split('/').pop();
+const commandName=r=>precision(r)?'五维航点':modes[r.mode];
+const desc=r=>[terrain(r),commandName(r),r.setup?.fmn_toys?'FMN':null].filter(Boolean).join(' · ');
 const short=r=>gpu(r)+' · '+desc(r);
 const progress=r=>r.target?r.step/r.target:null;
-const stageInfo=r=>{
+const stageInfo=(r,compact=false)=>{
  const l=r.latest.level;
  if(!ok(l))return '—';
+ if(precision(r)){
+  const toys=r.latest.toy_count??[16,16,24,32,48,64][l-4];
+  return toys?(compact?`${toys} 件`:`每 2.6 × 1.1 m 折算 ${toys} 个玩具`):'—';
+ }
  if(r.terrain==='toys'){
   const toys=r.latest.toy_count??[1,2,3,4,6,8,12,16,20,24,32,48,64,96][l+3];
   return toys?`${l<0?'热身 · ':''}${toys} 个玩具`:'—';
@@ -541,13 +549,13 @@ const stageInfo=r=>{
  if(['bridge','stairs'].includes(r.terrain))return `${r.latest.stair_height_cm??l+2} cm`;
  return r.terrain==='stones'&&l===0?'平地':'';
 };
-const atMax=r=>(r.terrain==='bridge'&&r.latest.level===18)||(r.terrain==='toys'&&r.latest.level===10);
+const atMax=r=>(r.terrain==='bridge'&&r.latest.level===18)||(r.terrain==='toys'&&r.latest.level===(precision(r)?9:10));
 const previousWindow=l=>'上一完整窗口'+(ok(l.last_window_level)?' L'+fmt(l.last_window_level):'');
 function windowGoal(r){
  const l=r.latest;
  if(!ok(l.window_target_wins)||atMax(r))return '';
- const base=`按 ${fmt(r.course_size)} 回合，至少 ${fmt(l.window_target_wins)} 胜。还差 ${fmt(l.window_needed_wins)} 胜，剩余 ${fmt(l.window_remaining)} 回合。`;
- return base+(l.window_possible?'':'按此窗口长度已无法达标。')+'并行结算可能超出窗口，按实际总回合数判定。';
+ const base=`按 ${fmt(r.course_size)} ${resultUnit(r)}，至少 ${fmt(l.window_target_wins)} 胜。还差 ${fmt(l.window_needed_wins)} 胜，剩余 ${fmt(l.window_remaining)} ${resultUnit(r)}。`;
+ return base+(l.window_possible?'':'按此窗口长度已无法达标。')+`并行结算可能超出窗口，按实际${resultUnit(r)}数判定。`;
 }
 function change(x,long=false){
  if(!ok(x))return long?'暂无对照':'—';
@@ -573,13 +581,13 @@ function state(r){
 }
 function summary(){
  const sum=k=>runs.reduce((n,r)=>n+(stats(r)[k]||0),0);
- const total=sum('episodes'),won=sum('successes');
+ const total=sum('episodes'),won=sum('successes'),mixed=runs.some(precision)&&!runs.every(precision);
  const targets=runs.filter(r=>r.target),goal=targets.reduce((n,r)=>n+r.target,0);
  const steps=targets.reduce((n,r)=>n+Math.min(r.step,r.target),0);
  const speeds=runs.filter(r=>r.status==='fresh').map(r=>stats(r).samples_per_s).filter(ok);
  const cell=(key,label,value,hint)=>`<span title="${esc(hint)}">${icon(key,16)}${label}<b>${value}</b></span>`;
  html('summary',runs.length>1?
-  cell('check',`近 ${win} 轮综合成功率`,total?pct(won/total):'—',`${fmt(won)} / ${fmt(total)} 回合`)+
+  (mixed?'':cell('check',`近 ${win} 轮综合成功率`,total?pct(won/total):'—',`${fmt(won)} / ${fmt(total)} ${resultUnit(runs[0])}`))+
   cell('stack','总进度',goal?pct(steps/goal):'—',`${fmt(steps)} / ${fmt(goal)} 轮`)+
   cell('speed','总吞吐',speeds.length?fmt(speeds.reduce((a,b)=>a+b,0))+' 样本/秒':'—',`统计有新日志的 ${speeds.length} 项`):'');
  const scope=$('filter').value;
@@ -669,21 +677,21 @@ function miniTrend(r,enlarged){
 }
 function card(r,enlarged=false){
  const a=stats(r),p=progress(r),l=r.latest,d=r.device,check=checks.get(r.id)||{issues:[]};
- const level=ok(l.level)?'L'+l.level:'—', info=stageInfo(r).replace(' 个玩具',' 件');
+ const level=ok(l.level)?'L'+l.level:'—', info=stageInfo(r,true).replace(' 个玩具',' 件');
  const note=check.issues[0]||(r.warning?'日志提示':d.mapped?'手动标签':d.inferred?'本机推断':'');
  const host=[d.host||r.source,(r.writer_pid||d.pid)?`PID ${r.writer_pid||d.pid}`:''].filter(Boolean).join(' · ');
  const tag=enlarged?'div':'button';
- const failure=reasons(a).filter(o=>o.label!=='成功').sort((x,y)=>y.n-x.n)[0];
- const failureText=!a.episodes?'等待回合结束':failure?`${failure.label} ${pct(failure.n/a.episodes)}`:'全部成功';
+ const failure=reasons(a,r).filter(o=>o.label!=='成功').sort((x,y)=>y.n-x.n)[0];
+ const failureText=!a.episodes?`等待${resultUnit(r)}结算`:failure?`${failure.label} ${pct(failure.n/a.episodes)}`:'全部成功';
  return `<${tag} class="job panel" style="--rc:${color(r)}" ${enlarged?'':`type="button" data-run="${r.id}" aria-label="放大 ${esc(short(r))} 训练详情"`} title="${esc([r.name,host,sourceHint(d),...check.issues].join(' · '))}">
   <span class="between jobTop">
    <span class="gpu">${icon('chip',20)}<b>${esc(gpu(r))}</b></span>
    <span class="status ${r.status}"><i class="dot"></i>${state(r)} <small>${age(r)}</small></span>
   </span>
-  <span class="jobname name"><b>${esc(terrain(r))}</b>${r.mode?`<span class="tag">${esc(modes[r.mode]||r.mode)}</span>`:''}${enlarged?'':icon('expand',17)}</span>
+  <span class="jobname name"><b>${esc(terrain(r))}</b>${r.mode?`<span class="tag">${esc(commandName(r)||r.mode)}</span>`:''}${enlarged?'':icon('expand',17)}</span>
   <span class="host ${note?'warn':''}">${esc([note,host].filter(Boolean).join(' · '))}</span>
   <span class="between trend">
-   <span><small>近 ${win} 轮${r.terrain==='toys'?'零碰撞':''}成功率</small>
+   <span><small>近 ${win} 轮${successTitle(r)}</small>
    <span class="score">${pct(a.success_rate)}</span>
    <span class="delta ${a.delta>0?'up':a.delta<0?'down':''}">${change(a.delta)}</span> <small>${fmt(a.successes)}/${fmt(a.episodes)}</small></span>
    ${miniTrend(r,enlarged)}
@@ -693,7 +701,7 @@ function card(r,enlarged=false){
   <span class="between eta"><span>${eta(r)}</span><span>${failureText}</span></span>
   <span class="jobStats">
    <span><small>课程</small><b>${level}${info&&info!=='—'?' · '+esc(info):''}</b></span>
-   <span><small>平均奖励</small><b>${fmt(a.reward,2)}</b></span>
+   <span><small>${precision(r)?'实测 / 上限 (m/s)':'平均奖励'}</small><b>${precision(r)?fmt(a.mean_measured_speed_mps,2)+' / '+fmt(a.speed_cap_mps,2):fmt(a.reward,2)}</b></span>
    <span><small>样本/秒</small><b>${fmt(a.samples_per_s)}</b></span>
   </span>
  </${tag}>`;
@@ -747,7 +755,7 @@ function row(r){
  const hint=device.mapped?'手动映射':device.inferred?'本机训练进程识别':gpu(r).startsWith('cuda')?'逻辑编号，物理卡未知':'训练配置';
  return `<tr tabindex="0" data-run="${r.id}" style="--rc:${color(r)}">
  <td title="${esc(hint)}"><div class="device">${icon('chip',15)}<span class="clipname" title="${esc(gpu(r))}">${esc(gpu(r))}</span></div><small class="clipname" title="${esc(device.host||r.source)}">${issue?'<span class="warn">'+esc(issue)+'</span>':esc(device.host||r.source)}</small></td>
- <td><div class="name"><i class="dot"></i><b>${esc(terrain(r))}</b>${r.mode?`<span class="tag">${esc(modes[r.mode]||r.mode)}</span>`:''}</div>
+ <td><div class="name"><i class="dot"></i><b>${esc(terrain(r))}</b>${r.mode?`<span class="tag">${esc(commandName(r)||r.mode)}</span>`:''}</div>
  <small class="runname" title="${esc(r.name)}">${esc(r.name)}</small></td>
  <td><span class="status ${r.status}"><i class="dot"></i>${state(r)}</span><small title="${r.updated?clock(r.updated):''}">${r.warning?'⚠ ':''}${ago}</small></td>
  <td><div class="between"><span><b>${fmt(r.step)}</b><span class="muted"> / ${fmt(r.target)}</span></span><b style="color:${color(r)};font-size:12px">${pct(progressPct)}</b></div>
@@ -762,22 +770,27 @@ const issues=[
  ['timeouts','超时','#e48a3e'],['outside','出界','#7666c5'],
  ['falls','摔倒','#db5863'],['numeric_reset','数值重置','#71859d']
 ];
-function reasons(a){
+function reasons(a,r){
  const left=a.episodes-issues.reduce((s,[k])=>s+(a[k]||0),0);
- return [...issues.map(([k,label,c])=>({label,c,n:a[k]})),{label:'其他',c:'#a7b2c1',n:left}].filter(o=>o.n>0);
+ return [...issues.map(([k,label,c])=>({label:precision(r)&&k==='dirty_arrivals'?'碰撞通过':label,c,n:a[k]})),{label:'其他',c:'#a7b2c1',n:left}].filter(o=>o.n>0);
 }
 function analyze(r,brief=false){
- const a=stats(r),l=r.latest,n=a.episodes,fail=reasons(a).filter(o=>o.label!=='成功').sort((a,b)=>b.n-a.n)[0];
+ const a=stats(r),l=r.latest,n=a.episodes,fail=reasons(a,r).filter(o=>o.label!=='成功').sort((a,b)=>b.n-a.n)[0];
  const text=[];
  if(a.ppo_zero_rows>0)text.push(`记录了 PPO 步数的 ${fmt(a.ppo_step_rows)} 轮中，${fmt(a.ppo_zero_rows)} 轮未执行 PPO 更新。`);
  else if(a.kl_stop===1&&a.ppo_step_rows)text.push(`KL 早停率为 100%，仍平均每轮更新 ${fmt(a.ppo_steps,2)} 次。`);
- if(!n)return text.join('')+'暂无可统计成功率的结束回合。';
+ if(precision(r)){
+  if(ok(a.front_unsafe_per_100))text.push(`每百次前足落地有 ${fmt(a.front_unsafe_per_100,2)} 次净空不足或碰撞。`);
+  if(ok(a.rear_hits_per_10m))text.push(`后轮每 10 m 碰撞 ${fmt(a.rear_hits_per_10m,2)} 次。`);
+ }
+ if(!n)return text.join('')+`暂无可统计成功率的已结算${resultUnit(r)}。`;
  if(ok(a.delta))text.push('较上个时段'+change(a.delta,true)+'。');
- if(ok(a.arrival_rate))text.push(brief?`到达率 ${pct(a.arrival_rate)}。`:`到达率 ${pct(a.arrival_rate)}，零碰撞成功率 ${pct(a.success_rate)}。`);
- if(!fail)text.push('统计期内所有结束回合均成功。');
+ if(precision(r)&&ok(a.arrival_rate))text.push(`路段通过率 ${pct(a.arrival_rate)}。`);
+ else if(ok(a.arrival_rate))text.push(brief?`到达率 ${pct(a.arrival_rate)}。`:`到达率 ${pct(a.arrival_rate)}，零碰撞成功率 ${pct(a.success_rate)}。`);
+ if(!fail)text.push(`统计期内所有已结算${resultUnit(r)}均成功。`);
  else{
-  text.push(`${fail.label}最多，占结束回合 ${pct(fail.n/n)}（${fmt(fail.n)} 次）。`);
-  if(fail.label==='超时'&&a.timeouts){
+  text.push(`${fail.label}最多，占已结算${resultUnit(r)} ${pct(fail.n/n)}（${fmt(fail.n)} 次）。`);
+  if(!precision(r)&&fail.label==='超时'&&a.timeouts){
    const slow=[['去程',a.timeout_out],['等待',a.timeout_wait],['回程',a.timeout_back]].filter(([,v])=>v>0).sort((a,b)=>b[1]-a[1])[0];
    if(slow)text.push(`其中${slow[0]}超时 ${fmt(slow[1])} 次。`);
   }
@@ -832,28 +845,42 @@ function fastMetrics(a){
 }
 function rolloutSettings(s={}){
  const flag=x=>typeof x==='boolean'?(x?'开':'关'):'—';
- return [['航点前进上限',unit(s.waypoint_forward_cap,' m/s',2)],['路线纠偏奖励',flag(s.route_guard)],
+ return [[s.precision_walk?'平移速度上限配置':'航点前进上限',unit(s.waypoint_forward_cap,' m/s',2)],['路线纠偏奖励',flag(s.route_guard)],
   ['课程下限',ok(s.level_floor)?'L'+s.level_floor:'—'],['TF32',flag(s.tf32)]];
 }
 function replayMetrics(a){
  return [['PPO 微批 / 轮',fmt(a.ppo_microbatches,1)],['每微批环境数（末轮）',fmt(a.batch_envs_used)],['显存不足重试（窗口）',fmt(a.batch_retries)]];
 }
+function precisionMetrics(a){
+ return [
+  ['前足不安全落地 / 百次',fmt(a.front_unsafe_per_100,2)],['后轮碰撞 / 10 m',fmt(a.rear_hits_per_10m,2)],
+  ['当前连续无碰距离均值',unit(a.clean_distance_m,' m',2)],['当前速度上限',unit(a.speed_cap_mps,' m/s',2)],
+  ['目标平移速度',unit(a.mean_target_speed_mps,' m/s',3)],['实测平移速度',unit(a.mean_measured_speed_mps,' m/s',3)],
+  ['前足落地',fmt(a.front_landings)],['前足不安全落地',fmt(a.front_unsafe)],['后轮碰撞',fmt(a.rear_hits)],
+  ['有效推进距离',unit(a.distance_m,' m',2)],['净空预测 MAE',unit(a.clearance_mae_mm,' mm',2)],
+  ['净空辅助损失',fmt(a.clearance_loss,6)],['落点风险查准率',pct(a.clearance_risk_precision)],
+  ['落点风险召回率',pct(a.clearance_risk_recall)],['目标在视野外占比',pct(a.goal_outside_fov_rate)],
+  ['初始方向在水平视场内 · 无碰通过率',pct(a.in_fov_rate)],['视场内结算段数',fmt(a.in_fov_segments)],
+  ['初始方向在水平视场外 · 无碰通过率',pct(a.out_of_fov_rate)],['视场外结算段数',fmt(a.out_of_fov_segments)],
+  ['环境重置',fmt(a.walk_resets)]
+ ];
+}
 function details(r){
- const a=stats(r),l=r.latest,n=a.episodes,reasonsList=reasons(a);
+ const a=stats(r),l=r.latest,n=a.episodes,reasonsList=reasons(a,r);
  const check=checks.get(r.id)||{issues:[]};
  const validation=check.issues.length?[check.plan?'计划 '+check.plan:'',...check.issues].filter(Boolean).join(' · '):null;
  $('details').style.setProperty('--rc',color(r));
  const w=l.window_episodes,v=l.window_wins,threshold=l.promotion_threshold;
  const maxed=atMax(r),goal=windowGoal(r);
  const items=[[previousWindow(l),pct(l.last_window_rate)],['本窗口胜率',w&&ok(v)?pct(v/w):'—'],['晋级门槛',pct(threshold)]];
- const split=n?`<div class="between"><h3>回合结果</h3><small>近 ${win} 轮 · ${fmt(n)} 回合</small></div>
+ const split=n?`<div class="between"><h3>${resultUnit(r)}结果</h3><small>近 ${win} 轮 · ${fmt(n)} ${resultUnit(r)}</small></div>
  <div class="bars">${reasonsList.map(o=>`<i style="flex:${o.n};background:${o.c}" title="${o.label} ${pct(o.n/n)}"></i>`).join('')}</div>
  <div class="detailstats">${reasonsList.map(o=>`<span><i class="dot" style="color:${o.c}"></i>${o.label}<b>${fmt(o.n)}</b></span>`).join('')}</div>`:'';
  const rule=ok(w)?`<div class="rule">
  <div class="between"><h3>课程窗口 ${ok(l.level)?'· L'+l.level:''}${ok(l.course_step)&&l.course_step!==r.step?' · 第 '+fmt(l.course_step)+' 轮':''}</h3><small>${maxed?'已达最高级':ok(l.promotion_streak)?`连续达标 ${l.promotion_streak} / 2`:'以训练配置为准'}</small></div>
  <div class="fields">${fields(items)}</div>
  ${r.course_size?`<div class="track" style="--rc:${color(r)}"><i style="width:${no(w/r.course_size*100)}%"></i></div>`:''}
- <div class="between" style="margin-top:6px"><small>${fmt(w)}${r.course_size?' / '+fmt(r.course_size):''} 回合已结束</small><small>${fmt(v)} 次成功</small></div>
+ <div class="between" style="margin-top:6px"><small>${fmt(w)}${r.course_size?' / '+fmt(r.course_size):''} ${resultUnit(r)}已结算</small><small>${fmt(v)} 次成功</small></div>
  ${goal?`<small style="display:block;margin-top:6px">${esc(goal)}</small>`:''}
  </div>`:'';
  html('details',`<div class="between"><h2><span>${esc(gpu(r))}</span> · ${esc(desc(r))}</h2><small>${esc(r.source)}</small></div>
@@ -862,22 +889,23 @@ function details(r){
  $('inspectName').textContent=short(r)+' · 近 '+win+' 轮';
  const precisionRecall=(p,r)=>ok(p)||ok(r)?pct(p)+' / '+pct(r):'—';
  const values=[
+  ...(precision(r)?[...precisionMetrics(a),['路段通过率',pct(a.arrival_rate)]]:[]),
   ['累计样本',fmt(l.total_samples)],...timingMetrics(a),...ppoMetrics(a),...memoryMetrics(a),
   ['吞吐',unit(a.samples_per_s,' 样本/秒')],['采样耗时',unit(a.collect_s,' s',2)],['更新耗时',unit(a.update_s,' s',2)],
   ...replayMetrics(a),['平均奖励',fmt(a.reward,3)],['步态匹配率',pct(a.gait_match)],
-  ['进入回程率',pct(a.return_rate)],['往返到达率',pct(a.arrival_rate)],['轻碰达标率',pct(a.gentle_rate)],
+  ...(precision(r)?[]:[['进入回程率',pct(a.return_rate)],['往返到达率',pct(a.arrival_rate)],['轻碰达标率',pct(a.gentle_rate)]]),
   ['目标 |vx|',unit(a.mean_abs_target_vx,' m/s',3)],['实测 |vx|',unit(a.mean_abs_measured_vx,' m/s',3)],['目标 |vx| 峰值',unit(a.peak_target_vx,' m/s',3)],
   ...fastMetrics(a),...rolloutSettings(r.setup),
   ['纵向速度 MAE',unit(a.vx_mae,' m/s',3)],['横向速度 MAE',unit(a.vy_mae,' m/s',3)],['转速 MAE',unit(a.wz_mae,' rad/s',3)],
-  ['玩具接触事件',fmt(a.toy_events)],['首次碰撞事件',fmt(a.toy_first_hits)],['回程接触事件',fmt(a.toy_back_events)],['玩具峰值力',unit(a.toy_peak_n,' N',1)],
-  ['无碰进入回程 / 已结束',pct(a.toy_clean_entry_rate)],['无碰回家 / 无碰进入回程',pct(a.toy_clean_return_rate)],
-  ['去程及等待首碰',fmt(a.toy_first_out_wait_hits)],['回程首碰',fmt(a.toy_first_back_hits)],
+  ['玩具接触事件',fmt(a.toy_events)],['首次碰撞事件',fmt(a.toy_first_hits)],['玩具峰值力',unit(a.toy_peak_n,' N',1)],
+  ...(precision(r)?[]:[['回程接触事件',fmt(a.toy_back_events)],['无碰进入回程 / 已结束',pct(a.toy_clean_entry_rate)],['无碰回家 / 无碰进入回程',pct(a.toy_clean_return_rate)],
+  ['去程及等待首碰',fmt(a.toy_first_out_wait_hits)],['回程首碰',fmt(a.toy_first_back_hits)]]),
   ['前方占用 · 查准 / 召回',precisionRecall(a.toy_occ_front_precision,a.toy_occ_front_recall)],
   ['近身占用 · 查准 / 召回',precisionRecall(a.toy_occ_near_precision,a.toy_occ_near_recall)],
   ['占用分类损失',fmt(a.toy_occ_loss,6)],
   ['玩具高度网格查准率',pct(a.toy_map_precision)],['玩具高度网格召回率',pct(a.toy_map_recall)],
   ['预判扣分 / 步',fmt(a.toy_lookahead_cost,4)],['接触扣分 / 步',fmt(a.toy_contact_cost,4)],
-  ['命中航点',fmt(a.waypoint_hits)],['获得阶段奖励',fmt(a.gates_paid)],['去程超时',fmt(a.timeout_out)],['等待超时',fmt(a.timeout_wait)],['回程超时',fmt(a.timeout_back)],['回家时超时',fmt(a.timeout_home)],
+  ['命中航点',fmt(a.waypoint_hits)],...(precision(r)?[]:[['获得阶段奖励',fmt(a.gates_paid)],['去程超时',fmt(a.timeout_out)],['等待超时',fmt(a.timeout_wait)],['回程超时',fmt(a.timeout_back)],['回家时超时',fmt(a.timeout_home)]]),
   ['近似 KL',fmt(a.approx_kl,4)],['PPO 裁剪比例',pct(a.clip_fraction)],['Critic 损失',fmt(a.critic,3)],['策略损失',fmt(a.policy,4)],['数值重置',fmt(a.numeric_reset)]
  ].filter(([,value])=>value!=='—');
  html('metrics',values.length?fields(values,'b'):'<small>还没有可用的训练指标。</small>');
@@ -885,7 +913,7 @@ function details(r){
 function narrative(){
  html('report',runs.map(r=>{
   const a=stats(r);
-  return `<p><b>${esc(short(r))}</b>　${fmt(r.step)} / ${fmt(r.target)} 轮，${ok(r.latest.level)?'L'+r.latest.level+'，':''}近 ${win} 轮${r.terrain==='toys'?'零碰撞':''}成功率 ${pct(a.success_rate)}（${fmt(a.successes)} / ${fmt(a.episodes)}）。${esc(analyze(r,true))}</p>`;
+  return `<p><b>${esc(short(r))}</b>　${fmt(r.step)} / ${fmt(r.target)} 轮，${ok(r.latest.level)?'L'+r.latest.level+'，':''}近 ${win} 轮${successTitle(r)} ${pct(a.success_rate)}（${fmt(a.successes)} / ${fmt(a.episodes)}）。${esc(analyze(r,true))}</p>`;
  }).join(''));
 }
 function nearest(data,step){
@@ -895,7 +923,7 @@ function nearest(data,step){
 }
 const core=['success','reward','level','sps'],problems=['timeouts','falls','outside','offset'];
 const specs={
- success:{name:'往返成功率',index:1,rate:true},
+ success:{name:'成功率',index:1,rate:true},
  reward:{name:'平均奖励',index:4,digits:2},
  level:{name:'课程等级',index:5,level:true},
  sps:{name:'吞吐 · 样本/秒',index:6},
@@ -905,6 +933,8 @@ const specs={
  offset:{name:'横向偏移 · cm',index:16,factor:100,digits:2},
  kl:{name:'近似 KL',index:17,digits:4}
 };
+const chartTitle=(k,group)=>k!=='success'?specs[k].name:group.every(precision)?'无碰撞段通过率':
+ group.every(r=>r.terrain==='toys')?'零碰撞成功率':group.some(precision)?'成功率':'往返成功率';
 const indexOfMetric=k=>specs[k].index+(specs[k].rate?windows.indexOf(win):0);
 const measure=(p,k)=>{const v=p[indexOfMetric(k)];return ok(v)?v*(specs[k].factor||1):null};
 const valueText=(k,v)=>!ok(v)?'—':specs[k].rate?pct(v):specs[k].level?'L'+fmt(v):fmt(v,specs[k].digits||0);
@@ -1129,7 +1159,7 @@ function comparison(list){
   return `<div class="compareRow" style="--rc:${color(r)}">
    <span class="comparisonName"><i class="dot"></i><span><b>${esc(archived(r)?'历史 · '+desc(r):short(r))}</b><small>${esc(r.name)}</small></span></span>
    <span>${fmt(r.step)} 轮</span><span>${ok(r.latest.level)?'L'+r.latest.level:'—'}</span>
-   <span><b>${pct(a.success_rate)}</b><small>${fmt(a.successes)} / ${fmt(n)} 回合</small></span>
+   <span><b>${pct(a.success_rate)}</b><small>${fmt(a.successes)} / ${fmt(n)} ${resultUnit(r)}</small></span>
    <span>${fmt(a.reward,3)}</span><span>${pct(a.timeout_rate)}</span><span>${pct(a.fall_rate)}</span><span>${pct(a.outside_rate)}</span>
   </div>`;
  }).join('');
@@ -1153,6 +1183,11 @@ function reportBody(r,width){
  };
  const counts=(label,list)=>values(label,list.map(([name,k])=>[name,fmt(a[k])]));
  const toyDiagnostics=(scope,t)=>{
+  if(precision(r)){
+   values(scope+'精准落足',precisionMetrics(t));
+   values(scope+'玩具奖惩（每控制步）',[['预判扣分',fmt(t.toy_lookahead_cost,5)],['接触扣分',fmt(t.toy_contact_cost,5)]]);
+   return;
+  }
   values(scope+'已结束回合',[['进入回程',fmt(t.reversals)],['无碰进入回程',fmt(t.toy_clean_reversals)],['去程及等待首碰',fmt(t.toy_ended_first_out_wait)],['回程首碰',fmt(t.toy_ended_first_back)]]);
   values(scope+'分段效果',[['无碰进入回程 / 已结束',pct(t.toy_clean_entry_rate)],['无碰进入回程 / 进入回程',pct(t.toy_clean_share)],['无碰回家 / 无碰进入回程',pct(t.toy_clean_return_rate)]]);
   values(scope+'首次碰撞事件（含未结束回合）',[['去程及等待',fmt(t.toy_first_out_wait_hits)],['回程',fmt(t.toy_first_back_hits)]]);
@@ -1163,11 +1198,11 @@ function reportBody(r,width){
  const level=x=>ok(x)?'L'+x:'—';
  const spread=(lo,hi)=>!ok(lo)?'—':lo===hi?level(lo):`${level(lo)}–${level(hi)}`;
  if(r.sampleOnly){
-  lines.push('离线曲线采样点。成功与失败按所选窗口统计，奖励等为采样区间均值，完整回合计数请在实时看板查看。');
+  lines.push('离线曲线采样点。成功与失败按所选窗口统计，奖励等为采样区间均值，完整计数请在实时看板查看。');
  }
  if(!r.sampleOnly&&r.cutoff){
   const t=r.cutoff;
-  values(`第 ${fmt(r.step)} 轮单轮`,[['等级',level(t.level)],['成功率',pct(t.success_rate)],['成功/结束',ok(t.successes)?`${fmt(t.successes)}/${fmt(t.episodes)}`:null],['结束回合',ok(t.successes)?null:fmt(t.episodes)],['奖励',fmt(t.reward,4)],['超时',fmt(t.timeouts)],['摔倒',fmt(t.falls)],['出界',fmt(t.outside)],['接触事件',fmt(t.toy_events)],['近似 KL',fmt(t.approx_kl,5)]]);
+  values(`第 ${fmt(r.step)} 轮单轮`,[['等级',level(t.level)],['成功率',pct(t.success_rate)],['成功/结束',ok(t.successes)?`${fmt(t.successes)}/${fmt(t.episodes)}`:null],[`结算${resultUnit(r)}`,ok(t.successes)?null:fmt(t.episodes)],['奖励',fmt(t.reward,4)],['超时',fmt(t.timeouts)],['摔倒',fmt(t.falls)],['出界',fmt(t.outside)],['接触事件',fmt(t.toy_events)],['近似 KL',fmt(t.approx_kl,5)]]);
   values('单轮 · PPO 更新',ppoMetrics(t,true));
   values('单轮 · 计时',timingMetrics(t,true));
   values('单轮 · 高速跟踪',fastMetrics(t));
@@ -1176,14 +1211,14 @@ function reportBody(r,width){
   toyDiagnostics('单轮 · ',t);
  }
  if(!r.sampleOnly)values('训练设置',[['引擎',s.engine],['网络',s.profile||r.profile],['并行环境',fmt(r.num_envs)],['步数',s.steps],['epochs',s.epochs],['minibatches',s.minibatches],['学习率',s.lr],['目标 KL',s.target_kl],['种子',s.seed]]);
- if(!r.sampleOnly)values('任务设置',[['奖励',s.toy_objective==='footprint_v3'?'分段避障 v3':s.toy_corridor?'足迹预判 v2':null],['物理随机化',s.dr_preset],['视觉随机化',s.vision_dr],['ToF 采样',s.lab_tof],['视觉强度',pct(l.vision_ramp)],['标称速度',unit(s.speed,' m/s',2)],['自适应速度',s.adaptive_speed===undefined?null:s.adaptive_speed?'开':'关']]);
+ if(!r.sampleOnly)values('任务设置',[['奖励',precision(r)?'全向精准落足':s.toy_objective==='footprint_v3'?'分段避障 v3':s.toy_corridor?'足迹预判 v2':null],['物理随机化',s.dr_preset],['视觉随机化',s.vision_dr],['ToF 采样',s.lab_tof],['视觉强度',pct(l.vision_ramp)],['标称速度',unit(s.speed,' m/s',2)],['自适应速度',s.adaptive_speed===undefined?null:s.adaptive_speed?'开':'关']]);
  if(!r.sampleOnly)values('采样设置',rolloutSettings(s));
  values('课程',[['课程数据轮次',l.course_step!==r.step?fmt(l.course_step):null],['等级',level(l.level)],['难度',stageInfo(r)],['本段等级',spread(a.level_min,a.level_max)],[previousWindow(l),pct(l.last_window_rate)],['当前窗口',ok(l.window_episodes)&&ok(l.window_wins)?`${fmt(l.window_wins)}/${fmt(l.window_episodes)} 胜`:'—'],['晋级门槛',pct(l.promotion_threshold)],['连续达标',l.promotion_streak]]);
  const goal=windowGoal(r);
  if(goal)lines.push('本窗口达标条件　'+goal);
- const rateName=r.terrain==='toys'?'零碰撞往返成功率':'往返成功率';
- values(`近 ${width} 轮效果`,[[rateName,pct(a.success_rate)],['成功/结束回合',ok(a.episodes)?`${fmt(a.successes)}/${fmt(a.episodes)}`:null],[r.sampleOnly?'采样区间奖励':'奖励均值',fmt(a.reward,4)],['步态匹配',pct(a.gait_match)],['进入回程率',pct(a.return_rate)],['路线进度',pct(a.progress)]]);
- if(!r.sampleOnly&&!a.episodes)lines.push('本段没有可统计的结束回合，成功率未知。');
+ const rateName=precision(r)?successTitle(r):r.terrain==='toys'?'零碰撞往返成功率':'往返成功率';
+ values(`近 ${width} 轮效果`,[[rateName,pct(a.success_rate)],[`成功/结算${resultUnit(r)}`,ok(a.episodes)?`${fmt(a.successes)}/${fmt(a.episodes)}`:null],[r.sampleOnly?'采样区间奖励':'奖励均值',fmt(a.reward,4)],['步态匹配',pct(a.gait_match)],...(precision(r)?[]:[['进入回程率',pct(a.return_rate)],['路线进度',pct(a.progress)]])]);
+ if(!r.sampleOnly&&!a.episodes)lines.push(`本段没有可统计的已结算${resultUnit(r)}，成功率未知。`);
  if(a.previous_iterations){
   values('前一段',[[`${fmt(a.previous_first_step)}–${fmt(a.previous_last_step)} 轮`,`${a.previous_iterations} 条记录`],['等级',spread(a.previous_level_min,a.previous_level_max)],['成功率',pct(a.previous)],['成功/结束',`${fmt(a.previous_successes)}/${fmt(a.previous_episodes)}`],['奖励均值',fmt(a.previous_reward,4)],['本段成功率变化',change(a.delta,true)]]);
   values('前一段结束原因',[['超时率',pct(a.previous_timeout_rate)],['摔倒率',pct(a.previous_fall_rate)],['出界率',pct(a.previous_outside_rate)]]);
@@ -1193,14 +1228,15 @@ function reportBody(r,width){
  if(ok(a.iterations)&&a.iterations<width)lines.push(`该窗口只有 ${a.iterations} 条迭代记录，缺失轮次未计入。`);
  values('结束原因',[['超时率',pct(a.timeout_rate)],['摔倒率',pct(a.fall_rate)],['出界率',pct(a.outside_rate)],['平均 |y|',unit(a.abs_y,' m',4)]]);
  counts('结束计数',[['超时','timeouts'],['摔倒','falls'],['出界','outside'],['数值重置','numeric_reset'],['其中 EPA 溢出','epa_reset']]);
- counts('超时阶段',[['去程','timeout_out'],['等待','timeout_wait'],['回程','timeout_back'],['其中回家时','timeout_home'],['横向超限','timeout_cross']]);
+ if(!precision(r))counts('超时阶段',[['去程','timeout_out'],['等待','timeout_wait'],['回程','timeout_back'],['其中回家时','timeout_home'],['横向超限','timeout_cross']]);
  counts('出界分类',[['横向','exit_lateral'],['纵向','exit_longitudinal'],['航向','exit_heading'],['平台','exit_pad']]);
- counts('出界阶段',[['去程','exit_out'],['等待','exit_wait'],['回程','exit_back'],['其中回程横向','exit_lat_back']]);
+ if(!precision(r))counts('出界阶段',[['去程','exit_out'],['等待','exit_wait'],['回程','exit_back'],['其中回程横向','exit_lat_back']]);
  values('速度跟踪',[['目标 |vx|',unit(a.mean_abs_target_vx,' m/s',3)],['实测 |vx|',unit(a.mean_abs_measured_vx,' m/s',3)],['目标峰值',unit(a.peak_target_vx,' m/s',3)],['vx 误差 MAE',unit(a.vx_mae,' m/s',3)],['vy 误差 MAE',unit(a.vy_mae,' m/s',3)],['偏航角速度 MAE',unit(a.wz_mae,' rad/s',3)]]);
  values('阶段与航点',[['获得阶段奖励次数',fmt(a.gates_paid)],['航点命中',fmt(a.waypoint_hits)],['切换',fmt(a.waypoint_switches)],['命中误差',unit(a.mean_waypoint_hit_error_m,' m',4)]]);
- values('玩具往返',[['到达率',pct(a.arrival_rate)],['轻碰达标率',pct(a.gentle_rate)],['碰撞到达',fmt(a.dirty_arrivals)],['首次接触事件',fmt(a.toy_first_hits)],['总接触事件',fmt(a.toy_events)],['去程及等待接触',fmt(a.toy_out_wait_events)],['回程接触',fmt(a.toy_back_events)],['峰值力',unit(a.toy_peak_n,' N',1)]]);
+ if(precision(r))values('全向路段',[['通过率',pct(a.arrival_rate)],['碰撞通过',fmt(a.dirty_arrivals)],['接触事件',fmt(a.toy_events)],['峰值力',unit(a.toy_peak_n,' N',1)]]);
+ else values('玩具往返',[['到达率',pct(a.arrival_rate)],['轻碰达标率',pct(a.gentle_rate)],['碰撞到达',fmt(a.dirty_arrivals)],['首次接触事件',fmt(a.toy_first_hits)],['总接触事件',fmt(a.toy_events)],['去程及等待接触',fmt(a.toy_out_wait_events)],['回程接触',fmt(a.toy_back_events)],['峰值力',unit(a.toy_peak_n,' N',1)]]);
  toyDiagnostics('窗口 · ',a);
- values('回合与优化',[['回合步数',fmt(a.episode_steps,1)],['回报',fmt(a.episode_return,2)],['近似 KL',fmt(a.approx_kl,5)],['裁剪比例',pct(a.clip_fraction)],['策略损失',fmt(a.policy,5)],['Critic 损失',fmt(a.critic,3)],['熵',fmt(a.entropy,3)]]);
+ values(`${resultUnit(r)}与优化`,[[`${resultUnit(r)}步数`,fmt(a.episode_steps,1)],['回报',fmt(a.episode_return,2)],['近似 KL',fmt(a.approx_kl,5)],['裁剪比例',pct(a.clip_fraction)],['策略损失',fmt(a.policy,5)],['Critic 损失',fmt(a.critic,3)],['熵',fmt(a.entropy,3)]]);
  values('窗口 · PPO 更新',ppoMetrics(a));
  values('窗口 · 计时（早停不计达标）',timingMetrics(a));
  values('窗口 · 高速跟踪（按高速步加权）',fastMetrics(a));
@@ -1218,11 +1254,11 @@ function pointFromSample(r,step,width){
 }
 function present(list,message){
  const title=`T1 训练进度与效果 · 近 ${reportWin} 轮 · ${clock(model.generated)}${snapshot?' · 离线快照':''}`;
- const notes='各任务按各自截止轮次统计。成功率按结束回合加权。超时和出界的阶段、方向存在交集，请勿相加。总奖励无法拆分成未记录的奖励项。';
+ const notes='各任务按各自截止轮次统计。成功率按各自任务的结算数加权。超时和出界的阶段、方向存在交集，请勿相加。总奖励无法拆分成未记录的奖励项。';
  const text=[title,notes,message,...list.map(r=>reportBody(r,reportWin))].filter(Boolean).join('\n\n');
  $('feedbackText').value=text;$('feedbackText').scrollTop=0;
  const r=list[0],a=r.windows[reportWin];
- const cells=list.length===1?[['实际截止轮次',fmt(r.step)],[r.terrain==='toys'?'零碰撞成功率':'往返成功率',pct(a.success_rate)],[r.sampleOnly?'采样区间奖励':'平均奖励',fmt(a.reward,3)],['课程',ok(r.latest.level)?'L'+r.latest.level:'—'],['超时率',pct(a.timeout_rate)],['出界率',pct(a.outside_rate)]]:[['实验数量',list.length],['历史实验',list.filter(archived).length],['统计窗口',reportWin+' 轮']];
+ const cells=list.length===1?[['实际截止轮次',fmt(r.step)],[precision(r)?successTitle(r):r.terrain==='toys'?'零碰撞成功率':'往返成功率',pct(a.success_rate)],[r.sampleOnly?'采样区间奖励':'平均奖励',fmt(a.reward,3)],['课程',ok(r.latest.level)?'L'+r.latest.level:'—'],['超时率',pct(a.timeout_rate)],['出界率',pct(a.outside_rate)]]:[['实验数量',list.length],['历史实验',list.filter(archived).length],['统计窗口',reportWin+' 轮']];
  html('feedbackStats',fields(cells));
  reportFile=`T1_${list.length===1?r.id+'_i'+r.step:list.length+'runs'}_w${reportWin}.txt`;
  $('feedbackHint').textContent=message||'预览已固定。刷新看板不会改动此次导出内容。';
@@ -1322,8 +1358,8 @@ function renderCharts(container,list,keys,overlap=false){
   const plots=keys.map(k=>{
    const point=r.history.at(-1);
    const latest=solo&&point?valueText(k,measure(point,k)):'';
-   const title=k==='success'&&group.every(r=>r.terrain==='toys')?'零碰撞成功率':specs[k].name;
-   return `<button class="plotCell" data-metric="${k}" aria-label="放大${esc(solo?short(r):'对比')} ${specs[k].name}">
+   const title=chartTitle(k,group);
+   return `<button class="plotCell" data-metric="${k}" aria-label="放大${esc(solo?short(r):'对比')} ${title}">
     <span class="plotTitle"><span>${title}</span><b title="末个曲线采样点">${latest}</b>${icon('expand',13)}</span>
     <span class="plot"></span></button>`;
   }).join('');
@@ -1361,7 +1397,7 @@ function renderZoom(){
  if(!$('zoom').open)return;
  const {ids,k}=zoomState,group=ids.map(resolveRun).filter(Boolean);
  if(!group.length){$('zoom').close();return}
- $('zoomTitle').textContent=specs[k].name+(specs[k].rate?` · 近 ${win} 轮`:'');
+ $('zoomTitle').textContent=chartTitle(k,group)+(specs[k].rate?` · 近 ${win} 轮`:'');
  html('zoomLegend',group.map(r=>`<span><i class="dot" style="color:${color(r)}"></i>${esc(caption(r))}</span>`).join(''));
  $('zoomHint').textContent=group.length===1?'点击曲线采样点查看反馈，也可以在弹窗中输入准确轮次。':'切换为分图或只看单个实验，再点选具体轮次导出。';
  plotArea($('zoomPlot'),k,group,lineScale(group,k),true);
@@ -1416,7 +1452,7 @@ function render(){
  draw();
  if(focusChoice)$('choices').querySelector('input[data-id="'+focusChoice+'"]')?.focus({preventScroll:true});
  renderFocus();renderZoom();
- $('help').textContent=`训练指标仅统计当前筛选的任务。勾选决定曲线、历史对照表与批量导出范围。分图中同一指标共用纵轴范围，横轴按各任务的迭代轮次展开。叠加时横轴统一为实际轮次。曲线右上角显示末个采样点，奖励、吞吐、偏移和 KL 取采样区间均值。成功率虚线为当前晋级参考，晋级依据完整课程窗口。失败率使用对应原因有记录的回合数加权。卡片上的小图展示所选窗口的历史成功率走势，纵轴按任务单独缩放。综合成功率为每项最近 ${win} 轮的成功回合数之和除以结束回合数之和，pp 表示相比之前同样轮数的百分点变化。没有结束回合时显示 —。玩具的成功要求全程零碰撞且回到起点，进入回程不等于成功。课程窗口独立于页面统计范围。总训练进度只计有目标轮数的任务。剩余时间按近 50 个采样与更新耗时估算，不含存盘和排队时间。日志在 ${model.stale_after} 秒内有写入视为有更新，滞后不代表训练进程已退出。cuda:0 是逻辑编号，不一定是物理卡 0。`;
+ $('help').textContent=`训练指标仅统计当前筛选的任务。勾选决定曲线、历史对照表与批量导出范围。分图中同一指标共用纵轴范围，横轴按各任务的迭代轮次展开。叠加时横轴统一为实际轮次。曲线右上角显示末个采样点，奖励、吞吐、偏移和 KL 取采样区间均值。成功率虚线为当前晋级参考，晋级依据完整课程窗口。失败率按对应原因有记录的结算数加权。卡片上的小图展示所选窗口的历史成功率走势，纵轴按任务单独缩放。综合成功率为每项最近 ${win} 轮的成功数之和除以结算数之和。路段与回合不合并计算。pp 表示相比之前同样轮数的百分点变化。没有结算时显示 —。${runs.some(precision)?'全向精准落足按连续航点分段结算，到达目标且全段零碰撞才计成功。前足落地时净空小于 1 cm 或发生碰撞记为不安全，按落地次数统计。后轮碰撞按总行走距离统计。玩具密度折算为每 2.6 × 1.1 m 的数量。':''}${runs.some(r=>r.terrain==='toys'&&!precision(r))?'玩具往返的成功要求全程零碰撞且回到起点。':''}课程窗口独立于页面统计范围。总训练进度只计有目标轮数的任务。剩余时间按近 50 个采样与更新耗时估算，不含存盘和排队时间。日志在 ${model.stale_after} 秒内有写入视为有更新，滞后不代表训练进程已退出。cuda:0 是逻辑编号，不一定是物理卡 0。`;
 }
 async function refresh(){
  if(snapshot)return;

@@ -169,6 +169,11 @@ def check_smoke(task, out):
     if (cfg["engine"], env["terrain"], env["command_mode"], env["camera"], env["vision_dr"]) != (
             "isaaclab", terrain, mode, "tof_v25", "v25"):
         raise ValueError(f"Unexpected environment for {task} in {out}")
+    if task == "precision-walk" and not (
+            cfg.get("fmn_toys") and env.get("precision_walk") and cfg.get("replay") == "packed"
+            and cfg.get("toy_objective") == "omni_footprint_v1" and env.get("adaptive_speed")
+            and cfg.get("critic_memory_tag") == "true_step" and not env.get("toy_corridor")):
+        raise ValueError(f"Expected omni precision walk in {out}")
     if task == "toys-fmn" and not (
             cfg.get("fmn_toys") and cfg.get("critic_memory_tag") == "true_step"
             and cfg.get("toy_objective") == "footprint_v3" and cfg.get("replay") == "packed"
@@ -187,12 +192,14 @@ def check_smoke(task, out):
                 or not math.isfinite(row["loss"]) or row["numeric_reset"] != 0
                 or row["ppo_steps"] <= 0 or row["camera_frames"] <= 0
                 or (mode == "waypoint" and "waypoint_hits" not in row)
-                or (task == "toys-fmn" and (row.get("toy_count") != 16
+                or (task == "precision-walk" and (not math.isfinite(row.get("clearance_loss", math.inf))
+                    or "segments" not in row or "goal_outside_fov_rate" not in row))
+                or (task in ("toys-fmn", "precision-walk") and (row.get("toy_count") != 16
                     or row.get("ppo_steps") != row.get("ppo_planned_steps")
                     or not math.isfinite(row.get("first_minibatch_kl", math.inf))))
                 or (terrain == "toys" and "toy_events" not in row)):
             raise ValueError(f"Failed {task} smoke metrics at update {i} in {out}")
-    label = task if task == "toys-fmn" else terrain
+    label = task if task in ("toys-fmn", "precision-walk") else terrain
     print(f"PASS T1 Lab | {label} | {mode} | 2 updates | {out}")
 
 
@@ -205,7 +212,7 @@ def main():
                            help="allow testing drivers 580.65.06 through versions below 595.58.03")
     commands.add_parser("probe", help="execute Torch and Warp on one selected GPU")
     check = commands.add_parser("check-smoke", help="validate an isolated T1 smoke run")
-    check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "stairs-velocity", "toys-velocity"))
+    check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "precision-walk", "stairs-velocity", "toys-velocity"))
     check.add_argument("out", type=Path)
     args = parser.parse_args()
     if args.command == "check-smoke":

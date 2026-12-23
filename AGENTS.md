@@ -1,5 +1,9 @@
 # T1 多卡训练操作指南
 
+## 全向精准落足 · 本地 4090
+
+当前分支 `t1-fmn-precision-walk`。按 [精准落足说明](PRECISION_WALK.md) 核对目标显卡及进程。仅在用户要求启动时，使用独立目录执行 `./t1.sh lab smoke precision-walk`。首次正式训练用 `./t1.sh lab precision-walk --fresh --iterations 40 --timing-every 5`，检查后同目录去掉 --fresh 并用 --until 50000。不要复用旧往返目录。验证 precision_walk=true、omni_footprint_v1、L4、512 × 64 和 20 GiB 软预算。保留前向与侧后向分段评测，报告真实更新次数与吞吐。下文仅用于旧任务。
+
 ## Isaac Lab 3.1 玩具 FMN V3
 
 使用 `t1-toy-fmn` 分支的 [Lab 五点启动与验收](TOY_FMN.md)。已有训练只读核对，不自动停止或占用同一卡。已分配空闲卡后在独立检出里先运行 `./t1.sh lab smoke toys-fmn`。通过后用 `./t1.sh lab toys-fmn --fresh --iterations 40 --timing-every 5` 测正式负载。默认 20 GiB 软预算、1024 × 64、4 × 2、L4 下限、五维航点、前进上限 1.0 m/s。比较热身后 8/8 有效更新比例和含落盘 2 秒达标轮数，再在相同目录用 `./t1.sh lab toys-fmn --until 50000 --timing-every 20` 续训。普通 `lab toys` 仍为旧策略。MJX 存档只能跨引擎迁移权重，不能跨引擎续训。

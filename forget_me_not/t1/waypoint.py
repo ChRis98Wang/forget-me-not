@@ -230,3 +230,21 @@ def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed, *, c
     if toy_corridor and route_guard:
         shaping = shaping + _route_guard(xp, before, xy, f, cross, approaching, rotation, velocity)
     return motion, cross, heading, shaping
+
+
+def walk_velocity(xp, cmd, speed, upright, *, forward_cap, previous):
+    """Omnidirectional reference from the deployable five numbers, in body axes.
+
+    The deadline encodes pace. A small settling allowance and a deceleration
+    zone prevent a near target from demanding a jump in translational speed.
+    Yaw is a separate objective; a target behind the sensor need not turn us.
+    """
+    x, y, sin_yaw, cos_yaw, remaining = (cmd[..., i] for i in range(5))
+    distance = xp.sqrt(x*x + y*y + 1.e-10)
+    requested = distance / xp.maximum(remaining - 2., .1)
+    limit = xp.minimum(forward_cap, xp.maximum(speed, previous + gait.FAST_ACCEL*gait.DT))
+    pace = xp.minimum(xp.maximum(speed, requested), limit)
+    pace = xp.minimum(pace, distance*2.) * (.5 + .5*stair_speed.upright_gain(xp, upright))
+    gain = xp.where((remaining > 0.) & (distance > .035), pace/distance, 0.)
+    turn = xp.clip(1.6*xp.arctan2(sin_yaw, cos_yaw), -1.25, 1.25)
+    return xp.stack((x*gain, y*gain, xp.where(remaining > 0., turn, 0.)), axis=-1)

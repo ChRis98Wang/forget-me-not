@@ -9,6 +9,7 @@ import math
 import torch
 
 from .toy_map import toy_heights
+from . import precision_walk as walk
 from . import challenges, gait, route, stair_speed, waypoint
 from .env import T1Env, _BASE_TURN, _CAMERA_STEPS, _GRID, _PIT, _RADII
 
@@ -122,6 +123,8 @@ def targets(phase, speed, vx, action, frequency, duty, recovery=False, *, fast=F
 
 class Task:
     def __init__(self, m, cfg, device):
+        cfg = dict(cfg)
+        self.precision_walk = cfg.pop("precision_walk", False)
         spec = T1Env(**cfg)
         self.xp = _TorchOps(device)
         self.frequency, self.duty, self.speed = spec.frequency, spec.duty, spec.speed
@@ -166,6 +169,15 @@ class Task:
         return torch.full_like(state["speed"], self.speed)
 
     def targets(self, state, action):
+        if self.precision_walk:
+            const = _gait_constants(action.device)
+            cmd = state["walk_cmd"]
+            speed = gait.walk_speed(xp, cmd)
+            phase = (state["phase"] + gait.cadence(xp, speed, self.frequency)*gait.DT*(speed > 0.)) % 1.
+            angles, stance, lift = gait.walk_ik(self.xp, phase, speed, cmd, self.frequency, self.duty, const)
+            scale, limits = const[-2:]
+            ctrl = (angles + scale*action).clamp(limits[:, 0], limits[:, 1])
+            return ctrl, phase, speed, stance, lift
         recovery = False
         if self.stair_velocity:
             vx = state["velocity_cmd"][:, 0]
@@ -177,12 +189,17 @@ class Task:
         return targets(state["phase"], state["speed"], vx, action, self.frequency, self.duty, recovery,
                        fast=self.waypoint_forward_cap is not None)
 
-    def observe(self, data, task):
+    def observe(self, data, task, *, field=None, reset=False):
         r = data.xmat[:, self.base].reshape(-1, 3, 3)
         xyz, v = data.qpos[:, :3], data.qvel
         yaw = torch.atan2(r[:, 1, 0], r[:, 0, 0])
         layout, stones = task["layout"], task["stones"]
-        if self.challenge == "toys":
+        if self.precision_walk and xyz.is_cuda:
+            from .precision_heights import heights
+            surface = heights(xyz, yaw, field.maps)
+        elif self.challenge == "toys":
+            if self.precision_walk:
+                layout = field.nearby(xyz[:, :2])
             surface = toy_heights(self.xp, xyz, yaw, layout)
         else:
             c, s = torch.cos(yaw)[:, None], torch.sin(yaw)[:, None]
@@ -194,7 +211,9 @@ class Task:
         p = torch.cat((v[:, 3:6], -r[:, 2], data.qpos[:, self.q] - self.home,
                        v[:, self.qd], task["prev"], torch.sin(phi), torch.cos(phi)), -1)
         fresh = task["steps"] % _CAMERA_STEPS == 0
-        if self.waypoint:
+        if self.precision_walk:
+            cmd = walk.command(self, task, xyz, yaw, reset)
+        elif self.waypoint:
             limit = torch.where(stones, self.limits[1], self.limits[0])
             cmd = waypoint.command(self.xp, task["path"], task["wp_index"], task["stage"],
                                    xyz[:, :2], yaw, (limit-task["steps"])*gait.DT)

@@ -29,6 +29,7 @@ class Curriculum:
     toy_warmup: bool = False
     last_window_level: int | None = None
     level_floor: int | None = None
+    precision_walk: bool = False
 
     @property
     def min_level(self):
@@ -38,9 +39,13 @@ class Curriculum:
 
     @property
     def max_level(self):
+        if self.precision_walk:
+            return 9
         return MAX_STAIR_LEVEL if self.challenge in STAIRS else len(DIFFICULTIES) - 1
 
     def __post_init__(self):
+        if self.precision_walk and (self.challenge != "toys" or self.min_level < 4):
+            raise ValueError("Precision walking requires a toy floor of L4 or higher")
         if self.challenge == "toys" and self.level in TOY_PREP:
             self.toy_warmup = True
         if self.toy_warmup and self.challenge != "toys":
@@ -169,6 +174,11 @@ class EpisodeTracker:
             if c.challenge == "toys":
                 result.update(toy_count=toy_count(c.level), window_size=c.window,
                               window_arrivals=c.arrivals, window_gentle=c.gentle_arrivals)
+                if c.precision_walk:
+                    from .precision_terrain import LEVELS
+                    count, cap = LEVELS[c.level]
+                    result.update(toy_count=count, speed_cap_mps=min(cap, self.config["waypoint_forward_cap"]))
+                    result.pop("return_rate", None)
                 if c.last_arrival_rate is not None:
                     result.update(last_window_arrival_rate=c.last_arrival_rate,
                                   last_window_gentle_rate=c.last_gentle_rate)

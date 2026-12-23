@@ -1,0 +1,197 @@
+"""Offline paired-sector test for a precision-walk checkpoint, one goal per reset.
+
+Native MuJoCo CPU dynamics, Warp CPU periodic terrain rays, full-ramp V25.
+The local command generator simulates external localization with training-style
+bias and delay. No prior survey, warm memory, privileged actor inputs or robot I/O.
+"""
+import argparse
+from collections import deque
+import json
+import math
+from pathlib import Path
+
+import mujoco
+import numpy as np
+import torch
+
+from . import challenges, depth, domain, gait, lab_tof, route, vision_dr, waypoint
+from .env import T1Env, _CAMERA_STEPS, _scene
+from .inference import T1Controller
+from .precision_terrain import LEVELS, PERIOD, sample_scene
+from .precision_walk import RADIUS
+
+
+def _world(seed, level, preset):
+    """One physical period centered at zero. Pieces of a toy share a cooldown."""
+    grid, owner = sample_scene(np.random.default_rng([seed, 0xF00D]), level)
+    live = grid[..., 4] > 0
+    boxes = grid[live]
+    boxes[:, :2] -= (boxes[:, :2] >= PERIOD/2) * PERIOD
+    keys = owner + np.arange(len(grid))[:, None] * grid.shape[1]
+    _, ids = np.unique(keys[live], return_inverse=True)
+    env = T1Env(terrain="toys", seed=seed, dr_preset=preset)
+    env.model = m = _scene(boxes, "toys", rolling=env.dr is not None)
+    env.data = d = mujoco.MjData(m)
+    env.substeps = round(gait.DT / m.opt.timestep)
+    env._base = m.body("BASELINK").id
+    env._foot = {m.geom(f"foot_{name}").id: i for i, name in enumerate(gait.LEGS)}
+    env._toys = {m.geom(f"tile_{i}").id: int(k) for i, k in enumerate(ids)}
+    # _physics sizes its force accumulator by geometry count. Unused trailing
+    # slots stay at zero when several shapes map to the same compact owner.
+    env.toy_cooldown = np.zeros(len(ids), np.int32)
+    env.toy_count = env.steps = 0
+    env.toy_peak = 0.
+    if env.dr is None:
+        mujoco.mj_resetDataKeyframe(m, d, m.key("home").id)
+    else:
+        env.dr_state = env.dr.reset([True])
+        domain.apply_native(m, d, env.dr_state)
+        env._last_ctrl = gait.HOME.copy()
+    d.qpos[1], yaw = route.spawn(np.random.default_rng(seed))
+    d.qpos[3:7] = (math.cos(yaw/2), 0., 0., math.sin(yaw/2))
+    mujoco.mj_forward(m, d)
+    return env, torch.from_numpy(grid.reshape(1, -1, 5))
+
+
+def _camera(seed, enhanced, layout, mount, pitch):
+    from . import lab_rays
+    tof = lab_tof.ActiveToF(1, seed, "cpu", enhanced)
+    p = tof.reset([True], vision_dr.V25_RAMP_STEPS)
+    mount = np.asarray(mount) + p["mount"][0]
+    optical = depth.rotation(np, p["roll"][0], pitch+p["pitch"][0], p["yaw"][0])
+    poses = deque(maxlen=vision_dr.max_latency("v25")+1)
+
+    def read(env, rotation):
+        poses.appendleft((env.data.qpos[:3].copy(), rotation.copy()))
+        if env.steps % _CAMERA_STEPS:
+            return {}
+        lag = int(tof.latency()[0])
+        pos, r = poses[min(lag, len(poses)-1)]  # replicate reset pose for prehistory
+        origin, cam = (torch.as_tensor(x[None], dtype=torch.float32)
+                       for x in (pos+r@mount, r@optical))
+        z, normal, rho = lab_rays.render(origin, cam, layout, torch.tensor([False]), tof.ids,
+                                         "toys", depth_only=not enhanced, precision_walk=True)
+        if not torch.isfinite(z).all():
+            raise FloatingPointError("Invalid periodic terrain render")
+        image = tof.capture(z, normals=normal, reflectance=rho,
+                            speed=torch.tensor([math.hypot(*env.data.qvel[:2])]))
+        return dict(depth_m=image[0].numpy(), depth_time_s=(env.steps-lag)*gait.DT)
+    return read
+
+
+@torch.no_grad()
+def trial(controller, seed, level, preset, direction, distance, mount=None, pitch=None):
+    if not .2 <= distance <= 2.6 or not math.isfinite(direction):
+        raise ValueError("Expected distance in [0.2, 2.6] m and finite azimuth degrees")
+    env, layout = _world(seed, level, preset)
+    d = env.data
+    camera = _camera(seed, controller.enhanced_tof, layout, *depth.camera_pose("tof_v25", mount, pitch))
+    controller.reset()
+    rng = np.random.default_rng([seed, 0x5701])
+    delay = int(rng.integers(3)) if env.dr else 0
+    bias = rng.uniform(-.015, .015, 3) if env.dr else np.zeros(3)
+    history = deque(maxlen=delay+1)
+    previous = None
+    start = d.qpos[:2].copy()
+    mat = d.xmat[env._base].reshape(3, 3)
+    heading = math.atan2(mat[1, 0], mat[0, 0])
+    bearing = heading + math.radians(direction)
+    goal = start + distance*np.array([math.cos(bearing), math.sin(bearing)])
+    deadline = 2. + distance/.20
+    best, path = distance, 0.
+    result = "timeout"
+    for i in range(math.ceil(deadline/gait.DT)):
+        r = d.xmat[env._base].reshape(3, 3)
+        xy = d.qpos[:2].copy()
+        history.append(np.array([*xy, math.atan2(r[1, 0], r[0, 0])]))
+        pose = history[0] + bias
+        cmd = waypoint.encode(np, pose[:2], pose[2], goal, heading, deadline-i*gait.DT)
+        sensor = gait.proprio(d.qvel[3:6], -r[2], d.qpos[domain.DOF+1], d.qvel[domain.DOF],
+                              controller.prev, controller.state)
+        if env.dr:
+            noisy, previous = domain.feedback(np, env.dr_state, np.array([i]), sensor[None], previous)
+            sensor = noisy[0]
+        issued = controller.step(time_s=i*gait.DT, command=cmd, omega=sensor[:3], gravity=sensor[3:6],
+                                 q=sensor[6:18]+gait.HOME, qd=sensor[18:30], **camera(env, r))
+        env._physics(issued)
+        env.steps += 1
+        if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
+            raise FloatingPointError("Non-finite native simulation")
+        error = float(np.linalg.norm(d.qpos[:2]-goal))
+        path += float(np.linalg.norm(d.qpos[:2]-xy))
+        best = min(best, error)
+        if d.qpos[2] < .205 or d.xmat[env._base, 8] < .62:
+            result = "fall"
+            break
+        # Stop well before any limb can leave the finite physics copy.
+        if np.max(np.abs(d.qpos[:2])) > PERIOD/2-.8 or error > distance+1.25:
+            result = "outside"
+            break
+        if error <= RADIUS:
+            result = "arrived"
+            break
+    return dict(seed=seed, direction_deg=direction, result=result, steps=env.steps,
+                clean_success=result == "arrived" and env.toy_count == 0 and env.toy_peak <= challenges.TOY_THRESHOLD,
+                distance_m=distance-best, path_m=path, final_error_m=error,
+                toy_events=env.toy_count, peak_n=env.toy_peak)
+
+
+def summarize(rows):
+    def count(result):
+        return sum(r["result"] == result for r in rows)
+    n = len(rows)
+    wins = sum(r["clean_success"] for r in rows)
+    return dict(direction_deg=rows[0]["direction_deg"], trials=n, arrivals=count("arrived"),
+                arrival_rate=count("arrived")/n, clean_successes=wins, success_rate=wins/n,
+                falls=count("fall"), timeouts=count("timeout"), outside=count("outside"),
+                mean_distance_m=sum(r["distance_m"] for r in rows)/n,
+                mean_path_m=sum(r["path_m"] for r in rows)/n,
+                peak_n=max(r["peak_n"] for r in rows))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("checkpoint", type=Path)
+    p.add_argument("--seeds", type=int, default=2, help="Number of paired seeds per sector")
+    p.add_argument("--seed", type=int, default=2027)
+    p.add_argument("--directions", nargs="+", type=float, default=[0, 90, 180, -90])
+    p.add_argument("--distance", type=float, default=1.5)
+    p.add_argument("--level", type=int, choices=LEVELS)
+    p.add_argument("--dr-preset", choices=domain.PRESETS, default="deploy", help="Physical and localization DR")
+    args = p.parse_args(argv)
+    if args.seeds <= 0 or args.seed < 0 or not all(map(math.isfinite, args.directions)):
+        p.error("Expected positive seed count, nonnegative seed and finite directions")
+    if not .2 <= args.distance <= 2.6:
+        p.error("Distance must be in [0.2, 2.6] metres")
+    torch.set_num_threads(1)
+    ckpt = torch.load(args.checkpoint, map_location="meta", weights_only=True)
+    env = ckpt["env"]
+    level = args.level or (ckpt.get("curriculum") or {}).get("level")
+    if not env.get("precision_walk") or env.get("camera") != "tof_v25" or level not in LEVELS:
+        p.error("Expected a V25 precision walk checkpoint with level 4..9")
+    controller = T1Controller.from_checkpoint(args.checkpoint)
+    import warp as wp
+    if hasattr(wp, "LOG_WARNING"):
+        wp.config.log_level = wp.LOG_WARNING
+    else:
+        wp.config.quiet = True
+
+    def emit(kind, row):
+        print(json.dumps(dict(kind=kind, **row), allow_nan=False), flush=True)
+
+    emit("config", dict(checkpoint=str(args.checkpoint), iteration=ckpt.get("iteration"),
+                        level=level, dr_preset=args.dr_preset, distance_m=args.distance,
+                        speed_mps=.2, radius_m=RADIUS, physics="native_mujoco_cpu",
+                        camera="warp_cpu_v25_full_ramp", enhanced=controller.enhanced_tof))
+    for direction in args.directions:
+        rows = []
+        for seed in range(args.seed, args.seed+args.seeds):
+            row = trial(controller, seed, level, args.dr_preset, direction, args.distance,
+                        env.get("mount"), env.get("pitch_deg"))
+            rows.append(row)
+            emit("trial", row)
+        emit("sector", summarize(rows))
+
+
+if __name__ == "__main__":
+    main()

@@ -183,7 +183,8 @@ class Stream:
             raise ValueError(f"Unknown physics engine: {engine}")
         try:
             obs = envs.reset() if engine != "mujoco" else _device_obs(envs.reset(), state.device)
-            tracker = _ToyEpisodeTracker if env_cfg.get("terrain") == "toys" else EpisodeTracker
+            trips = env_cfg.get("terrain") == "toys" and not env_cfg.get("precision_walk")
+            tracker = _ToyEpisodeTracker if trips else EpisodeTracker
             return cls(envs, obs, state, obs["pose"], list(range(count)),
                        tracker(count, env_cfg, course), engine)
         except BaseException:
@@ -443,6 +444,33 @@ def occupancy_loss(logits, height, pose, fresh):
     return loss, stats
 
 
+def clearance_loss(pred, labels, schedule):
+    """Regress signed ground clearance in units of 6 cm from camera-rate h_k.
+
+    Weight collision and near-miss candidates fourfold. Normalize within
+    each frame, then across valid frames per lane, so resets and uneven PPO
+    microbatches do not change how much each trajectory contributes.
+    """
+    valid = schedule.valid
+    target = labels.detach()[schedule.frame_t, schedule.rows]
+    target = torch.where(valid[..., None], target.clamp(-.06, .06), 0.)
+    risk = target <= .01
+    weight = 1. + 3.*risk
+    err = F.smooth_l1_loss(pred, target/.06, beta=1./6, reduction="none")
+    frame = (err * weight).sum(-1) / weight.sum(-1)
+    loss = ((frame * valid).sum(1) / valid.sum(1).clamp_min(1)).mean()
+    # Aggregate fractions over the fixed number of control ticks before
+    # dividing. Padded frame counts can differ between microbatches.
+    estimate = pred.detach().clamp(-1., 1.) * .06
+    found = (estimate <= .01) & valid[..., None]
+    risk = risk & valid[..., None]
+    n = labels.numel()
+    return loss, dict(clearance_loss=loss, clearance_tp=(found & risk).sum()/n,
+                      clearance_pred=found.sum()/n, clearance_target=risk.sum()/n,
+                      clearance_abs=((estimate-target).abs() * valid[..., None]).sum()/n,
+                      clearance_valid=valid.sum() / labels.shape[:2].numel())
+
+
 def _loss(model, initial, batch, *, frames=None, cuts=None):
     schedule = None
     if frames is None:
@@ -478,6 +506,10 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
         occ, metrics = occupancy_loss(out["toy_logits"], batch["height"], batch["pose"], batch["fresh"])
         loss = loss + .2*occ
         stats.update(metrics, loss=loss)
+        if model.precision_walk:
+            clearance, metrics = clearance_loss(out["clearance_frames"], batch["clearance"], schedule)
+            loss = loss + .1*clearance
+            stats.update(metrics, loss=loss)
     return loss, {k: v.detach() for k, v in stats.items()}
 
 
@@ -485,7 +517,7 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
 # selects the toy map objective. It is not a policy input.
 _REPLAY_KEYS = ("fresh", "done", "proprio", "command", "height", "velocity", "pose",
                 "target_step", "depth_frames", "depth", "choice", "critic_choice",
-                "critic_initial", "raw", "adv", "returns", "old_logp", "toy_events")
+                "critic_initial", "raw", "adv", "returns", "old_logp", "toy_events", "clearance")
 
 
 def _backward_minibatch(model, initial, replay_data, start, size, width, order, indices, arrivals, done):
@@ -643,6 +675,28 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
                  episodes=batch["done"].sum(), successes=batch["success"].sum(), falls=batch["fall"].sum(),
                  outside=batch["outside"].sum(), timeouts=batch["timeout"].sum(),
                  camera_frames=batch["fresh"].sum())
+    if model.precision_walk:
+        # A completed segment is a curriculum sample. Only real resets
+        # terminate GAE and clear the actor and critic banks.
+        segments = batch["segment_done"].sum()
+        stats.update(walk_resets=stats["episodes"], episodes=segments, segments=segments,
+                     mean_target_speed_mps=batch["target_speed_mps"].mean(),
+                     mean_measured_speed_mps=batch["measured_speed_mps"].mean(),
+                     goal_outside_fov_rate=batch["goal_outside_fov"].float().mean(),
+                     clean_distance_m=batch["clean_distance_m"].mean())
+        for key in ("front_landings", "front_unsafe", "rear_hits", "distance_m"):
+            stats[key] = batch[key].sum()
+        if "blind_segment" in batch:
+            blind, wins = batch["blind_segment"].sum(), batch["blind_success"].sum()
+            stats.update(out_of_fov_segments=blind, out_of_fov_wins=wins,
+                         in_fov_segments=segments-blind, in_fov_wins=stats["successes"]-wins)
+        tp = stats.pop("clearance_tp")
+        stats.update(clearance_risk_precision=tp/stats.pop("clearance_pred").clamp_min(1.e-9),
+                     clearance_risk_recall=tp/stats.pop("clearance_target").clamp_min(1.e-9),
+                     clearance_mae_mm=1000.*stats.pop("clearance_abs")/stats.pop("clearance_valid").clamp_min(1.e-9),
+                     front_unsafe_per_100=100.*stats["front_unsafe"]/stats["front_landings"].clamp_min(1),
+                     rear_hits_per_10m=torch.where(stats["distance_m"] > 0,
+                                                   10.*stats["rear_hits"]/stats["distance_m"].clamp_min(1.e-9), 0.))
     return dict(zip(stats, torch.stack([v.float() for v in stats.values()]).cpu().tolist()))
 
 

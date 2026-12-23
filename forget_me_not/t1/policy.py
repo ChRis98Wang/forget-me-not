@@ -100,7 +100,7 @@ class T1Policy(nn.Module):
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
         self.register_buffer("scale", torch.tensor([.25] * 3 + [1.] * 15 + [.05] * 12 + [1.] * 14))
 
-    def enable_fmn_toys(self):
+    def enable_fmn_toys(self, *, precision_walk=False):
         """Attach training modules only. The deployable actor and its state stay identical."""
         from .fmn_value import build_critic
         if self.command_mode != "waypoint":
@@ -110,6 +110,16 @@ class T1Policy(nn.Module):
         # Start near the observed sparse L0 prior. Keep a gradient to h_k at step one.
         nn.init.normal_(self.toy_occ.weight, std=.02)
         nn.init.constant_(self.toy_occ.bias, -3.)
+        if precision_walk:
+            # One signed distance per candidate, indexed by [leg, dx, dy].
+            # Train only on new camera tokens. No extra state or rollout compute.
+            self.toy_clearance = nn.Linear(self.actor.memory_dim, 4 * 7 * 7)
+            nn.init.normal_(self.toy_clearance.weight, std=.01)
+            nn.init.zeros_(self.toy_clearance.bias)
+
+    @property
+    def precision_walk(self):
+        return hasattr(self, "toy_clearance")
 
     @property
     def fmn_toys(self):
@@ -121,7 +131,7 @@ class T1Policy(nn.Module):
         if ckpt.get("training", {}).get("fmn_toys"):
             self.critic = None
             weights = {k: v for k, v in weights.items()
-                       if not k.startswith(("critic.", "toy_occ."))}
+                       if not k.startswith(("critic.", "toy_occ.", "toy_clearance."))}
         self.load_state_dict(weights, strict=True)
 
     def load_transfer(self, state_dict, source_mode):
