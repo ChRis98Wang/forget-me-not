@@ -43,11 +43,18 @@ def load_teacher(path, *, risk=False):
     if learner.get("action_contract") != "world_ik_v1":
         raise ValueError("Expected a Toy world_ik_v1 teacher")
     speed = task.get("speed", .2)
-    if task.get("gait") != gait_name(speed):
-        raise ValueError("Expected a supported Cat or precision Trot teacher at this speed")
-    expected = gait_settings(task["gait"], teacher_speed=speed)
+    if not isinstance(task.get("gait"), str):
+        raise ValueError("Teacher checkpoint must specify its gait")
+    gait = gait_name(speed, task["gait"])
+    expected = gait_settings(gait, teacher_speed=speed)
     if any(task.get(k) != v for k, v in expected.items()):
         raise ValueError("Expected the teacher gait preset, including its timing")
+    # A window boundary can announce a faster NEXT clock. It does not
+    # describe the action sequence at which these weights were trained.
+    for field, key in (("teacher_speed", "speed"), ("gait", "gait"),
+                       ("gait_hz", "frequency"), ("stance_duty", "duty")):
+        if field in record and record[field] != expected[key]:
+            raise ValueError(f"Teacher record {field} disagrees with the saved gait preset")
     if (ck.get("waypoint_mode") != "fan" or ck.get("continue_on_contact") is not True
             or ck.get("wheel_kd") != .5 or ck.get("toy_limit_n") != .5):
         raise ValueError("Expected continuing fan waypoints, 0.5 wheel damping and a 0.5 N contact limit")
@@ -78,6 +85,8 @@ class Teacher:
         self.adaptive_speed = record.get("adaptive_speed", False)
         if type(self.adaptive_speed) is not bool:
             raise ValueError("Invalid teacher adaptive speed flag")
+        self.fan_fov_deg = record.get("fan_fov_deg", 60)
+        self.finish_lead_m = record.get("finish_lead_m", 0.)
         self.settings = dict(task)
         self.frequency = task["frequency"]
         self.event_weight = record.get("event_weight", 2.5)

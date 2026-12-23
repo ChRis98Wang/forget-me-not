@@ -7,7 +7,7 @@ import torch
 from torch.nn import functional as F
 
 from . import distill, distill_loss
-from .distill_aux import MemoryHeads
+from .distill_aux import MemoryHeads, foothold_label
 from .distill_policy import JointStudent
 from .packed import packed_replay
 
@@ -132,3 +132,45 @@ class SupervisionTest(unittest.TestCase):
         opt, heads = distill._training_modules(self.model, self.args, self.teacher)
         self.assertIsNone(heads)
         self.assertEqual(len(opt.param_groups), 3)
+
+    def test_plan_in_heading_frame_rejects_unselected_or_unsupported_targets(self):
+        plan = torch.tensor([[[1., 2.5, 1., 1., 2., 0., 0.],
+                              [1., 2.5, 0., 1., 2., 0., 0.],
+                              [1., 2.5, 1., 1., 2., 0., -1.],
+                              [1., torch.nan, 1., 1., 2., 0., 0.]]], requires_grad=True)
+        R = torch.tensor([[[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]]])
+        delta, valid = foothold_label(plan, R)
+        self.assertFalse(delta.requires_grad)
+        self.assertEqual(valid.tolist(), [[True, False, False, False]])
+        torch.testing.assert_close(delta[0, 0], torch.tensor([.5, 0.]))
+        self.assertFalse(delta[~valid].any())
+
+    def test_precision_plan_head_is_training_only_masked_and_chunk_invariant(self):
+        args = distill.options(["--toy-root", ".", "--teacher", "frozen.pt",
+                                "--preset", "trot-precision", "--device", "cpu"])
+        args.lr = 0.
+        self.assertEqual(args.foothold_weight, .01)
+        self.opt, self.heads = distill._training_modules(self.model, args, self.teacher)
+        b = self.batch
+        b["foothold_delta"] = torch.rand(8, 3, 4, 2, requires_grad=True)
+        b["swing"] = torch.ones(8, 3, 4, dtype=torch.bool)
+        b["swing"][:, :, 2:] = False
+        b["foothold_valid"] = torch.ones_like(b["swing"])
+        b["foothold_valid"][3, 0, 0] = False
+        first = self.update()
+        self.assertEqual(first["foothold_labels"], 45)
+        self.assertGreater(first["foothold_plan_error_cm"], 0.)
+        self.assertIsNone(b["foothold_delta"].grad)
+        self.assertTrue(self.heads.foothold[-1].weight.grad.abs().max() > 0)
+        self.assertFalse(any("foothold" in k for k in self.model.state_dict()))
+        b["foothold_delta"].detach()[~(b["swing"] & b["foothold_valid"])] = torch.nan
+        other = self.update(1)
+        for key in ("loss", "foothold_loss", "foothold_plan_error_cm"):
+            self.assertAlmostEqual(first[key], other[key], delta=1.e-4)
+        b["swing"].zero_()
+        empty = self.update()
+        self.assertEqual(empty["foothold_loss"], 0)
+        self.assertNotIn("foothold_plan_error_cm", empty)
+        saved = distill._aux_config(args, {})
+        args.foothold_weight = None
+        self.assertEqual(distill._aux_config(args, saved), saved)

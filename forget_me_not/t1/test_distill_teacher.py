@@ -72,33 +72,72 @@ class TeacherTest(unittest.TestCase):
             self.assertEqual(teacher.adaptive_speed, record.get("adaptive_speed", False))
 
     def test_teacher_and_student_share_checkpoint_cadence(self):
-        from t1.gait import gait_settings
+        from t1.gait import TEACHER_CLOCKS, gait_settings
         from .distill import read_student
         from .distill_policy import FORMAT, JointController, JointStudent
 
         model = JointStudent("small")
         student = dict(format=FORMAT, student=model.state_dict(), profile="small")
-        for speed in (.2, .3, .4, .5, .6, .8, 1.):
-            gait = "cat-smooth" if speed <= .5 else "trot-precision"
+        for gait, speed in ((g, s) for g, clocks in TEACHER_CLOCKS.items() for s in clocks):
             preset = gait_settings(gait, teacher_speed=speed)
             torch.save(dict(self.ck, task=dict(self.settings, **preset)), self.path)
             teacher = load_teacher(self.path)
             cfg = {} if speed == .2 else dict(teacher_speed=speed, gait=gait)
             torch.save(dict(student, config=cfg, frequency=teacher.frequency), self.path)
             self.assertEqual(read_student(self.path)[1]["frequency"], preset["frequency"])
-            self.assertEqual(JointController.from_checkpoint(self.path).frequency, teacher.frequency)
-        torch.save(dict(student, config=dict(teacher_speed=1., gait="cat-smooth"), frequency=3.2), self.path)
+            controller = JointController.from_checkpoint(self.path)
+            self.assertEqual(controller.frequency, teacher.frequency)
+            controller.reset()
+            self.assertEqual(controller.phase.item(), .25 if gait == "cat-smooth" and speed > .5 else 0.)
+        torch.save(dict(student, config=dict(teacher_speed=1., gait="cat-smooth"), frequency=1.92), self.path)
         with self.assertRaises(ValueError):
             read_student(self.path)
         torch.save(dict(student, config=dict(teacher_speed=.5), frequency=.86), self.path)
         with self.assertRaises(ValueError):
             read_student(self.path)
 
+    def test_trot_preset_uses_current_clock_at_ramp_boundary(self):
+        from t1.gait import gait_settings
+        from .distill import _check_teacher, _course, options
+
+        task = dict(self.settings, **gait_settings("trot-precision", teacher_speed=.6))
+        record = dict(gait=task["gait"], gait_hz=1.92, teacher_speed=.6, teacher_speed_cap=1.,
+                      next_teacher_speed=.8, stance_duty=.6, adaptive_speed=True,
+                      toy_shapes="rich", fan_fov_deg=112, finish_lead_m=.15)
+        args = options(["--toy-root", ".", "--teacher", str(self.path), "--preset", "trot-precision"])
+        torch.save(dict(self.ck, task=task, record=record), self.path)
+        teacher = load_teacher(self.path)
+        _check_teacher(args, teacher)
+        self.assertEqual((teacher.frequency, teacher.adaptive_speed), (1.92, True))
+        course = _course(args, teacher.toys, {})
+        self.assertEqual((course.toys, course.levels[-1]), (4, 80))
+        self.assertEqual((course.toy_shapes, course.finish_lead_m, course.fan_fov_deg), ("rich", .15, 112))
+        for bad in (dict(gait="cat-smooth"), dict(gait_hz=3.2), dict(teacher_speed=.8), dict(stance_duty=.75)):
+            torch.save(dict(self.ck, task=task, record={**record, **bad}), self.path)
+            with self.assertRaises(ValueError):
+                load_teacher(self.path)
+
+    def test_adaptive_precision_trot_labels_match_source_teacher(self):
+        from t1.gait import gait_settings
+        from t1.learner import Learner
+        from t1.task import Task
+        settings = dict(self.settings, **gait_settings("trot-precision", teacher_speed=1.))
+        task = Task("cpu", **settings, dr_profile="deploy", waypoint_mode="fan", adaptive_speed=True,
+                    toy_shapes="rich", fan_fov_deg=112, finish_lead_m=.15)
+        ref = Learner(task, "cpu", hidden=32)
+        state = ref.state_dict()
+        ck = dict(self.ck, task=settings, learner={k: state[k] for k in self.ck["learner"]},
+                  record=dict(adaptive_speed=True, toy_shapes="rich", fan_fov_deg=112, finish_lead_m=.15))
+        self._check_labels(ck, task, settings, ref)
+
     def test_labels_match_toy_before_command_delay(self):
+        self._check_labels(self.ck, self.task, self.settings, self.ref)
+
+    def _check_labels(self, ck, task, settings, ref):
         from qyro_t1.leg_control import LegControl
         from t1 import leg_ik, robot, waypoints
 
-        torch.save(self.ck, self.path)
+        torch.save(ck, self.path)
         rng = torch.get_rng_state()
         teacher = load_teacher(self.path)
         self.assertEqual(teacher.toys, 8)
@@ -107,7 +146,7 @@ class TeacherTest(unittest.TestCase):
             self.assertFalse(model.training)
             self.assertFalse(any(p.requires_grad for p in model.parameters()))
         legs = LegControl()
-        legs.task, legs.settings, legs.device = self.task, self.settings, "cpu"
+        legs.task, legs.settings, legs.device = task, settings, "cpu"
         legs.qpos, legs.qvel = torch.tensor(robot.QPOS0).repeat(3, 1), torch.zeros(3, 20)
         legs.phase = torch.tensor([.01, .46, .79])
         legs.prev, legs.held = torch.full((3, 12), .25), torch.zeros(3, 4, 7)
@@ -124,7 +163,7 @@ class TeacherTest(unittest.TestCase):
         teacher.bind(legs)
         got = teacher.angles(legs, measured)
         self.assertFalse(got.requires_grad)
-        expected_action = self.ref.act(measured, legs.prev, legs.phase, legs.held,
+        expected_action = ref.act(measured, legs.prev, legs.phase, legs.held,
                                        route=legs.route, remaining=legs.remaining)
         legs.process_actions(expected_action)
         torch.testing.assert_close(got, legs.target)

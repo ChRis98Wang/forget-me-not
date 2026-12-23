@@ -13,10 +13,14 @@ STREAK = 2
 BOOST_ITERS = 50
 
 
-def gait_name(speed):
-    """Gait contract for student-only scenes without the frozen Toy teacher."""
-    if type(speed) not in (float, int):
+def gait_name(speed, recorded=None):
+    """Prefer the saved gait. Only pre-gait students used disjoint speed ranges."""
+    if type(speed) not in (float, int) or not 0 < speed <= 1.:
         raise ValueError("Expected a numeric teacher speed")
+    if recorded is not None:
+        if recorded not in ("cat-smooth", "trot-precision"):
+            raise ValueError("Expected Cat or precision Trot")
+        return recorded
     return "trot-precision" if speed > .5 else "cat-smooth"
 
 
@@ -166,11 +170,11 @@ class Course:
         self.level += 1
         return "promote"
 
-    def teacher_floor(self, iteration):
+    def teacher_floor(self, iteration, steps=32):
         if not self.promoted_at:
             return 0.
         age = iteration - self.promoted_at - 1
-        return .25 * max(0., 1. - age / BOOST_ITERS)
+        return .25 * max(0., 1. - age * steps / (BOOST_ITERS * 32))
 
     def advance(self, scores, iteration, layout_iters):
         # Log the window that actually produced this decision, even if observe

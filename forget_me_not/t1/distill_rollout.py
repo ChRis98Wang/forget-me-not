@@ -1,4 +1,6 @@
 """Online dataset aggregation and evaluation on the same deploy-randomized scenes."""
+import math
+
 import numpy as np
 import torch
 
@@ -153,7 +155,9 @@ class Stream:
         if self.model is not None and self.teacher is not None:
             # Training targets belong to the just-executed transition. Never
             # attach them to the student observation used to choose an action.
-            for name in ("terrain_target", "contact_target", "teacher_risk"):
+            if "step_dx_m" in legs.info:
+                row["step_dx_m"] = legs.info["step_dx_m"]
+            for name in ("terrain_target", "contact_target", "teacher_risk", "foothold_delta", "foothold_valid"):
                 if name in legs.info:
                     row[name] = legs.info[name]
         if self.model is not None:
@@ -200,9 +204,23 @@ class Stream:
         stats = report(totals[0])
         stats["teacher_only"] = report(totals[1])
         counts = torch.stack(full).sum((0, 2)) if full else totals.new_zeros(4)
-        snapshot = torch.stack((*physical.values(), batch["takeover"].float().mean(), *counts)).tolist()
+        # Same host read as the DR counters. Use pre-reset world X motion,
+        # excluding invalid labels and lanes rejected anywhere in this rollout.
+        speeds = {}
+        if "step_dx_m" in batch:
+            dx = batch.pop("step_dx_m")
+            for name, controlled in (("student", ~batch["takeover"]), ("teacher", batch["takeover"])):
+                good = controlled & batch["valid"] & torch.isfinite(dx)
+                speeds[name + "_forward_mps"] = (torch.where(good, dx, 0.).sum(), good.sum())
+        snapshot = torch.stack((*physical.values(), batch["takeover"].float().mean(),
+                                *(v for pair in speeds.values() for v in pair), *counts)).tolist()
         dr.update(zip(physical, snapshot))
         stats["teacher_fraction"] = snapshot[len(physical)]
+        for i, name in enumerate(speeds):
+            start = len(physical) + 1 + 2 * i
+            distance, ticks = snapshot[start:start + 2]
+            if ticks and math.isfinite(distance):
+                dr[name] = distance / (ticks * self.env.step_dt)
         for name, value in zip(("episodes", "goals", "gentle_goals", "timeouts"), snapshot[-4:]):
             dr["dr_full_" + name] = int(value)
             dr["dr_weak_" + name] = stats[name] - int(value)

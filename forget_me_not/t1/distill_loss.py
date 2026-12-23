@@ -185,6 +185,12 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
             error = result.pop(name + "_error")
             if count:
                 extra[name + "_mae_rad"] = error / count
+    if "foothold_count" in result:
+        count = int(result.pop("foothold_count"))
+        error = result.pop("foothold_error_cm")
+        extra["foothold_labels"] = count
+        if count:
+            extra["foothold_plan_error_cm"] = error / count
     if "raised_cells" in result:
         cells = int(result.pop("raised_cells"))
         error = result.pop("raised_error_cm")

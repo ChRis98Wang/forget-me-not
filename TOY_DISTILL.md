@@ -25,6 +25,24 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 
 若旧版在 `wp.capture_begin` 报 `Warp error: unknown stream`，更新本蒸馏分支并用新进程重跑上面的短测。相机构建 BVH 和渲染深度图都复用物理仿真已绑定的 Warp 流。默认 GPU 短测在两张地图上分别验证物理图，当前 Toy 版本每张地图执行 60 个物理步，其中 5 步预热，`physics_replays_this_iter` 应为 55。请保持 `--lab-graph` 开启。
 
+## Precision Trot 单程蒸馏
+
+用 GPU 7 上保存的 `trot-precision` 教师快照新建学生。教师文件可来自仍在训练的机器，蒸馏会复制并冻结启动时读到的版本。下列命令在已分配的空闲卡上运行，保留正在训练的教师进程。设置上文的 `TOY_ROOT` 和 `CUDA_VISIBLE_DEVICES` 后执行。
+
+```bash
+export TROT_PT=/path/to/trot-precision/latest.pt
+OUT="runs/fmn-trot-$(date +%Y%m%d-%H%M%S)"
+./t1.sh lab smoke toys-distill --toy-root "$TOY_ROOT" --teacher "$TROT_PT" --preset trot-precision &&
+./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --teacher "$TROT_PT" --preset trot-precision --out "$OUT"
+```
+
+- 预设检查教师的步态、当前档位、步频与支撑占比。沿用存档的自适应开关、形状、扇形角与末航点偏移。换档边界使用本轮时钟，忽略 `next_teacher_speed` 和 `teacher_speed_cap`。高速 Cat 与 Trot 可同速，按存档的 `gait` 区分。教师用 Toy 的步态与落点规划生成标签，学生只读取 ToF 深度、本体与航点。
+- 课程从 4 个玩具开始，最高 80 个，教师存档来自 64 个玩具也适用。使用渐进物理与视觉随机域、各档同协议教师校准、动作变化量权重 0.3。保留每窗至少 2048 个纯学生回合、连续两窗达标的晋级规则。短测仅查连通性，跳过长校准。
+- 新预设以 0.01 权重监督摆动脚的计划位移。用 Toy 在真实仿真状态中锁定的目标减去离地点，转到当前水平航向坐标系，剔除无效目标、非摆腿和隔离样本。这个计划与带延迟观测下的瞬时教师动作可能有差异。只在训练中从记忆与本体特征预测 XY，不作为网络输入。地形辅助损失对同帧背景和凸起分别求均值后等权合并。用 `--foothold-weight 0` 关闭计划头并恢复旧版地形权重。独立部署的 `student.pt` 不含辅助头、IK 或高程图。
+- `foothold_plan_error_cm` 是有效摆腿标签上的二维预测距离均值，不代表实测落地误差。`student_forward_mps` 与 `teacher_forward_mps` 只计各自实控的有效步，按重置前世界 X 位移和控制时长计算。没有实控步的一侧不报数。与自主到达率、轻碰达标率、凸起误差和超时率一起观察。
+- 默认 256 个环境，展开 128 步（2.56 秒），每次分 8 条环境轨迹计算梯度。前 63 轮教师示范，随后 312 轮退火，每 25 轮换图，晋级时提前换图。5000 轮的总样本数等于同规模 32 步的 20000 轮，参数更新次数少四分之三。用 `--steps 32` 或 `--steps 64` 做对照时，默认交接、换图、存档及总样本预算按控制步折算。固定示范环境和晋级后短期接管均保留。
+- 续训用 `./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --preset trot-precision --resume "$OUT/latest.pt" --until 6000`，保留首次自定义的环境数、展开步数及其他训练参数。目录中的 `frozen_teacher.pt` 会自动加载。不要指定旧 Cat 学生或替换冻结快照。独立验收使用下文的 `--eval-student`，不带预设。
+
 ## 单程终点与训练时限
 
 更新 FMN 和 Toy C-DR 两个原分支后再运行。新实验的最后一个航点放在世界坐标 x = 3.27 m，机身基座严格越过 x = 3.12 m 即到达。中途换航点不重新计时。末步越线且没有出界或摔倒仍算到达。扇形采样的水平全角默认 112°，与 V25 水平视场一致，实际采样受场地边界和前进方向限制。深度相机和学生输入维度不变。
@@ -39,7 +57,7 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 
 * `--no-progressive-timeout` 固定 18 秒。对照旧路线加 `--finish-lead-m 0 --fan-fov-deg 60`。单独测试末航点改动时仅换成 `--finish-lead-m 0.15`。独立评估可显式加 `--progressive-timeout` 复测当前档位的训练预算，选师和最终验收统一用 18 秒。
 * 教师校准沿用当前档位的时限、末航点、扇形角和物理分布。手动引用的 `evaluation.json` 也须匹配。旧报告缺少这些字段时按 18 秒、0 m 引导偏移和 60° 处理。日志记录 `episode_seconds`、`max_episode_length`、`next_episode_seconds`、`finish_lead_m`、`fan_fov_deg`。用 `--resume` 保持原窗口的协议，旧学生切换新协议时用下文的 `--init-student`。
-* 教师和学生按存档匹配步态和步频。Cat 的 0.20、0.30、0.40、0.50 m/s 分别对应 0.86、1.20、1.60、2.00 Hz。高速 `trot-precision` 的 0.60、0.80、1.00 m/s 分别对应 1.92、2.56、3.20 Hz。旧 Cat 权重继续使用 0.86 Hz。要蒸馏高速教师，先单独验证对应快照，然后通过 `--teacher` 在新目录启动。部署端从 `student.pt` 加载步频，控制频率仍为 50 Hz。标称速度不代表实测速度。
+* 教师和学生按存档匹配步态和步频。Cat 的 0.20、0.30、0.40、0.50 m/s 分别对应 0.86、1.20、1.60、2.00 Hz。高速 `trot-precision` 的 0.60、0.80、1.00 m/s 分别对应 1.92、2.56、3.20 Hz。新版高速 Cat 从 0.60 到 1.00 m/s 每档 0.10，按存档时钟加载，默认重置相位为 0.25。未提速的旧 Cat 权重继续使用 0.86 Hz。要蒸馏高速教师，先单独验证对应快照，然后通过 `--teacher` 在新目录启动。部署端从 `student.pt` 加载步频，控制频率仍为 50 Hz。标称速度不代表实测速度。
 
 * 教师启用 `adaptive_speed` 时，训练端把当前航点传给同一套落脚规划，随转角和净空调整前瞻，步频保持固定。学生模仿最终关节目标，不接收教师速度调整值或额外地形观测。
 

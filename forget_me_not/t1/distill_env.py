@@ -40,11 +40,12 @@ class JointControl(LegControl):
     # Optional Toy evaluator instrumentation. Never enable for training.
     foot_observer = None
 
-    def __init__(self, wired, labels, *, terrain=False, contact=False):
+    def __init__(self, wired, labels, *, terrain=False, contact=False, foothold=False):
         # LabEnv has already wired the device buffers and contact callback.
         # Retain their owners. Mutable episode state is initialized on reset.
         self._wired = wired
         self.labels = labels
+        self.foothold_labels = foothold
         self.terrain_labels, self.contact_labels = terrain, contact
         self.risk = None
         lo, hi = leg_ik.limits(wired.lo)
@@ -107,6 +108,10 @@ class JointControl(LegControl):
                          target_blocked=torch.zeros_like(done))
         if self.foot_observer is not None:
             self.info.update(self.foot_observer(self, after, forces, sample[:, :4, 3] > 0))
+        if self.foothold_labels:
+            from .distill_aux import foothold_label
+            delta, valid = foothold_label(self.held, self.before[1])
+            self.info.update(foothold_delta=delta, foothold_valid=valid)
         if self.terrain_labels or self.contact_labels:
             self.info.update(supervision_targets(
                 self.task, self.before, after, episode, terrain=self.terrain_labels,
@@ -131,11 +136,12 @@ def scene(args, seed, toys, teacher):
         seconds = episode_seconds(toys, schedule)
     settings = getattr(teacher, "settings", {})
     speed = settings.get("speed", getattr(args, "teacher_speed", .2))
+    gait = gait_name(speed, settings.get("gait", getattr(args, "student_gait", None)))
     adaptive = getattr(args, "adaptive_speed", None)
     if adaptive is None:
         adaptive = getattr(teacher, "adaptive_speed", False)
     cfg = SimpleNamespace(device=args.device, num_envs=args.num_envs, out=args.out,
-                          dr_profile="deploy", waypoint_mode="fan", gait=settings.get("gait", gait_name(speed)),
+                          dr_profile="deploy", waypoint_mode="fan", gait=gait,
                           teacher_speed=speed, adaptive_speed=adaptive, episode_seconds=seconds,
                           toy_shapes=getattr(args, "toy_shapes", None) or getattr(teacher, "toy_shapes", "classic"),
                           finish_lead_m=getattr(args, "finish_lead_m", .15),
@@ -160,7 +166,8 @@ def scene(args, seed, toys, teacher):
         env.full_probability = full
         env.legs = JointControl(env.legs, teacher is not None,
                                 terrain=not args.eval and args.terrain_weight > 0,
-                                contact=not args.eval and args.risk_weight > 0)
+                                contact=not args.eval and args.risk_weight > 0,
+                                foothold=not args.eval and getattr(args, "foothold_weight", 0.) > 0)
         if teacher is not None:
             teacher.bind(env.legs)
         env.reset()

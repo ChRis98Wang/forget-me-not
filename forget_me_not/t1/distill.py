@@ -14,19 +14,60 @@ import time
 
 
 TASK = "toys-distill"
-DEFAULT_AUX = dict(terrain_weight=.02, risk_weight=.05)
+DEFAULT_AUX = dict(terrain_weight=.02, risk_weight=.05, foothold_weight=0.)
 VISION_SEED_MODES = ("legacy", "layout")
 TOY_SHAPES = ("classic", "rich")
 # Numeric event tags for readers that cannot recover strings from scalars.
 TB_STATES = dict(task=(TASK,), curriculum=("fixed", "progressive"),
                  course_decision=("collect", "hold", "pass", "promote", "complete"),
                  profile=("small", "paper"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES,
-                 toy_shapes=TOY_SHAPES)
+                 toy_shapes=TOY_SHAPES, gait=("cat-smooth", "trot-precision"))
+
+
+def _schedule(parser, args):
+    """Preserve the old CLI outside the opt-in long Trot rollout."""
+    if args.preset:
+        if args.init_student or args.ppo_from or args.eval_student or args.eval_teacher or args.select_teacher:
+            parser.error("--preset trot-precision is for a new student or its own --resume")
+        if args.toys is not None or args.course_max_toys not in (None, 80):
+            parser.error("--preset trot-precision requires the 4 to 80 toy curriculum")
+        if args.steps is None:
+            args.steps = 128
+        if args.steps not in (32, 64, 128):
+            parser.error("Use 32, 64 or 128 control steps for the precision Trot preset")
+        args.course_max_toys = 80
+        args.progressive_dr = True
+        args.adaptive_course = not args.smoke
+        if args.delta_weight is None and not args.resume:
+            args.delta_weight = .3
+        if args.foothold_weight is None and not args.resume:
+            args.foothold_weight = .01
+        # Keep map duration and the end of the hand-off fixed in 50 Hz
+        # ticks. A control-authority change takes effect on the next reset.
+        scale = args.steps // 32
+    else:
+        scale = 1
+        if args.steps is None:
+            args.steps = 32
+    if args.layout_iters is None:
+        args.layout_iters = 100 // scale
+    if args.batch_envs is None:
+        args.batch_envs = 32 // scale
+    if args.teacher_only_iters is None:
+        args.teacher_only_iters = math.ceil(250 / scale)
+    if args.anneal_iters is None:
+        args.anneal_iters = 1250 // scale
+    if args.save_every is None:
+        args.save_every = 100 // scale
+    if args.until is None:
+        args.until = 20000 // scale if args.preset else 5000
 
 
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="./t1.sh lab toys-distill", description=__doc__)
-    parser.add_argument("--toy-root", required=True, type=Path, help="Toy Cat C Lab checkout with assets/t1.xml")
+    parser.add_argument("--toy-root", required=True, type=Path, help="Toy C-DR Lab checkout with assets/t1.xml")
+    parser.add_argument("--preset", choices=("trot-precision",),
+                        help="Train a new Trot student from 4 to 80 toys with adaptive gates and staged DR")
     parser.add_argument("--teacher", action="append", type=Path, default=[],
                         help="Frozen Waypoint Cat or precision Trot. Repeat with --eval-teacher or --select-teacher.")
     mode = parser.add_mutually_exclusive_group()
@@ -75,19 +116,22 @@ def options(argv=None):
     parser.add_argument("--calibrate-course", action="store_true",
                         help="On first reaching each 24+ level, evaluate this frozen teacher on separate deploy layouts")
     parser.add_argument("--layouts", type=int, default=3, help="Holdout layouts per evaluation")
-    parser.add_argument("--layout-iters", type=int, default=100, help="Training updates per map")
+    parser.add_argument("--layout-iters", type=int, help="Training updates per map")
     parser.add_argument("--num-envs", type=int)
-    parser.add_argument("--until", type=int, default=5000, help="Total student iterations")
-    parser.add_argument("--steps", type=int, default=32)
-    parser.add_argument("--batch-envs", type=int, default=32)
+    parser.add_argument("--until", type=int, help="Total student iterations")
+    parser.add_argument("--steps", type=int, help="Rollout length (32 normally, 128 for the Trot preset)")
+    parser.add_argument("--batch-envs", type=int, help="Replay lanes per chunk (32 normally, 8 at Trot 128)")
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--terrain-weight", type=float, help="Training-only foot height loss (new runs: 0.02)")
+    parser.add_argument("--foothold-weight", type=float,
+                        help="Swing-plan offset supervision (0.01 in the precision preset, otherwise off)")
     parser.add_argument("--risk-weight", type=float, help="Training-only contact BCE (new runs: 0.05)")
-    parser.add_argument("--save-every", type=int, default=100)
-    parser.add_argument("--teacher-only-iters", type=int, default=250)
-    parser.add_argument("--anneal-iters", type=int, default=1250)
+    parser.add_argument("--save-every", type=int)
+    parser.add_argument("--teacher-only-iters", type=int)
+    parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    _schedule(parser, args)
     if args.lr is None:
         args.lr = 1e-5 if args.ppo_from else 1e-4
         args.default_lr = True
@@ -137,9 +181,9 @@ def options(argv=None):
     if not args.resume:
         if args.progressive_timeout is None:
             args.progressive_timeout = args.curriculum
-        if args.finish_lead_m is None:
+        if args.finish_lead_m is None and not args.preset:
             args.finish_lead_m = .15
-        if args.fan_fov_deg is None:
+        if args.fan_fov_deg is None and not args.preset:
             args.fan_fov_deg = 112
     if args.select_teacher and args.progressive_timeout:
         parser.error("--select-teacher requires the standard 18 s timeout")
@@ -218,6 +262,14 @@ def _check_teacher(args, teacher):
         raise ValueError("Selected teacher file changed after evaluation")
     if args.teacher_toys is not None and args.teacher_toys != teacher.toys:
         raise ValueError(f"Expected {args.teacher_toys}-toy teacher, checkpoint reports {teacher.toys}")
+    if args.preset:
+        if teacher.settings["gait"] != args.preset:
+            raise ValueError("The precision Trot preset requires a trot-precision teacher")
+        for key in ("fan_fov_deg", "finish_lead_m", "toy_shapes"):
+            field = getattr(teacher, key)
+            if getattr(args, key) not in (None, field):
+                raise ValueError(f"{key} must match the frozen Trot teacher")
+            setattr(args, key, field)
 
 
 def _training_teacher(args):
@@ -345,7 +397,7 @@ def read_student(path):
         raise ValueError("Unknown student toy shapes")
     if type(ck.get("config", {}).get("adaptive_speed", False)) is not bool:
         raise ValueError("Invalid student adaptive speed metadata")
-    gait = gait_name(speed)
+    gait = gait_name(speed, ck.get("config", {}).get("gait"))
     if (ck.get("format") != FORMAT or ck.get("config", {}).get("gait", gait) != gait
             or ck["frequency"] != gait_settings(gait, teacher_speed=speed)["frequency"]):
         raise ValueError("Expected matching gait and clock in the joint student checkpoint")
@@ -417,6 +469,7 @@ def evaluate(args):
         else:
             model, ck = read_student(path)
             args.teacher_speed = ck["config"].get("teacher_speed", .2)
+            args.student_gait = gait_name(args.teacher_speed, ck["config"].get("gait"))
             args.adaptive_speed = ck["config"].get("adaptive_speed", False)
             trained_shapes = ck["config"].get("toy_shapes", "classic")
             vision_seed_mode = _vision_seed_mode(args, ck["config"])
@@ -445,7 +498,7 @@ def evaluate(args):
                 _close(env)
         results.append(dict(checkpoint=str(path), sha256=sha, iteration=iteration,
                             trained_toy_shapes=trained_shapes,
-                            gait=teacher.settings["gait"] if teacher else gait_name(args.teacher_speed),
+                            gait=teacher.settings["gait"] if teacher else args.student_gait,
                             adaptive_speed=teacher.adaptive_speed if teacher else args.adaptive_speed,
                             teacher_speed=teacher.settings["speed"] if teacher else args.teacher_speed,
                             frequency=teacher.frequency if teacher else ck["frequency"],
@@ -528,10 +581,13 @@ def _aux_config(args, saved):
     for key in DEFAULT_AUX:
         if getattr(args, key) is None:
             setattr(args, key, saved.get(key, 0.))
-    if not (args.terrain_weight or args.risk_weight):
+    if not (args.terrain_weight or args.risk_weight or args.foothold_weight):
         return {}
-    return dict(terrain_weight=args.terrain_weight, risk_weight=args.risk_weight,
-                supervision="foot9_contact_v1")
+    config = dict(terrain_weight=args.terrain_weight, risk_weight=args.risk_weight,
+                  supervision="foot9_contact_v1")
+    if args.foothold_weight:
+        config.update(foothold_weight=args.foothold_weight, supervision="foot9_contact_plan_v2")
+    return config
 
 
 def _training_modules(model, args, teacher, checkpoint=None):
@@ -541,11 +597,11 @@ def _training_modules(model, args, teacher, checkpoint=None):
 
     optimizer = make_optimizer(model, args.lr)
     heads = None
-    if args.terrain_weight or args.risk_weight:
+    if args.terrain_weight or args.risk_weight or args.foothold_weight:
         # Keep rollout randomness identical when adding / removing supervision.
         with torch.random.fork_rng(devices=[]):
             heads = MemoryHeads(model.actor.memory_dim, args.terrain_weight, args.risk_weight,
-                                .25 * teacher.risk_mix).to(args.device)
+                                .25 * teacher.risk_mix, foothold_weight=args.foothold_weight).to(args.device)
         optimizer.add_param_group(dict(params=heads.parameters()))
         if checkpoint is not None:
             heads.load_state_dict(checkpoint.pop("auxiliary"), strict=True)
@@ -559,6 +615,10 @@ def _objectives(args, saved):
     from .distill_ppo import PPOConfig
 
     config = {}
+    if args.resume and saved.get("preset") != args.preset:
+        raise ValueError("Resume with the original --preset setting")
+    if args.preset:
+        config["preset"] = args.preset
     # Keep the same time, route and geometry in a partially collected window.
     for key, legacy in (("progressive_timeout", False), ("finish_lead_m", 0.), ("fan_fov_deg", 60),
                         ("toy_shapes", "classic")):
@@ -619,11 +679,14 @@ def train(args, root):
     auxiliary = _aux_config(args, saved)
     imitation = _imitation_config(args, saved)
     teacher = _training_teacher(args)
+    if args.preset:
+        objective.update(toy_shapes=args.toy_shapes, finish_lead_m=args.finish_lead_m, fan_fov_deg=args.fan_fov_deg)
     if args.toy_shapes is None:
         args.toy_shapes = teacher.toy_shapes
         objective["toy_shapes"] = args.toy_shapes
-    if model is not None and ck["frequency"] != teacher.frequency:
-        raise ValueError("Teacher and student gait timing differ")
+    if model is not None and (ck["frequency"] != teacher.frequency
+                              or ck["config"].get("gait", teacher.settings["gait"]) != teacher.settings["gait"]):
+        raise ValueError("Teacher and student gait or timing differ")
     if parent:
         source = ck["config"]
         if (source.get("teacher_sha256") != teacher.sha256
@@ -678,8 +741,9 @@ def train(args, root):
         model.to(args.device)
         optimizer, heads = _training_modules(model, args, teacher)
         if heads is not None and "auxiliary" in ck and (
-                ck["config"].get("terrain_weight"), ck["config"].get("risk_weight")
-                ) == (args.terrain_weight, args.risk_weight):
+                ck["config"].get("terrain_weight"), ck["config"].get("risk_weight"),
+                ck["config"].get("foothold_weight", 0.)) == (
+                    args.terrain_weight, args.risk_weight, args.foothold_weight):
             heads.load_state_dict(ck["auxiliary"])
         del ck
     if args.teacher_reference and not course:
@@ -719,7 +783,7 @@ def train(args, root):
             env.begin_rollout(iteration)
             beta = probability(args, iteration) if ppo is None else 0.
             if course and ppo is None:
-                beta = max(beta, course.teacher_floor(iteration))
+                beta = max(beta, course.teacher_floor(iteration, args.steps if args.preset else 32))
             model.eval()
             before = env.sim.replays
             t0 = time.perf_counter()
@@ -756,7 +820,7 @@ def train(args, root):
             record = dict(iteration=iteration, seed=seed, toys=toys, teacher_probability=beta,
                           teacher_toys=teacher.toys, **domains,
                           teacher_speed=teacher.settings["speed"], gait=teacher.settings["gait"], gait_hz=teacher.frequency,
-                          adaptive_speed=teacher.adaptive_speed,
+                          adaptive_speed=teacher.adaptive_speed, stance_duty=teacher.settings["duty"],
                           progressive_timeout=args.progressive_timeout, finish_lead_m=args.finish_lead_m,
                           fan_fov_deg=args.fan_fov_deg, toy_shapes=args.toy_shapes,
                           episode_seconds=env.max_episode_length * env.step_dt,
@@ -773,6 +837,7 @@ def train(args, root):
                           profile=args.profile, vision_dr=args.vision_dr, vision_seed_mode=vision_seed_mode,
                           dr_profile="deploy",
                           terrain_weight=args.terrain_weight, risk_weight=args.risk_weight,
+                          foothold_weight=args.foothold_weight,
                           num_envs=args.num_envs, rollout=args.steps, elapsed_s=round(t2 - t0, 5),
                           student_only=scores, teacher_fraction=fraction,
                           physics_graph_replays=env.sim.replays, physics_replays_this_iter=env.sim.replays - before,

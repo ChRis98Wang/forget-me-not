@@ -77,7 +77,8 @@ class JointController(T1Controller):
 
     action_contract = FORMAT
 
-    def __init__(self, policy, *, frequency, device="cpu", max_age_s=.15, timeout_s=.50):
+    def __init__(self, policy, *, frequency, device="cpu", max_age_s=.15, timeout_s=.50, initial_phase=0.):
+        self.initial_phase = initial_phase
         super().__init__(policy, device=device, frequency=frequency, enhanced_tof=True,
                          max_age_s=max_age_s, timeout_s=timeout_s)
         self.policy.validate_limits()
@@ -89,11 +90,16 @@ class JointController(T1Controller):
             raise ValueError(f"Expected a distilled {FORMAT} checkpoint")
         policy = JointStudent(ckpt["profile"])
         policy.load_state_dict(ckpt["student"], strict=True)
+        config = ckpt.get("config", {})
+        if config.get("gait") == "cat-smooth" and config.get("teacher_speed", .2) > .5:
+            timing.setdefault("initial_phase", .25)
         return cls(policy, frequency=ckpt["frequency"], device=device, **timing)
 
     @torch.inference_mode()
-    def reset(self, phase=0.):
-        """Clear all history. Toy rollouts normally start at phase 0 or 0.5."""
+    def reset(self, phase=None):
+        """Clear all history at the stored gait's support phase or an explicit alternate."""
+        if phase is None:
+            phase = self.initial_phase
         if not 0. <= phase < 1.:
             raise ValueError("Expected initial phase in [0,1)")
         self.phase = self.policy.home.new_full((1,), phase)
