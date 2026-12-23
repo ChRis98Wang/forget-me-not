@@ -9,6 +9,36 @@ from . import distill_ppo
 from .packed import integrated_steps, packed_replay
 
 
+PRECONTACT_TICKS = 6  # 120 ms of 50 Hz supervision, local to this rollout
+
+
+@torch.no_grad()
+def _precision_batch(batch, samples):
+    """Prioritize decisions that preceded a student's mistake, never actor inputs."""
+    valid = batch["valid"]
+    for key in ("toy_events", "toy_contact_s", "episode_peak_toy_force_n", "takeover"):
+        if key not in batch or batch[key].shape != valid.shape:
+            raise ValueError(f"Precision distillation requires {key}[T,N]")
+    student = valid & ~batch["takeover"]
+    link = student[:-1] & student[1:] & ~batch["done"][:-1]
+    peak = batch["episode_peak_toy_force_n"]
+    # This counter is cumulative. Only the first threshold crossing per
+    # episode is a new hard hit. Never treat every later tick as another hit.
+    event = (batch["toy_events"] > 0).float()
+    hard = (peak[1:] > 60.) & (peak[:-1] <= 60.) & link
+    event[1:] = torch.where(hard, 2., event[1:])
+    upcoming = torch.zeros_like(event)
+    for _ in range(min(PRECONTACT_TICKS, len(valid) - 1)):
+        ahead = torch.maximum(event[1:], upcoming[1:])
+        upcoming[:-1] = torch.where(link, ahead, 0.)
+    # No bonus on the actual impact, persistent contact or teacher demos.
+    # Overlaps take the highest severity. Normalize once before chunking.
+    severity = torch.where(student & (batch["toy_contact_s"] == 0), upcoming, 0.)
+    weight = (1. + severity) * valid
+    focus = weight * (samples / weight.sum().clamp_min(1.))
+    return dict(batch, precision_focus=focus, precontact=severity > 0., prehard=severity > 1.)
+
+
 def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
                *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1.):
     # Keep privileged tensors outside the actor, including during replay.
@@ -23,6 +53,9 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     raw = model.decode(out["mean"], clamp=False)
     target = torch.where(valid, batch["teacher"], 0.)
     joint = F.smooth_l1_loss(torch.where(valid, raw, 0.), target, beta=.05, reduction="none")
+    focus = batch.get("precision_focus")
+    if focus is not None:
+        joint = joint * focus[..., None]
     if swing_weight != 1.:
         # Normalize per tick so a short swing cannot change the total weight
         # of that tick. Do not change the scale of the side losses.
@@ -33,7 +66,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         joint = joint.mean(-1).sum()
     # Compare adjacent bounded commands. Each pair uses two predictions from
     # this replay, so both ends get gradients, including on demonstration lanes.
-    mean = out["mean"] if delta_weight else out["mean"].detach()
+    mean = out["mean"] if delta_weight or focus is not None else out["mean"].detach()
     command = torch.where(valid, model.decode(mean), 0.)
     with torch.no_grad():
         error = command - target
@@ -65,6 +98,14 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
     odometer = torch.where(valid, odometer, 0.).mean(-1).sum()
     total = joint + odometer
     stats = dict(joint_loss=joint.detach(), odometer_loss=odometer.detach(), joint_mae_rad=mae, mse=mse, **diagnostics)
+    if focus is not None:
+        from .distill_fk import foot_loss
+
+        before = batch["precontact"]
+        feet, metrics = foot_loss(command, target, batch["valid"], batch["swing"], focus, precontact=before)
+        total = total + feet
+        stats.update(fk_loss=feet.detach(), precontact_count=before.sum(), prehard_count=batch["prehard"].sum(),
+                     precontact_error=(error.abs().mean(-1) * before).sum(), **metrics)
     if delta_weight:
         diff = command.diff(dim=0) - target.diff(dim=0)
         diff = torch.where(batch["delta_pair"][..., None], diff, 0.)
@@ -85,7 +126,7 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
 
 
 def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=None, swing_weight=1.,
-                   delta_weight=0., ppo=None):
+                   delta_weight=0., ppo=None, precision_distill=False):
     """Preserve each lane's history. Accumulate one optimizer step per full epoch.
 
     motion[t] describes the displacement *into* observation t in the previous
@@ -99,7 +140,9 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
         raise ValueError("swing_weight must be positive and finite")
     if not math.isfinite(delta_weight) or delta_weight < 0:
         raise ValueError("delta_weight must be non-negative and finite")
-    if "swing" in batch or swing_weight != 1.:
+    if precision_distill and ppo is not None:
+        raise ValueError("Precision distillation is supervised only")
+    if "swing" in batch or swing_weight != 1. or precision_distill:
         if ("swing" not in batch or batch["swing"].dtype != torch.bool
                 or batch["swing"].shape != (*shape, 4)):
             raise ValueError("Expected a boolean swing mask per time, lane and leg")
@@ -127,6 +170,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     samples = int(valid.sum())
     if not samples:
         return dict(valid_samples=0, student_updates=0)
+    if precision_distill:
+        batch = _precision_batch(batch, samples)
     pairs = int(counts[0].sum()) if delta_weight else 0
     autonomous = int(counts[-1].sum()) if ppo is not None else 0
     if autonomous:
@@ -180,6 +225,20 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
 
     norm = result.pop("grad_norm")
     extra = {}
+    if precision_distill:
+        extra["precontact_steps"] = int(result.pop("precontact_count"))
+        extra["prehard_steps"] = int(result.pop("prehard_count"))
+        count = int(result.pop("fk_count"))
+        extra["fk_xy_error_cm"] = result.pop("fk_xy_sum_cm") / count
+        extra["fk_z_error_cm"] = result.pop("fk_z_sum_cm") / count
+        for key, n, metric in (
+            ("fk_swing_xy_sum_cm", result.pop("fk_swing_count"), "fk_swing_xy_error_cm"),
+            ("fk_pre_xy_sum_cm", result.pop("fk_pre_count"), "fk_pre_xy_error_cm"),
+            ("precontact_error", extra["precontact_steps"], "precontact_joint_mae_rad"),
+        ):
+            value = result.pop(key)
+            if n:
+                extra[metric] = value / n
     if delta_weight:
         extra["delta_pairs"] = pairs
     if ppo is not None:

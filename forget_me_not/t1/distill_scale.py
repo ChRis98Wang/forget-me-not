@@ -25,6 +25,8 @@ def _arguments(argv):
     p.add_argument("--max-envs", type=int, default=4096)
     p.add_argument("--no-teacher-graph", action="store_true")
     p.add_argument("--no-fused-tof", action="store_true")
+    p.add_argument("--plateau-assist", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--precision-distill", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--tune-only", action="store_true", help="Prepare a clean fork and print its resume command")
     args = p.parse_args(argv)
     if not (math.isfinite(args.target_gib) and args.target_gib >= 1 and args.probe_iters >= 3
@@ -87,6 +89,10 @@ def _command(args, cfg, output, lanes, until, *, probe):
         opts.append("--no-teacher-graph")
     if args.no_fused_tof:
         opts.append("--no-fused-tof")
+    for key in ("plateau_assist", "precision_distill"):
+        value = getattr(args, key, None)
+        if value is not None:
+            opts.append(("--" if value else "--no-") + key.replace("_", "-"))
     if probe:
         opts.append("--no-tensorboard")
     return opts

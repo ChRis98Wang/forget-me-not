@@ -85,6 +85,25 @@ python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["resume"], "--pl
 
 在 `metrics.jsonl` 查看 `plateau_misses`、`plateau_boost_started`、`plateau_probability` 和实控占比 `teacher_fraction`。在 `student_only` 和 `teacher_only` 中，`arrival_events_only`、`arrival_peak_only`、`arrival_both` 分别统计到达后仅次数超限、仅峰力超限、两者都超限的回合。三项与 `gentle_goals` 之和等于 `goals`。建议同一存档、同档位和同一批布局比较关闭和开启的结果，重点看额外接管退回 0 后的纯学生轻碰率、每回合事件数与平均峰力。
 
+## 精准落足蒸馏
+
+在原来的 `toys-distill` 续训命令后追加 `--precision-distill --plateau-assist`。两个选项独立，默认都关闭。`toys-distill-scale` 在试跑和正式训练中也会传递这两个开关。旧存档可以直接续训。新状态只在 `latest.pt` 中保存，后续恢复自动继承。可分别加 `--no-precision-distill` 或 `--no-plateau-assist` 关闭。重新加载前先让旧训练进程正常保存并退出。
+
+从扩容目录打印带有两项改动的命令，在 FMN 根目录确认并执行打印结果。保留原来的 `--preset`、`--num-envs`、`--steps`、相机资产和冻结教师。若保存轮次已达到命令中的 `--until`，将它改为更大的累计轮次。
+
+```bash
+python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["resume"], "--precision-distill --plateau-assist")' "$RUN/sizing.json"
+```
+
+`--precision-distill` 对蒸馏的动作监督做两处调整。
+
+1. 将学生限幅后与教师的 12 维关节目标分别通过 Toy 的正运动学，计算相同机身坐标系下四足的 XYZ 偏差。按米计算 Smooth L1，转折点为 1 cm。摆动足权重 2，支撑足权重 1，每步按足权重之和归一。将这一项以系数 1 加到原损失上，梯度直接传给学生动作头。保留原来的限幅前关节损失。FK 误差反映指令对应的足端几何差异，实测触地还受惯性、延迟和接触力影响。
+2. 在已经采集的同一段轨迹上，对学生新增碰撞事件前最多 6 个尚未接触的控制步加权，50 Hz 下最多回看 120 ms。普通事件相对权重 2，回合峰力首次超过 60 N 前的权重 3，普通样本权重 1。重叠时取最大值，按整批有效样本归一后作用于关节与 FK 损失。触碰当步、持续接触、教师控制的动作没有额外加权。不会跨越重置、无效样本、控制权切换或采样段边界。相机、里程计、增量、落足计划和风险监督保持原有权重。
+
+训练标签与加权掩码只进入损失计算。上机只运行独立学生，保留原有 ToF、本体、内部时钟、历史动作与航点输入。没有新增部署网络或高程图输入。PPO 和独立评估均不启用该开关。
+
+日志中的 `fk_xy_error_cm`、`fk_z_error_cm`、`fk_swing_xy_error_cm` 汇总所有有效样本。`precontact_steps`、`prehard_steps` 只计学生加权步，后者是前者的子集。无碰撞前样本时不填 `fk_pre_xy_error_cm` 和 `precontact_joint_mae_rad`。在相同布局、速度和随机域下，先比较停止追加接管后的纯学生轻碰达标率，再看峰力、碰撞次数和到达率。加权后不宜直接跨版本比较总损失。
+
 ## 高速 Trot 学生，网格深度与时间同步
 
 新实验 `trot-precision-sync` 和原 `trot-precision` 共用冻结教师、升档规则和采样预算。同步版还改变了相机、记忆读取、航点误差和摩擦锥。两组比较只能判断组合效果。要单独测自身遮挡，可在两个新目录分别带和不带 `--robot-mesh-dir`，固定其余参数。

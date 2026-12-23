@@ -110,6 +110,9 @@ def options(argv=None):
     parser.add_argument("--plateau-assist", action=argparse.BooleanOptionalAction, default=None,
                         help="Temporarily increase whole-episode demonstrations after repeated gentle-gate misses. "
                              "Off by default, inherited on resume. Only autonomous student episodes can promote.")
+    parser.add_argument("--precision-distill", action=argparse.BooleanOptionalAction, default=None,
+                        help="Match command-space feet and emphasize the six decisions before student contact. "
+                             "Off by default, inherited on resume. Training only.")
     parser.add_argument("--swing-weight", type=float,
                         help="Relative swing/stance joint imitation weight, normalized per step (new runs: 2)")
     parser.add_argument("--out", type=Path)
@@ -171,6 +174,8 @@ def options(argv=None):
             parser.error("--select-teacher requires multiple --teacher files, >=2 layouts and no --toys")
         args.eval_teacher = True
     args.eval = args.eval_teacher or args.eval_student is not None
+    if args.precision_distill and (args.eval or args.ppo_from):
+        parser.error("--precision-distill is for supervised distillation only")
     if args.profile_every < 0:
         parser.error("--profile-every must be nonnegative")
     if args.eval and (args.fast_distill or args.teacher_graph or args.fused_tof or args.profile_every):
@@ -789,6 +794,10 @@ def train(args, root):
     args.contact_cone = _student_cone(sync_read)
     saved = ck.get("config", {}) if args.resume else {}
     objective, ppo = _objectives(args, saved)
+    if args.precision_distill is None:
+        args.precision_distill = bool(args.resume and ck.get("precision_distill", False))
+    if args.precision_distill and ppo is not None:
+        raise ValueError("--precision-distill cannot resume a PPO run")
     if model is not None:
         args.profile = ck["profile"]
         model.critic.requires_grad_(ppo is not None)
@@ -907,7 +916,7 @@ def train(args, root):
                                 demo_fraction=args.demo_fraction, vision_seed_mode=vision_seed_mode,
                                 heavy_probability=heavy if args.progressive_dr else None, ppo=ppo,
                                 fast_distill=args.fast_distill, teacher_graph=args.teacher_graph,
-                                fused_tof=args.fused_tof)
+                                fused_tof=args.fused_tof, precision_distill=args.precision_distill)
 
             env.begin_rollout(iteration)
             beta = probability(args, iteration) if ppo is None else 0.
@@ -935,7 +944,8 @@ def train(args, root):
             model.train()
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
                                      heads=heads, swing_weight=args.swing_weight,
-                                     delta_weight=args.delta_weight, ppo=ppo)
+                                     delta_weight=args.delta_weight, ppo=ppo,
+                                     precision_distill=args.precision_distill)
             del batch, initial
             if not metrics["student_updates"]:
                 raise RuntimeError("PPO replay KL exceeded before update" if metrics.get("ppo_kl_stop")
@@ -982,6 +992,7 @@ def train(args, root):
                           task=TASK, curriculum="progressive" if course else "fixed", **window,
                           student_phase="ppo" if ppo is not None else "distill",
                           delta_weight=args.delta_weight, adaptive_course=args.adaptive_course,
+                          precision_distill=args.precision_distill,
                           progressive_dr=args.progressive_dr, dr_physics_full_target=full,
                           dr_vision_heavy_target=heavy if args.vision_dr == "v25" else 0.,
                           teacher_iteration=teacher.iteration, teacher_only_iters=args.teacher_only_iters,
@@ -1028,6 +1039,8 @@ def train(args, root):
                     resume["course"] = asdict(course)
                 if assist is not None:
                     resume["plateau_assist"] = asdict(assist)
+                if args.precision_distill:
+                    resume["precision_distill"] = True
                 save(args.out / "latest.pt", resume)
                 save(args.out / "student.pt", payload)
                 through = iteration

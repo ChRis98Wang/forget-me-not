@@ -118,8 +118,10 @@ class Stream:
     """Keep memories and control authority across truncations, never across episodes."""
 
     def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout",
-                 heavy_probability=None, ppo=None, fast_distill=False, teacher_graph=False, fused_tof=False):
+                 heavy_probability=None, ppo=None, fast_distill=False, teacher_graph=False, fused_tof=False,
+                 precision_distill=False):
         self.env, self.teacher, self.model = env, teacher, model
+        self.precision_distill = precision_distill
         self.fast = fast_distill
         self.clock = None
         self.teacher_graph = StaticGraph() if teacher_graph else None
@@ -258,6 +260,11 @@ class Stream:
             # attach them to the student observation used to choose an action.
             if "step_dx_m" in legs.info:
                 row["step_dx_m"] = legs.info["step_dx_m"]
+            if self.precision_distill:
+                # ToyEpisodes snapshots the executed transition before autoreset.
+                # Only replay's offline loss sees these three labels.
+                for name in ("toy_events", "toy_contact_s", "episode_peak_toy_force_n"):
+                    row[name] = legs.info[name]
             for name in ("terrain_target", "contact_target", "teacher_risk", "foothold_delta", "foothold_valid"):
                 if name in legs.info:
                     row[name] = legs.info[name]
