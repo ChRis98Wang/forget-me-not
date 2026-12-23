@@ -12,8 +12,13 @@ from .distill_speed import SampleClock, StaticGraph
 from .train import _local_step, _sample_action
 
 
+def _gentle_checks(info, goals):
+    return goals & (info["episode_toy_events"] <= 2), goals & (info["episode_peak_toy_force_n"] <= 60.)
+
+
 def _gentle(info, goals):
-    return goals & (info["episode_toy_events"] <= 2) & (info["episode_peak_toy_force_n"] <= 60.)
+    events_ok, peak_ok = _gentle_checks(info, goals)
+    return events_ok & peak_ok
 
 
 def traversal_reward(info):
@@ -25,14 +30,23 @@ def traversal_reward(info):
             - .5 * info["toy_contact_s"])
 
 
+_TOTALS_WIDTH = 12
+
+
 def episode_totals(info, mask):
     goals = info["goal"] & mask
     events = info["episode_toy_events"]
     peak = info["episode_peak_toy_force_n"]
-    counts = [mask, goals, goals & (events == 0), _gentle(info, goals),
-              mask & info["fall"], mask & info["outside"], mask & info["timeout"],
-              mask & info["numeric_reset"], mask * events, mask * peak]
-    return torch.stack([x.sum() for x in counts])
+    events_ok, peak_ok = _gentle_checks(info, goals)
+    # Reduce all flags together, including the two marginal pass counts.
+    # Their intersection is the original gentle count. Keep the first ten
+    # totals in the same order for evaluators and old recorded rollouts.
+    flags = torch.stack((mask, goals, goals & (events == 0), events_ok & peak_ok,
+                         mask & info["fall"], mask & info["outside"], mask & info["timeout"],
+                         mask & info["numeric_reset"], events_ok, peak_ok))
+    counts = flags.flatten(1).sum(1)
+    sums = torch.stack(((mask * events).sum(), (mask * peak).sum()))
+    return torch.cat((counts[:8], sums, counts[8:]))
 
 
 _TERMINAL_FIELDS = ("goal", "fall", "outside", "timeout", "numeric_reset",
@@ -41,7 +55,7 @@ _TERMINAL_FIELDS = ("goal", "fall", "outside", "timeout", "numeric_reset",
 
 def _terminal_totals(rows, like):
     if not rows:
-        return torch.zeros(2, 10, device=like.device), torch.zeros(4, device=like.device)
+        return torch.zeros(2, _TOTALS_WIDTH, device=like.device), torch.zeros(4, device=like.device)
     done, demos, full, records = zip(*rows)
     done, demos = torch.stack(done), torch.stack(demos)
     info = {key: torch.stack([r[key] for r in records]) for key in _TERMINAL_FIELDS}
@@ -54,12 +68,19 @@ def _terminal_totals(rows, like):
 
 
 def report(totals):
-    n, goals, clean, gentle, falls, outside, timeout, faults, events, peak = totals.tolist()
+    n, goals, clean, gentle, falls, outside, timeout, faults, events, peak, *checks = totals.tolist()
+    # Old ten-field totals cannot distinguish the three failure modes.
+    failures = {}
+    if checks:
+        events_ok, peak_ok = checks
+        failures = dict(arrival_events_only=int(peak_ok - gentle),
+                        arrival_peak_only=int(events_ok - gentle),
+                        arrival_both=int(goals - events_ok - peak_ok + gentle))
     return dict(episodes=int(n), goals=int(goals), clean_goals=int(clean), gentle_goals=int(gentle),
                 falls=int(falls), outside=int(outside), timeouts=int(timeout), faults=int(faults),
                 goal_rate=goals / n if n else None, clean_goal_rate=clean / n if n else None,
                 gentle_goal_rate=gentle / n if n else None, events_per_episode=events / n if n else None,
-                mean_peak_n=peak / n if n else None)
+                mean_peak_n=peak / n if n else None, **failures)
 
 
 def _physical_dr(legs):

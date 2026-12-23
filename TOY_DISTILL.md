@@ -69,6 +69,22 @@ RUN="$PWD/runs/fmn-trot-precision-gpu4-1798006129"
 
 在 `metrics.jsonl` 查看分段时间 `sample_camera_s`、`sample_student_s`、`sample_teacher_s`、`sample_env_s`、`sample_other_s` 和 `update_s`。采样分段含该时间段内的等待，环境段含物理仿真、重置和辅助监督。整卡用量见 `device_sample_used_mib` 和 `device_update_used_mib`，Torch 单轮分配与保留峰值见 `torch_peak_mib` 和 `torch_reserved_peak_mib`。教师与监督回放次数见 `teacher_graph_replays_this_iter` 和 `label_graph_replays_this_iter`。
 
+## 轻碰达标率停滞时临时增加教师示范
+
+默认关闭。在原来的 `./t1.sh lab toys-distill` 续训命令末尾加 `--plateau-assist`，保留 `--resume` 指向原目录的 `latest.pt` 和原训练参数。先确认原进程已保存并退出。使用扩容脚本生成的目录时，可用以下命令打印待执行的续训命令，把 `RUN` 指向扩容后的目录。确认 `--until` 高于最新保存轮次。
+
+```bash
+python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["resume"], "--plateau-assist")' "$RUN/sizing.json"
+```
+
+启用后会在 `latest.pt` 保留进度，后续续训自动沿用。加 `--no-plateau-assist` 关闭。旧存档未结算的半窗仍可正常升档，但不用于判断是否需要补示范。固定难度、评估和 PPO 不启用此选项。
+
+判断依据是连续 3 个完整结算窗。每窗都要求学生到达达标、轻碰未达标，且同窗至少有 64 个教师回合。教师需同时通过两项门槛，轻碰达标率还须高出学生至少 10 个百分点。故障窗、原接管期和冷却期内的窗口均不累计。
+
+触发后保留原固定示范环境。其余环境在新回合开始时以 25% 概率由教师执行整回合，前 800 个控制步保持，再用 800 步线性退回 0，之后冷却 3200 步。概率按每轮开始时的计数更新。学生通过一窗或出现数值故障时停止追加接管，已开始的回合不换控制器。只统计学生自主回合升档，随机域、学生输入和部署权重格式保持原样。
+
+在 `metrics.jsonl` 查看 `plateau_misses`、`plateau_boost_started`、`plateau_probability` 和实控占比 `teacher_fraction`。在 `student_only` 和 `teacher_only` 中，`arrival_events_only`、`arrival_peak_only`、`arrival_both` 分别统计到达后仅次数超限、仅峰力超限、两者都超限的回合。三项与 `gentle_goals` 之和等于 `goals`。建议同一存档、同档位和同一批布局比较关闭和开启的结果，重点看额外接管退回 0 后的纯学生轻碰率、每回合事件数与平均峰力。
+
 ## 高速 Trot 学生，网格深度与时间同步
 
 新实验 `trot-precision-sync` 和原 `trot-precision` 共用冻结教师、升档规则和采样预算。同步版还改变了相机、记忆读取、航点误差和摩擦锥。两组比较只能判断组合效果。要单独测自身遮挡，可在两个新目录分别带和不带 `--robot-mesh-dir`，固定其余参数。

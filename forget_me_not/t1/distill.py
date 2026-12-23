@@ -107,6 +107,9 @@ def options(argv=None):
                         help="Require this training toy count in the frozen teacher. Does not set scene difficulty.")
     parser.add_argument("--demo-fraction", type=float,
                         help="Fraction of lanes reserved for whole teacher episodes per map (new runs: 0.125)")
+    parser.add_argument("--plateau-assist", action=argparse.BooleanOptionalAction, default=None,
+                        help="Temporarily increase whole-episode demonstrations after repeated gentle-gate misses. "
+                             "Off by default, inherited on resume. Only autonomous student episodes can promote.")
     parser.add_argument("--swing-weight", type=float,
                         help="Relative swing/stance joint imitation weight, normalized per step (new runs: 2)")
     parser.add_argument("--out", type=Path)
@@ -218,6 +221,8 @@ def options(argv=None):
         elif value is None and not args.resume:
             setattr(args, key, default)
     args.curriculum = args.toys is None and not args.eval
+    if args.plateau_assist and (not args.curriculum or args.ppo_from):
+        parser.error("--plateau-assist requires distillation with a student curriculum")
     if not args.resume:
         if args.progressive_timeout is None:
             args.progressive_timeout = args.curriculum
@@ -666,7 +671,8 @@ def _imitation_config(args, saved):
         if getattr(args, name) is None:
             setattr(args, name, saved.get(name, baseline) if args.resume else new)
     if args.smoke:
-        args.demo_fraction = 0.  # exercise autonomous control on the second smoke map
+        # The assisted smoke case needs one demonstration lane alongside the students.
+        args.demo_fraction = 1 / args.num_envs if args.plateau_assist else 0.
     return {k: getattr(args, k) for k, old in (("demo_fraction", 0.), ("swing_weight", 1.))
             if getattr(args, k) != old}
 
@@ -767,6 +773,7 @@ def _objectives(args, saved):
 
 def train(args, root):
     import torch
+    from . import distill_assist
     from .distill_env import scene
     from .distill_course import STREAK, WINDOW, domain_mix, episode_seconds
     from .distill_loss import update_student
@@ -804,6 +811,7 @@ def train(args, root):
             raise ValueError("Student transfer requires the same frozen teacher and robot")
         objective["initial_student"] = dict(sha256=ck["sha256"], iteration=ck["iteration"])
     course = _course(args, teacher.toys, ck)
+    assist = distill_assist.configure(args, course, ck, ppo)
     config = {k: getattr(args, k) for k in ("profile", "num_envs", "steps", "seed", "toys", "layout_iters",
                                             "lr", "teacher_only_iters", "anneal_iters", "vision_dr")}
     config.update(auxiliary, **imitation, **objective, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
@@ -905,6 +913,9 @@ def train(args, root):
             beta = probability(args, iteration) if ppo is None else 0.
             if course and ppo is None:
                 beta = max(beta, course.teacher_floor(iteration, args.steps if args.preset else 32))
+            base_beta = beta
+            if assist is not None:
+                beta = max(base_beta, assist.probability)
             model.eval()
             before = env.sim.replays
             prior_graphs = stream.graph_replays() if args.teacher_graph else {}
@@ -948,6 +959,9 @@ def train(args, root):
             demos = scores.pop("teacher_only")
             domains = scores.pop("domain")
             window = course.advance(scores, iteration, args.layout_iters) if course else {}
+            if assist is not None:
+                window.update(plateau_assist=True, base_teacher_probability=base_beta,
+                              **assist.advance(window, demos, args.steps, base_beta))
             if course:
                 window.update(course_window=WINDOW, course_required_streak=STREAK, course_max_toys=course.levels[-1])
                 if calibrate or toys in course.references:
@@ -1012,6 +1026,8 @@ def train(args, root):
                     resume["auxiliary"] = heads.state_dict()
                 if course:
                     resume["course"] = asdict(course)
+                if assist is not None:
+                    resume["plateau_assist"] = asdict(assist)
                 save(args.out / "latest.pt", resume)
                 save(args.out / "student.pt", payload)
                 through = iteration
