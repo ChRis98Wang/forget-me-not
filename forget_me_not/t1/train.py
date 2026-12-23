@@ -219,17 +219,27 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
     stream.kv_mib = 0.
     if model.fmn_toys and kv_budget is not None:
         from .rollout_kv import RolloutKV
-        needed = sum(RolloutKV.nbytes(bank, len(initial), initial.dtype) for bank in (model.actor, model.critic))
-        # Budget room for the remaining rollout, temporaries and reset bursts.
-        if kv_budget.can_fit(needed + 2 * 2**30):
+        # Reserve room for the remaining rollout, temporaries and reset bursts.
+        # Keep one bank when two would exceed the allocator budget. Only the
+        # critic uses privileged inputs, so its cache cannot affect policy KL.
+        actor_bytes, critic_bytes = (RolloutKV.nbytes(bank, len(initial), initial.dtype)
+                                     for bank in (model.actor, model.critic))
+        reserve = 2 * 2**30
+        if kv_budget.can_fit(critic_bytes + reserve):
             try:
-                actor_kv = RolloutKV(model.actor, stream.state)
                 critic_kv = RolloutKV(model.critic, stream.critic_state)
-                stream.kv_mib = needed / 2**20
+                stream.kv_mib = critic_bytes / 2**20
+                # Check again after the critic's real allocation, including
+                # any differences between the estimated and allocated sizes.
+                if kv_budget.can_fit(actor_bytes + reserve):
+                    actor_kv = RolloutKV(model.actor, stream.state)
+                    stream.kv_mib += actor_bytes / 2**20
             except torch.cuda.OutOfMemoryError:
-                # No state was advanced during projection. Continue uncached.
+                # Nothing advanced. Drop both caches if even the temporary
+                # space required to initialize a projection wasn't available.
                 actor_kv = critic_kv = None
-            if actor_kv is None:
+                stream.kv_mib = 0.
+            if critic_kv is None:
                 torch.cuda.empty_cache()
     if stream.engine != "mujoco":
         stream.envs.faults = 0
@@ -308,6 +318,7 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
                 stream.critic_state.index_fill_(0, reset_ids, 0.)
                 if actor_kv is not None:
                     actor_kv.reset(reset_ids)
+                if critic_kv is not None:
                     critic_kv.reset(reset_ids)
         if compact:
             data[-1].pop("depth")
@@ -349,8 +360,12 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
     for tick, ids, values in time_limits:
         bootstrap[tick, ids] = values
     batch["bootstrap"] = bootstrap
-    gae = advantages(batch["reward"], batch["value"], bootstrap, batch["done"],
-                     lam=.7 if model.fmn_toys else .95)
+    estimate = advantages
+    if stream.engine == "isaaclab" and model.fmn_toys and initial.is_cuda:
+        from .lab_gae import lab_advantages
+        estimate = lab_advantages
+    gae = estimate(batch["reward"], batch["value"], bootstrap, batch["done"],
+                   lam=.7 if model.fmn_toys else .95)
     batch["returns"] = gae + batch["value"]
     batch["adv"] = (gae - gae.mean()) / gae.std(unbiased=False).clamp_min(1e-6)
     return initial, batch
@@ -558,6 +573,23 @@ def _backward_minibatch(model, initial, replay_data, start, size, width, order, 
     return tuple(metrics), sums
 
 
+@torch.no_grad()
+def _clip_if_accepted(groups, kl, target_kl, max_norm):
+    """One host check for KL and all group norms. Do not mutate rejected gradients."""
+    norms = []
+    for group in groups:
+        grads = [p.grad for p in group["params"] if p.grad is not None]
+        norms.append(torch.nn.utils.get_total_norm(grads) if grads else kl.new_zeros(()))
+    actual_kl, *values = torch.stack([kl, *norms]).cpu().tolist()
+    if target_kl and not actual_kl <= target_kl:
+        return False
+    if not all(math.isfinite(v) for v in values):
+        raise RuntimeError("Non-finite PPO gradient norm before optimizer step")
+    for group, norm in zip(groups, norms):
+        torch.nn.utils.clip_grads_with_norm_(group["params"], max_norm, norm)
+    return True
+
+
 def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=False, minibatches=1,
            target_kl=0., auto_batch_envs=False):
     """One optimizer step per minibatch. Microbatches keep complete trajectories."""
@@ -605,13 +637,19 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
             kl = sums[keys.index("approx_kl")]
             if applied == 0:
                 first_kl = kl
-            if target_kl and not kl.item() <= target_kl:
+            # Preserve independent gradient clips for actor, critic and odometer.
+            if model.fmn_toys and kl.is_cuda and hasattr(torch.nn.utils, "clip_grads_with_norm_"):
+                accepted = _clip_if_accepted(optimizer.param_groups, kl, target_kl, 3.)
+            else:
+                accepted = not target_kl or kl.item() <= target_kl
+                if accepted:
+                    for group in optimizer.param_groups:
+                        torch.nn.utils.clip_grad_norm_(group["params"], 3. if model.fmn_toys else 1.,
+                                                      error_if_nonfinite=True)
+            if not accepted:
                 optimizer.zero_grad(set_to_none=True)
                 stopped = True
                 break
-            # Clip optimizer groups separately, keeping the supervised GRU independent.
-            for group in optimizer.param_groups:
-                torch.nn.utils.clip_grad_norm_(group["params"], 3. if model.fmn_toys else 1., error_if_nonfinite=True)
             optimizer.step()
             applied += 1
         if stopped:

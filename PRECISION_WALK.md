@@ -4,6 +4,14 @@
 
 ![L4 玩具场和组合几何](docs/t1_precision.svg)
 
+## V2 改动
+
+新入口 `./t1.sh lab precision-walk-v2` 使用独立目录，固定 `omni_footprint_v2`，显存预算可调低至 1 GiB 以上。原入口 `./t1.sh lab precision-walk` 保留，旧版 `omni_footprint_v1` 续训沿用原奖励和课程。要保留旧权重并切换到 V2，用 `--init-from runs/t1_lab31_precision-walk/latest.pt --out runs/omni_v2` 新建实验。要用当前代码做 V1 对照，用原入口、独立空目录和 `--no-walk-reward-v2`。
+
+- **抑制停滞和反复前后挪动。** 平移指令从 0.04 增至 0.12 m/s 时逐渐启用进度约束。每拍新进度少于期望位移的 30% 时，平移跟踪奖励随之降低。保留接近目标的带符号速度项，给转向时的低速过渡留出空间。
+- **区分越过和踩到。** 仅对计划摆动、无支撑接触且未碰玩具的脚，按脚底相对各个玩具部件的垂直余量调整当前近障扣分。处在玩具正上方时，垂直间隙为 0、6、12 mm 对应最高扣分 0.28、0.14、0。落地水平间隙、120 ms 预判、500 Hz 实际碰撞和无碰通过判据不变。
+- **保留训练强度。** 采样时仅搬移 40 个近期槽位和被替换的长期槽位，长期记忆仍保留 160 槽。净空监督在新帧按地形单元筛选。Lab CUDA 上每条轨迹的 GAE 递推合并到一次 Warp 调用，PPO 将 KL 和三组梯度范数一起回传检查，仍然逐组裁剪。
+
 ## 本地训练
 
 在 Linux x86_64 项目根目录使用专用环境。若已有同版本环境，设置 `T1_LAB31_VENV` 为其绝对目录。检查分配的物理卡及剩余显存，单张 4090 通常只暴露 0。已有训练保持运行。
@@ -13,18 +21,46 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0
 ./t1.sh lab doctor
 # 仅首次安装，已有同版本环境可跳过
 ./t1.sh lab install
-./t1.sh lab smoke precision-walk
-./t1.sh lab precision-walk --fresh --iterations 40 --timing-every 5
-./t1.sh lab precision-walk --until 50000 --timing-every 20
+./t1.sh lab smoke precision-walk-v2
+./t1.sh lab precision-walk-v2 --fresh --iterations 40 --timing-every 5
+./t1.sh lab precision-walk-v2 --until 50000 --timing-every 20
 ```
 
 若预检提示 experimental-580，按 [Lab 安装说明](LAB31.md) 核对驱动并用 `./t1.sh lab install --experimental-580` 做兼容性测试。没有实测过的驱动组合要先通过 probe 和 smoke。
 
-- 从零起训会在空目录 `runs/t1_lab31_precision-walk` 写入检查点。首次 40 轮也是正式数据。最后一条命令自动从同目录 latest.pt 累计到 50,000 轮。已有存档时跳过 --fresh。
+- 从零起训会在空目录 `runs/t1_lab31_precision-walk-v2` 写入检查点。首次 40 轮也是正式数据。最后一条命令自动从同目录 latest.pt 累计到 50,000 轮。已有存档时跳过 --fresh。
 - 默认为 paper、512 环境 × 64 步、4 epochs × 2 minibatches、学习率 3e-5，Actor 起始 3e-6，目标 KL 0.015。保留 20 GiB 软预算、自动微批、KV 缓存与 KL 保护。预算包含其他进程估算占用，不能保证整卡峰值。
 - 默认每轮 32,768 样本。要同原 65,536 样本口径比较，在独立空目录设置 `--num-envs 1024 --steps 64 --out runs/omni_1024`。记录热身后 wall_iteration_s、samples_per_s、ppo_steps、kl_stop、device_used_mib 和 numeric_reset。2 秒一轮尚无 4090 实测。早停只做了一次更新的耗时应单列。
 - 可以用 `--init-from /path/to/fmn_v3.pt --out runs/omni_transfer` 迁移相同规模的往返 FMN 权重，去掉 --fresh。新增净空头随机初始化，课程和优化器从头开始。往返旧存档不能用 --resume 切任务。
 - 如需下降显存，在另一个空目录用 `--num-envs 256 --cuda-budget-gib 16`。先确认所在 GPU 未被其他任务占用。
+
+## 20 GiB 显存与吞吐验收
+
+`--cuda-budget-gib 20` 将整卡预算设为 20,480 MiB。设备容量较小时，预算自动取较小值。采样和 PPO 前，先扣除非 Torch 占用，再扣除 1 GiB 余量，最后对 Torch 原生分配器设限。换阶段时若整卡已超预算，会尝试回收空闲缓存。复查仍超限则停止进入下一阶段，尝试保存上一轮已完成的更新。Newton、Warp 或其他进程的瞬时增长仍可能超出预算。
+
+| 检查项 | 读法 |
+|---|---|
+| `device_sample_max_mib` | 采样前、PPO 前、更新后整卡用量的最大值。不能覆盖采样间隔内的所有峰值。 |
+| `device_peak_estimate_mib` | 各阶段 Torch 保留内存峰值加同期边界非 Torch 最大占用，再与整卡采样最大值取大值。两者未必同一时刻到峰。 |
+| `budget_exceeded` / `budget_risk` | 分别标记整卡采样超限和估算超限。窗口里显示各自的轮数。 |
+| `rollout_kv_mib` | 512 环境时两套缓存合计约 2,418 MiB。余量不足时可只保留 Critic 的约 1,209 MiB，或两套都关闭。 |
+| `budget_downshift` / `batch_retries` | 分别表示预计放不下时主动调小微批，以及实际分配失败后的重试次数。微批只拆环境，保留完整 64 步反传。 |
+
+默认配置用看板「20 GiB · 32,768 步 × 8 次更新」核对。仅统计每次启动首轮和微批选档之后的稳定轮。合格轮须完成 8 次更新、没有 KL 早停、没有数值或 EPA 重置，整卡采样和估算均在预算内。有效吞吐等于合格轮样本总数除以所有可核验稳定轮的总耗时，包含存档用时和未合格轮的时间。观察至少 20 个稳定轮，比较同等级下的无碰通过率、视场外通过率、每百次前脚不安全落地和每 10 m 后轮碰撞。小规模 smoke 只验证运行链路。
+
+### 本地单线程 CPU 对照
+
+以下为开发机上单个模块的耗时中位数，基线为 `5af9e42`。各行的环境数和工作量不同，不能相加或外推为 GPU 上的整轮加速比。正式训练仍需验证峰值、吞吐和成功率。
+
+| 模块和输入 | 原版 ms | V2 ms |
+|---|---:|---:|
+| Actor 采样，128 环境中 32 个新帧 | 55.18 | 27.73 |
+| Critic 采样，同上 | 50.75 | 20.13 |
+| L4 净空标签，512 环境中 102 个新帧 | 11.22 | 1.56 |
+| L9 净空标签，同上 | 15.04 | 2.03 |
+| GAE，64 步 × 512 环境 | 0.350 | 0.096 |
+
+Actor 和 Critic 使用 paper 模型与满记忆，预热两次后各取十次，交替运行两个版本。32 帧和 128 帧对照中，离散槽位选择一致，动作最大绝对误差小于 5×10⁻⁹。净空使用同一地图和位姿，预热后各取九次，输出一致。GAE 用 Warp CPU 后端直接校验 GPU 路径使用的内核，结果与 Torch 递推一致。
 
 ## 航点、步态和感知
 
@@ -58,7 +94,7 @@ V25 固定 112° × 82°，10 Hz，288 × 190 光轴 Z 米制深度，0.25–6 m
 
 ```bash
 ./t1.sh lab preview-precision --level 4 --seed 42 --out precision.svg
-./t1.sh lab eval-precision runs/t1_lab31_precision-walk/latest.pt \
+./t1.sh lab eval-precision runs/t1_lab31_precision-walk-v2/latest.pt \
   --seeds 16 --directions 0 45 90 135 180 -135 -90 -45 --distance 1.5 --dr-preset deploy
 T1_PYTHON="${T1_LAB31_VENV:-$PWD/.venv-t1-lab31}/bin/python" ./t1.sh monitor --logdir runs --port 16007
 ```

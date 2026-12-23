@@ -23,7 +23,10 @@ TOY_MEANS = ("toy_near_cost", "toy_lookahead_cost", "toy_contact_cost", "toy_cle
              "toy_map_loss", "toy_map_precision", "toy_map_recall", "toy_map_positive_rate",
              "toy_occ_front_precision", "toy_occ_front_recall", "toy_occ_near_precision",
              "toy_occ_near_recall", "toy_occ_loss")
-REPLAY_METRICS = ("ppo_microbatches", "batch_envs_used", "batch_retries", "replay_fallbacks",
+BUDGET_MAXIMA = ("device_peak_estimate_mib", "device_sample_max_mib", "torch_reserved_peak_mib")
+BUDGET_COUNTS = ("budget_exceeded", "budget_risk", "budget_downshift")
+REPLAY_METRICS = (*BUDGET_MAXIMA, *BUDGET_COUNTS, "effective_budget_mib",
+                  "ppo_microbatches", "batch_envs_used", "batch_retries", "replay_fallbacks",
                   "ppo_steps", "ppo_planned_steps", "kl_stop", "first_minibatch_kl", "last_minibatch_kl",
                   "actor_lr", "ppo_updates_per_s", "cuda_budget_mib", "peak_cuda_mib", "device_used_mib",
                   "rollout_kv_mib", "rollout_samples", "iteration_s", "wall_iteration_s")
@@ -34,7 +37,8 @@ COURSE = ("level", "promotion_threshold", "promotion_streak", "last_window_rate"
           "toy_count", "window_size")
 LATEST = ("total_samples", "peak_cuda_mib", "device_used_mib", "vision_ramp")
 SETUP_CHOICES = {"engine": ("mujoco", "mjx-warp", "isaaclab"), "lab_tof": ("v25", "enhanced"),
-                 "profile": ("paper", "small"), "toy_objective": ("footprint_v1", "footprint_v2", "footprint_v3"),
+                 "profile": ("paper", "small"), "toy_objective": ("footprint_v1", "footprint_v2", "footprint_v3",
+                                                                      "omni_footprint_v1", "omni_footprint_v2"),
                  "dr_preset": ("off", "deploy", "wbc"), "vision_dr": ("off", "deploy", "strong", "v25")}
 
 
@@ -117,6 +121,20 @@ def _toy_trips(rows):
 def _precision_metrics(rows):
     """Pool contact exposures, including rollouts with no finished segment."""
     result = {}
+    # Score only the default 512 x 64 workload with the full 20 GiB budget.
+    # Charge failed rounds and KL rejections to wall time without crediting
+    # them as completed 8-step PPO updates. Never compare them to 65k runs.
+    measured = [r for r in rows if r.get("stable_batch") == 1 and r.get("walk_standard_load") == 1
+                and r.get("rollout_samples") == 32768
+                and r.get("ppo_planned_steps") == 8 and r.get("effective_budget_mib") == 20480
+                and r.get("cuda_budget_mib") == 20480 and r.get("wall_iteration_s", 0) > 0
+                and all(number(r.get(k)) for k in ("ppo_steps", "kl_stop", "budget_risk", "budget_exceeded",
+                                                   "numeric_reset", "epa_reset"))]
+    if measured:
+        complete = sum(r["ppo_steps"] == 8 and not any(r[k] for k in (
+            "kl_stop", "budget_risk", "budget_exceeded", "numeric_reset", "epa_reset")) for r in measured)
+        result.update(walk_measured_rows=len(measured), walk_full_rows=complete,
+                      walk_full_samples_per_s=32768 * complete / sum(r["wall_iteration_s"] for r in measured))
     for hits, exposure, scale, metric in (
         ("front_unsafe", "front_landings", 100, "front_unsafe_per_100"),
         ("rear_hits", "distance_m", 10, "rear_hits_per_10m"),
@@ -199,14 +217,14 @@ def _ppo_health(rows, config, first_step):
         value = _weighted_mean(rows, key, "fast_cmd_steps")
         if value is not None:
             stats[key] = value
-    for key in ("batch_retries", "replay_fallbacks", "fast_cmd_steps"):
+    for key in ("batch_retries", "replay_fallbacks", "fast_cmd_steps", *BUDGET_COUNTS):
         counts = [r[key] for r in rows if r.get(key) is not None]
         if counts:
             stats[key] = int(sum(counts))
-    for key in ("batch_envs_used", "cuda_budget_mib", "rollout_samples", "rollout_kv_mib"):
+    for key in ("batch_envs_used", "cuda_budget_mib", "rollout_samples", "rollout_kv_mib", "effective_budget_mib"):
         if rows and rows[-1].get(key) is not None:
             stats[key] = rows[-1][key]
-    for key in ("peak_cuda_mib", "device_used_mib"):
+    for key in ("peak_cuda_mib", "device_used_mib", *BUDGET_MAXIMA):
         recorded = [r[key] for r in rows if r.get(key) is not None]
         if recorded:
             stats[key] = max(recorded)

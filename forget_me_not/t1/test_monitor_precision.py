@@ -51,6 +51,27 @@ class PrecisionMonitorTests(unittest.TestCase):
         self.assertNotIn("speed_cap_mps", partial["cutoff"])
         self.assertNotIn("front_unsafe_per_100", partial["cutoff"])
 
+    def test_wall_rate_charges_early_stops_and_budget_pressure(self):
+        cfg = dict(self.config, toy_objective="omni_footprint_v2")
+        good = dict(stable_batch=1, walk_standard_load=1, rollout_samples=32768, ppo_planned_steps=8,
+                    ppo_steps=8, kl_stop=0, numeric_reset=0, epa_reset=0, wall_iteration_s=2.,
+                    cuda_budget_mib=20480, effective_budget_mib=20480, device_sample_max_mib=17920,
+                    device_peak_estimate_mib=18432, budget_risk=0, budget_exceeded=0, budget_downshift=0)
+        rows = {1: dict(good, stable_batch=0), 2: good, 3: dict(good, ppo_steps=1, kl_stop=1, wall_iteration_s=1.),
+                4: dict(good, budget_risk=1, device_peak_estimate_mib=21150, budget_downshift=1),
+                5: dict(good, numeric_reset=1), 6: dict(good, effective_budget_mib=16384),
+                7: dict(good, walk_standard_load=0), 8: dict(good, wall_iteration_s=1.)}
+        view = summarize(rows, cfg)
+        w = view["windows"]["20"]
+        self.assertEqual((w["walk_measured_rows"], w["walk_full_rows"]), (5, 2))
+        self.assertEqual(w["walk_full_samples_per_s"], 2*32768/8)
+        self.assertEqual((w["budget_risk"], w["budget_downshift"], w["budget_exceeded"]), (1, 1, 0))
+        self.assertEqual((w["device_sample_max_mib"], w["device_peak_estimate_mib"]), (17920, 21150))
+        self.assertEqual(view["cutoff"]["walk_full_samples_per_s"], 32768)
+        self.assertEqual(view["setup"]["toy_objective"], "omni_footprint_v2")
+        del rows[8]["numeric_reset"]
+        self.assertNotIn("walk_measured_rows", summarize(rows, cfg)["cutoff"])
+
     def test_stationary_and_missing_values(self):
         cfg = dict(env=self.config)
         rows = {1: dict(episodes=0, rear_hits=1, distance_m=0., front_landings=0, front_unsafe=0)}

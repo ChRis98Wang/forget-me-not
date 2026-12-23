@@ -10,6 +10,9 @@ from . import challenges, gait, waypoint
 from .precision_terrain import LEVELS
 
 RADIUS = .16
+NEAR_RANGE = .022
+NEAR_WIDTH = .040
+SWING_MARGIN = .012
 
 
 def init(task, device, seed):
@@ -70,11 +73,18 @@ def command(task, s, xyz, yaw, reset=False):
     return waypoint.encode(task.xp, pose[:, :2], pose[:, 2], s["goal"], s["goal_yaw"], s["remaining"])
 
 
-def clearance(points, boxes, rx, ry):
-    """Signed plan-view separation for conservative axis-aligned footprints."""
+def clearance(points, boxes, rx, ry, *, swing_z=None):
+    """Planar separation, with optional height relief on current swing feet only."""
     dx = (points[..., 0, None] - boxes[:, None, :, 0]).abs() - boxes[:, None, :, 2] - rx[..., None]
     dy = (points[..., 1, None] - boxes[:, None, :, 1]).abs() - boxes[:, None, :, 3] - ry[..., None]
     gap = torch.maximum(dx, dy).masked_fill_(boxes[:, None, :, 4] <= 0, .06)
+    if swing_z is not None:
+        # Convert z clearance to the same linear risk scale as near. Take
+        # the max *per part* before reducing: clearing a low piece does not
+        # clear a taller neighbour. Leave the 120 ms preview purely planar.
+        z_gap = (swing_z[..., None] - boxes[:, None, :, 4]) * (NEAR_WIDTH / SWING_MARGIN)
+        current = gap[:, :swing_z.shape[1]]
+        current.copy_(torch.maximum(current, z_gap + (NEAR_RANGE - NEAR_WIDTH)))
     return gap.amin(-1).clamp(-.06, .06)
 
 
@@ -132,7 +142,17 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
     angular = torch.exp(-((v[:, 5]-cmd[:, 2])/.65).square())
     ratio = (old-dist)/(gait.DT*target.clamp_min(.12))
     novel = (progress/(gait.DT*target.clamp_min(.12))).clamp_max(1.)
-    movement = .95*novel + .55*ratio.clamp(-1., 1.) - .70*(1.-ratio/.30).clamp(0., 1.)
+    stall = .70*(1.-ratio/.30).clamp(0., 1.)
+    if task.walk_reward_v2:
+        # Preserve the signed recovery signal. Standing still or revisiting
+        # the same ground cannot earn translation credit. Ease this in during
+        # the gait ramp so a direction reversal can pass through zero speed.
+        moving = ((target-.04)/.08).clamp(0., 1.)
+        lack = (1.-novel/.30).clamp_min(0.)
+        tracking = tracking * (1. - moving*lack)
+        # At rest, offset even perfect heading (.35) and support (.45).
+        stall = torch.lerp(stall, .85*lack, moving)
+    movement = .95*novel + .55*ratio.clamp(-1., 1.) - stall
     sync = (contacts == stance).float().mean(-1)
     soles = data.site_xpos[:, task.sites]
     foot_z = soles[..., 2]-task.radii
@@ -142,9 +162,12 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
     # against the actual footprint. The preview never enters the actor.
     xy = soles[..., :2]
     future = xy + .12*v[:, None, :2]
-    sep, ahead = clearance(torch.cat((xy, future), 1), s["layout"],
-                           rx.repeat(1, 2), ry.repeat(1, 2)).chunk(2, 1)
+    # Neither a missed stance nor a loaded foot gets credit for lifting.
+    # Actual landings retain their exact planar separation for the 1 cm gate.
     touch = s["toy_touch"]
+    swing_z = foot_z.masked_fill(stance | contacts | touch, -1.) if task.walk_reward_v2 else None
+    sep, ahead = clearance(torch.cat((xy, future), 1), s["layout"],
+                           rx.repeat(1, 2), ry.repeat(1, 2), swing_z=swing_z).chunk(2, 1)
     events, peak = s["events"], s["peak"]
     collision = (peak > challenges.TOY_THRESHOLD) | (events > 0)
     first = collision & ~s["dirty"]
@@ -166,7 +189,7 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
     rear = touch[:, 2:]
     rear_hits = (rear & ~s["rear_active"]).sum(-1)
     s["rear_active"] = rear.clone()
-    near = .28*((.022-sep)/.04).clamp(0., 1.).sum(-1)
+    near = .28*((NEAR_RANGE-sep)/NEAR_WIDTH).clamp(0., 1.).sum(-1)
     look = .18*(((.024-ahead)/.05).clamp(0., 1.)*(~stance | contacts)).sum(-1)
     impact = (1.8*events + 1.5*first + .25*collision + .55*(peak/100.).clamp(0., 2.)
               + .5*unsafe.sum(-1) + .5*rear_hits)

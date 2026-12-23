@@ -10,7 +10,8 @@ SLOTS = 9 * PARTS
 # Density is specified as the equivalent number in the old 2.6 x 1.1 m patch.
 LEVELS = {4: (16, .35), 5: (16, .50), 6: (24, .60), 7: (32, .75),
           8: (48, .85), 9: (64, 1.)}
-OBJECTIVE = "omni_footprint_v1"
+LEGACY_OBJECTIVE = "omni_footprint_v1"
+OBJECTIVE = "omni_footprint_v2"
 
 # Non-overlapping prisms, each (left, right, bottom, top, relative height).
 # Compound shapes share an owner id for contact accounting, including at seams.
@@ -82,7 +83,9 @@ class Field:
         self.maps = torch.empty((count, CELLS**2, PARTS, 5), device=device)
         self.owners = torch.empty(self.maps.shape[:-1], device=device, dtype=torch.int32)
         self.center = np.zeros((count, 2), dtype=np.int64)
-        self.offset = torch.tensor([(i, j) for i in range(3) for j in range(3)], device=device)
+        self.offset = np.array([(i, j) for i in range(3) for j in range(3)], dtype=np.int64)
+        self.cols = torch.arange(CELLS**2, device=device)
+        self.slots = torch.arange(9, device=device, dtype=torch.int32)*PARTS
         self.rng = np.random.default_rng([seed, 0xF00D])
         self.cache = None
 
@@ -93,32 +96,36 @@ class Field:
             maps, owners = zip(*(sample_scene(self.rng, level) for _ in range(24)))
             self.cache = (level, torch.as_tensor(np.stack(maps), device=self.device),
                           torch.as_tensor(np.stack(owners), device=self.device))
-        pick = torch.as_tensor(self.rng.integers(24, size=(len(ids), CELLS**2)), device=self.device)
-        cols = torch.arange(CELLS**2, device=self.device)
-        self.maps[ids] = self.cache[1][pick, cols]
-        self.owners[ids] = self.cache[2][pick, cols]
+        pick = torch.from_numpy(self.rng.integers(24, size=(len(ids), CELLS**2))).to(
+            self.device, non_blocking=True)
+        self.maps[ids] = self.cache[1][pick, self.cols]
+        self.owners[ids] = self.cache[2][pick, self.cols]
 
     def refresh(self, state, lanes, xy, ids, reset=False):
         """Keep cooldowns on surviving cells. New cells are always out of reach."""
         cell = np.floor(xy / CELL).astype(np.int64)
-        previous = torch.as_tensor(self.center[lanes], device=self.device)
-        self.center[lanes] = cell
-        current = torch.as_tensor(cell, device=self.device)
-        # Use world cell modulo three as a stable physical slot, also for x,y < 0.
-        local = current[:, None, :] - 1
+        # The tracker has both old and new cells on the host. Pack indices,
+        # periodic offsets and optional cooldown masks in one small upload
+        # instead of synchronizing twice and launching per-cell index math.
+        local = cell[:, None, :] - 1
         absolute = local + (self.offset - local) % 3
-        old = (absolute - previous[:, None, :]).abs().amax(-1) <= 1
         wrapped = absolute % CELLS
-        key = wrapped[..., 0]*CELLS + wrapped[..., 1]
+        packed = np.empty((len(cell), 9, 3 if reset else 4), dtype=np.int64)
+        packed[..., 0] = wrapped[..., 0]*CELLS + wrapped[..., 1]
+        packed[..., 1:3] = absolute - wrapped
+        if not reset:
+            packed[..., 3] = np.abs(absolute - self.center[lanes, None, :]).max(-1) <= 1
+        self.center[lanes] = cell
+        data = torch.from_numpy(packed).to(self.device, non_blocking=True)
+        key = data[..., 0]
         owners = self.owners[ids[:, None], key]
         boxes = self.maps[ids[:, None], key]
-        boxes[..., :2] += ((absolute - wrapped).float()*CELL)[:, :, None, :]
+        boxes[..., :2] += (data[..., 1:3].float()*CELL)[:, :, None, :]
         state["layout"][ids] = boxes.flatten(1, 2)
-        slots = torch.arange(9, device=self.device, dtype=torch.int32)*PARTS
-        state["toy_object"][ids] = (owners + slots[None, :, None]).flatten(1)
+        state["toy_object"][ids] = (owners + self.slots[None, :, None]).flatten(1)
         if not reset:
             held = state["cooldown"][ids].view(-1, 9, PARTS)
-            state["cooldown"][ids] = (held * old[..., None]).flatten(1)
+            state["cooldown"][ids] = (held * data[..., 3:4].int()).flatten(1)
 
     def nearby(self, xy):
         # 7x7 cells cover every corner of the rotated 9x9 auxiliary map.

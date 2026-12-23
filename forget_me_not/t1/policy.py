@@ -260,24 +260,21 @@ class T1Policy(nn.Module):
         for start in range(0, count, chunk):
             # Bound peak memory even on synchronized first frames.
             part = slice(start, start + chunk)
-            if full:
-                active = memory[part]
-                a._pose_step = step[part]
+            rows = part if full else ids[part]
+            a._pose_step = step[part] if full else step.index_select(0, rows)
+            if kv is not None:
+                # The cached attention path edits just the selected slots in
+                # the live bank. Never gather 200 x 6 complete layer inputs.
+                active = memory
             else:
-                rows = ids[part]
-                active = memory.index_select(0, rows)
-                a._pose_step = step.index_select(0, rows)
-            active[:, a.cache_state_dim + a.memory_dim] = a.frame_stride
+                active = memory[part] if full else memory.index_select(0, rows)
+                active[:, a.cache_state_dim + a.memory_dim] = a.frame_stride
             _, new, selected = a._backbone_step(
                 token[part], active[None], sequence_grad=True, return_choice=True,
-                kv=kv.rows(a, part if full else rows) if kv is not None else None)
-            if full:
-                if kv is None:
-                    memory[part].copy_(new[0])
-                choice[part].copy_(selected)
-            else:
-                memory.index_copy_(0, rows, new[0])
-                choice.index_copy_(0, rows, selected)
+                kv=kv.rows(a, rows) if kv is not None else None)
+            if kv is None:
+                memory[rows] = new[0]
+            choice[rows] = selected
             del active, new
 
         # Skip the auxiliary training decoders. Keep the same action head.

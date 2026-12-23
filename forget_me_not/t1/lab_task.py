@@ -125,6 +125,7 @@ class Task:
     def __init__(self, m, cfg, device):
         cfg = dict(cfg)
         self.precision_walk = cfg.pop("precision_walk", False)
+        self.walk_reward_v2 = cfg.pop("walk_reward_v2", True)
         spec = T1Env(**cfg)
         self.xp = _TorchOps(device)
         self.frequency, self.duty, self.speed = spec.frequency, spec.duty, spec.speed

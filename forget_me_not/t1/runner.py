@@ -55,6 +55,8 @@ def parser(server):
     p.add_argument("--profile", choices=["small", "paper"])
     p.add_argument("--precision-walk", action="store_true",
                    help="Isaac Lab-only omnidirectional FMN toy field with continuous 5D waypoints")
+    p.add_argument("--precision-walk-v2", action="store_true",
+                   help="Precision walk with V2 rewards and a whole-device CUDA budget of at most 20 GiB")
     p.add_argument("--fmn-toys", action="store_true",
                    help="Toy waypoint training with a single FMN actor, supervised readout and independent memory critic")
     p.add_argument("--toy-corridor", action=argparse.BooleanOptionalAction, default=None,
@@ -89,7 +91,9 @@ def parser(server):
     p.add_argument("--adaptive-actor-lr", action=argparse.BooleanOptionalAction, default=None,
                    help="Adjust only the FMN actor rate between rollouts, preserving the target KL cutoff")
     p.add_argument("--actor-lr", type=float, help="Initial FMN actor rate, leaving critic and GRU at --lr")
-    p.add_argument("--cuda-budget-gib", type=float, help="FMN CUDA soft device budget, including MJX (0 disables)")
+    p.add_argument("--walk-reward-v2", action=argparse.BooleanOptionalAction, default=None,
+                   help="Reward forward progress and allow safe swing clearance in precision walk (default on new runs)")
+    p.add_argument("--cuda-budget-gib", type=float, help="FMN whole-device soft budget including physics (Lab default 20 GiB, 0 disables)")
     p.add_argument("--tf32", action=argparse.BooleanOptionalAction, default=None,
                    help="Enable CUDA TF32 matrix multiplication for FMN (FP32 weights, state and losses)")
     p.add_argument("--timing-every", type=int, default=None,
@@ -139,6 +143,14 @@ def parser(server):
 
 def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
+    if args.precision_walk_v2:
+        if args.walk_reward_v2 is False:
+            raise ValueError("Use --precision-walk --no-walk-reward-v2 for a V1 comparison")
+        args.precision_walk = args.walk_reward_v2 = True
+        if args.cuda_budget_gib is None:
+            args.cuda_budget_gib = 20.
+        if not 1. < args.cuda_budget_gib <= 20.:
+            raise ValueError("Precision walk V2 requires 1 < --cuda-budget-gib <= 20")
     explicit_lr = args.lr is not None
     saved_walk = ckpt.get("training", {}).get("precision_walk", False)
     if args.resume:
@@ -146,6 +158,18 @@ def configure(args, ckpt, server):
             raise ValueError("Use --init-from in a new directory to switch to precision walk")
         args.precision_walk = saved_walk
     if args.precision_walk:
+        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE
+        if args.resume:
+            objective = ckpt["training"].get("toy_objective")
+            if objective not in (LEGACY_OBJECTIVE, OBJECTIVE):
+                raise ValueError("Unknown precision walk objective. Use --init-from in a new directory")
+            v2 = objective == OBJECTIVE
+            if (ckpt.get("env", {}).get("walk_reward_v2", v2) != v2 or
+                    args.walk_reward_v2 not in (None, v2)):
+                raise ValueError("Changing precision walk rewards requires --init-from and a new --out")
+            args.walk_reward_v2 = v2
+        elif args.walk_reward_v2 is None:
+            args.walk_reward_v2 = True
         if args.engine not in (None, "isaaclab") or args.toy_corridor or args.route_guard:
             raise ValueError("Precision walk requires Isaac Lab without corridor or route guard")
         args.engine, args.fmn_toys, args.toy_corridor = "isaaclab", True, False
@@ -157,6 +181,8 @@ def configure(args, ckpt, server):
                 args.num_envs = 512
     elif saved_walk:
         raise ValueError("Transfer precision walk weights only with --precision-walk")
+    elif args.walk_reward_v2 is not None:
+        raise ValueError("--walk-reward-v2 requires --precision-walk")
     previous_fmn = ckpt.get("training", {}).get("fmn_toys", False)
     if args.resume:
         if args.fmn_toys and not previous_fmn:
@@ -486,6 +512,7 @@ def configure(args, ckpt, server):
                 raise ValueError("FMN --forward-cap requires adaptive waypoints")
             env["waypoint_forward_cap"] = args.forward_cap
     env.pop("precision_walk", None)
+    env.pop("walk_reward_v2", None)
     if args.precision_walk:
         if not course or not course.precision_walk or course.min_level < 4 or not args.adaptive_speed:
             raise ValueError("Use precision walk curriculum L4..9 with a level floor of at least 4")
@@ -495,6 +522,7 @@ def configure(args, ckpt, server):
     T1Env(**env)  # Validate before spawning workers.
     if args.precision_walk:
         env["precision_walk"] = True
+        env["walk_reward_v2"] = args.walk_reward_v2
     return start, end, env, course
 
 
@@ -605,8 +633,8 @@ def run(args, server=False):
     start, end, env, course = configure(args, ckpt, server)
     toy_objective = TOY_CORRIDOR_OBJECTIVE if args.toy_corridor else TOY_OBJECTIVE
     if args.precision_walk:
-        from .precision_terrain import OBJECTIVE, PERIOD, LEVELS
-        toy_objective = OBJECTIVE
+        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE, PERIOD, LEVELS
+        toy_objective = OBJECTIVE if args.walk_reward_v2 else LEGACY_OBJECTIVE
     if (args.resume and env["terrain"] == "toys"
             and ckpt.get("training", {}).get("toy_objective") != toy_objective):
         raise ValueError(f"Toy reward and map targets changed. Use --init-from {source} with a new --out directory")
@@ -685,6 +713,16 @@ def run(args, server=False):
                course=course.state() if course else None)
     if env["terrain"] == "toys":
         cfg["toy_objective"] = training["toy_objective"] = toy_objective
+    if args.precision_walk:
+        mode = f"resume={args.resume}" if args.resume else (
+            f"init={args.init_from}" if args.init_from else "fresh")
+        limit = f"{budget.effective_bytes / 2**30:.2f} GiB" if budget is not None else "off"
+        print(f"T1 precision-walk | {toy_objective} | {mode} | out={args.out} | "
+              f"{args.num_envs} x {args.steps} | PPO {args.epochs} x {args.minibatches} | "
+              f"CUDA budget={limit}", file=sys.stderr, flush=True)
+        if args.resume and not args.walk_reward_v2:
+            print("Resuming V1 rewards. For a separate V2 run use ./t1.sh lab precision-walk-v2 "
+                  "--fresh or --init-from <V1 checkpoint>.", file=sys.stderr, flush=True)
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)
     (args.out / f"config_{start}.json").write_text(json.dumps(cfg, default=str, indent=2) + "\n")
     with ExitStack() as stack:
@@ -714,16 +752,26 @@ def run(args, server=False):
             wall_begin = time.perf_counter()
             if args.engine != "mujoco":
                 stream.envs.iteration = iteration
-            if budget is not None:
-                budget.refresh()
-                torch.cuda.reset_peak_memory_stats(args.device)
-            begin = time.perf_counter()
-            sample = args.timing_every and (iteration == start + 1 or iteration % args.timing_every == 0)
-            timer = PhaseTimer(args.device) if sample else None
+            planned_width = args.batch_envs
+            stable_batch = iteration > start + 1 and (tuner is None or tuner.finished)
             try:
+                if budget is not None:
+                    budget.start_rollout()
+                begin = time.perf_counter()
+                sample = args.timing_every and (iteration == start + 1 or iteration % args.timing_every == 0)
+                timer = PhaseTimer(args.device) if sample else None
                 initial, batch = collect(model, stream, args.steps, compact=args.replay == "packed",
                                          kv_budget=budget if args.rollout_kv else None, timer=timer)
-            except (RuntimeError, FloatingPointError):
+                if timer:
+                    timer.mark("other")
+                if args.device.startswith("cuda"):
+                    # Keep pending rollout work out of the measured update time.
+                    torch.cuda.synchronize(args.device)
+                if budget is not None:
+                    budget.start_ppo()
+                    if tuner is not None:
+                        args.batch_envs = tuner.fit_before_update(budget.ppo_base_mib, budget.torch_limit_mib)
+            except (RuntimeError, FloatingPointError, ValueError):
                 # Collection never updates the optimizer or model weights. The
                 # course may already have advanced in the incomplete rollout.
                 if pending is not None:
@@ -733,20 +781,14 @@ def run(args, server=False):
                     except Exception as exc:
                         print(f"Emergency checkpoint failed: {exc}", file=sys.stderr)
                 raise
-            if timer:
-                timer.mark("other")
-            if args.device.startswith("cuda"):
-                # Keep pending rollout work out of the measured update time.
-                torch.cuda.synchronize(args.device)
-            if budget is not None:
-                collect_peak = torch.cuda.max_memory_allocated(args.device) / 2**20
-                budget.refresh()
-                torch.cuda.reset_peak_memory_stats(args.device)
-                ppo_base = torch.cuda.memory_allocated(args.device) / 2**20
             collected = time.perf_counter()
             metrics = update(model, optimizer, initial, batch, args.epochs, args.batch_envs,
                              packed=args.replay == "packed", minibatches=args.minibatches,
                              target_kl=args.target_kl, auto_batch_envs=args.auto_batch_envs)
+            if budget is not None:
+                # Adam has consumed the gradients. Do not carry them into the next
+                # rollout or hide their size inside the next PPO baseline.
+                optimizer.zero_grad(set_to_none=True)
             del initial, batch  # Free rollout storage before collecting the next one.
             finish = time.perf_counter()
             samples += args.num_envs * args.steps
@@ -771,20 +813,21 @@ def run(args, server=False):
                     training["tf32"] = args.tf32 = False
                     metrics["tf32_fallback"] = 1
             if budget is not None:
-                metrics.update(cuda_budget_mib=args.cuda_budget_gib*1024,
-                               torch_limit_mib=budget.torch_limit_mib, outside_torch_mib=budget.outside_mib,
-                               collect_peak_mib=collect_peak, ppo_base_mib=ppo_base,
-                               ppo_peak_mib=torch.cuda.max_memory_allocated(args.device) / 2**20)
+                metrics.update(budget.report(), budget_downshift=int(args.batch_envs < planned_width),
+                               stable_batch=int(stable_batch))
+                if args.precision_walk:
+                    metrics["walk_standard_load"] = int(
+                        (args.num_envs, args.steps, args.epochs, args.minibatches, args.profile) ==
+                        (512, 64, 4, 2, "paper"))
             if tuner is not None:
                 args.batch_envs = tuner.observe(metrics)
                 training.update(batch_envs=args.batch_envs, batch_limit=tuner.limit, batch_tuned=tuner.finished)
                 metrics.update(batch_envs_next=args.batch_envs, batch_tuned=int(tuner.finished))
-            if args.device.startswith("cuda"):
+            if budget is None and args.device.startswith("cuda"):
                 if args.engine != "mujoco":
                     free, total = torch.cuda.mem_get_info(args.device)
                     metrics["device_used_mib"] = (total - free) / 2**20
-                metrics["peak_cuda_mib"] = max(metrics.get("collect_peak_mib", 0.),
-                                               torch.cuda.max_memory_allocated(args.device) / 2**20)
+                metrics["peak_cuda_mib"] = torch.cuda.max_memory_allocated(args.device) / 2**20
             if args.vision_dr == "v25":
                 vision_steps += args.steps
                 metrics.update(vision_control_steps=vision_steps, vision_ramp=vision_dr.v25_progress(vision_steps))
@@ -837,10 +880,11 @@ def main(argv=None):
         p.description = (f"Direct velocity training on {direct}. Defaults to paper, 1024 environments, "
                          "deploy and V25, 50000 updates.")
     args = p.parse_args(argv)
-    if args.precision_walk:
+    if args.precision_walk or args.precision_walk_v2:
         args.fmn_toys = True
         if args.out == p.get_default("out"):
-            args.out = Path("runs/t1_lab31_precision-walk")
+            args.out = Path("runs/t1_lab31_precision-walk-v2" if args.precision_walk_v2
+                            else "runs/t1_lab31_precision-walk")
     if args.fmn_toys:
         if shortcut:
             p.error("Use ./t1.sh toys-fmn or server --fmn-toys")

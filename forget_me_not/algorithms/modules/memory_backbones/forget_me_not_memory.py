@@ -340,7 +340,9 @@ class ForgetMeNotMemory(TransformerXLModule):
         h = self.embedding(x)[:, None]
         rel_features = None
         if self.age_rel:
-            rel_features = age_rel_features_torch(torch.cat((age, age.new_zeros((batch, 1))), dim=1), self.learned_age_offset(torch.cat((cache[:, 0], h), dim=1)),
+            old = cache[:, 0] if kv is None else cache[kv.ids, 0]
+            lifetime = self.learned_age_offset(torch.cat((old, h), dim=1))
+            rel_features = age_rel_features_torch(torch.cat((age, age.new_zeros((batch, 1))), dim=1), lifetime,
                                                   self.age_rel_seconds, self.recent_length)
         layer_inputs, attention_score = [], None
         for layer, block in enumerate(self.layers):
@@ -364,10 +366,14 @@ class ForgetMeNotMemory(TransformerXLModule):
     def _backbone_step(self, x, hidden, *, sequence_grad=False, replay_choice=None, return_choice=False, kv=None):
         # T1 torch PPO: opt-in gradients within the current rollout, and replay
         # its discrete slot decisions across PPO epochs. Original defaults stay unchanged.
-        own, n, tau, attention_score = self._split_selection(hidden[0])
-        cache, flags, held, counter = self._unpack(own[None])
-        if not sequence_grad:
-            cache = cache.detach()
+        if kv is None:
+            own, n, tau, attention_score = self._split_selection(hidden[0])
+            cache, flags, held, counter = self._unpack(own[None])
+            tags = self._split_pose(hidden[0]) if self.pose_code else None
+            if not sequence_grad:
+                cache = cache.detach()
+        else:
+            cache, flags, held, counter, n, tau, attention_score, tags = kv.read(hidden[0])
         batch, long_term_length, recent_length, stride = x.shape[0], self.long_term_length, self.recent_length, self.long_term_stride
         is_camera_frame = counter >= self.frame_stride
         valid = flags > 0.5
@@ -380,7 +386,7 @@ class ForgetMeNotMemory(TransformerXLModule):
             # The robot's step moves all pose tags into the robot's current frame
             if self._pose_step is None:
                 raise ValueError("txl_pose_code: the core got no own-step estimate (MemoryModule._side_forward sets it before the core's step)")
-            pose = pose_advance_torch(self._split_pose(hidden[0]).float(), self._pose_step.detach().float()) * valid[:, None, :].to(torch.float32)
+            pose = pose_advance_torch(tags.float(), self._pose_step.detach().float()) * valid[:, None, :].to(torch.float32)
         readout, frame, attention = self._selection_attend(
             x, cache, valid, age, p if self.selection == "learned" else None, pose, kv=kv)
 
@@ -439,9 +445,8 @@ class ForgetMeNotMemory(TransformerXLModule):
             parts.insert(0, torch.cat((next_long_term, next_recent), dim=2).flatten(1))
             result = readout, torch.cat(parts, dim=-1)[None]
         else:
-            # The caller owns this fresh subset. Its tokens were advanced in
-            # place. Write just the flags, readout, counters, scores and poses.
-            hidden[0, :, self.cache_state_dim - self.memory_length:].copy_(torch.cat(parts, dim=-1))
+            # The subset's tokens were advanced in place in the full bank.
+            kv.write(parts)
             result = readout, hidden
         return (*result, chosen) if return_choice else result
 

@@ -43,7 +43,7 @@ class LabSmoke(unittest.TestCase):
         with patch.object(runner, "resolve_device", return_value="cuda:0"):
             start, end, cfg, course = runner.configure(a, {}, True)
         self.assertEqual((start, course.level, a.lab_tof, cfg["vision_dr"], cfg["dr_preset"]),
-                         (0, 4 if a.fmn_toys else 0, "v25" if a.fmn_toys else "enhanced", "v25", "deploy"))
+                         (0, 4 if a.fmn_toys else 0, "v25" if a.fmn_toys and not a.precision_walk else "enhanced", "v25", "deploy"))
         calls = (self.root / "host").read_text().splitlines()
         self.assertEqual(calls[2], "probe")
         if args[0] == "smoke":
@@ -52,7 +52,7 @@ class LabSmoke(unittest.TestCase):
             task = args[1] if len(args) > 1 and not args[1].startswith("-") else "toys-velocity"
             self.assertEqual(calls[5:], ["check-smoke", task, str(a.out)])
         else:
-            self.assertEqual((a.num_envs, a.steps, end), (1024, 64, 50000))
+            self.assertEqual((a.num_envs, a.steps, end), (512 if a.precision_walk else 1024, 64, 50000))
             self.assertEqual(len(calls), 3)
         return a, cfg
 
@@ -98,6 +98,32 @@ class LabSmoke(unittest.TestCase):
         self.assertEqual(a.out.name, "t1_lab31_toys-fmn")
         self.assertEqual((probe.epochs, probe.minibatches), (1, 1))
 
+    def test_precision_and_smoke_share_budget_and_reward(self):
+        args, cfg = self.launch("precision-walk", "--fresh")
+        tiny, short = self.launch("smoke", "precision-walk")
+        self.assertEqual(cfg, short)
+        self.assertTrue(cfg["walk_reward_v2"])
+        self.assertEqual((tiny.cuda_budget_gib, args.cuda_budget_gib), (20, 20))
+        self.assertTrue(args.rollout_kv and args.auto_batch_envs and args.lab_fused_tof)
+        self.assertEqual((args.profile, args.num_envs, args.steps, args.epochs, args.minibatches),
+                         ("paper", 512, 64, 4, 2))
+        self.assertEqual(args.out.name, "t1_lab31_precision-walk")
+
+    def test_precision_v2_isolated_output_and_budget(self):
+        args, cfg = self.launch("precision-walk-v2", "--fresh")
+        tiny, short = self.launch("smoke", "precision-walk-v2")
+        self.assertEqual(cfg, short)
+        self.assertTrue(args.precision_walk_v2 and cfg["walk_reward_v2"])
+        self.assertEqual(args.out, Path("runs/t1_lab31_precision-walk-v2"))
+        self.assertEqual((tiny.cuda_budget_gib, args.cuda_budget_gib), (20, 20))
+        lower, _ = self.launch("precision-walk-v2", "--cuda-budget-gib", "16")
+        self.assertEqual(lower.cuda_budget_gib, 16)
+        for value in ("0", "24", "nan"):
+            with self.assertRaisesRegex(ValueError, "cuda-budget-gib"):
+                self.launch("precision-walk-v2", "--cuda-budget-gib", value)
+        with self.assertRaisesRegex(ValueError, "V1 comparison"):
+            self.launch("precision-walk-v2", "--no-walk-reward-v2")
+
     def test_original_probe_and_graph_override(self):
         a, cfg = self.launch("smoke", "--no-lab-graph")
         self.assertFalse(a.lab_graph)
@@ -108,19 +134,25 @@ class LabSmoke(unittest.TestCase):
         self.assertEqual(a.out, Path("runs/custom"))
 
     def test_check_uses_training_config_and_both_metric_rows(self):
-        for task in ("bridge", "toys", "toys-fmn"):
+        for task in ("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2"):
             a, cfg = self.launch("smoke", task)
             manifest = dict(vars(a), env=cfg, tof_sampling=depth.sampling_info(cfg["camera"]))
             if a.fmn_toys:
                 manifest.update(critic_memory_tag="true_step", toy_objective="footprint_v3")
+            if a.precision_walk:
+                manifest.update(toy_objective="omni_footprint_v2")
             (a.out / "config_0.json").write_text(json.dumps(manifest, default=str))
             rows = [dict(iteration=i, total_samples=i*64, loss=1., camera_frames=12,
                          numeric_reset=0, ppo_steps=1, waypoint_hits=0) for i in (1, 2)]
-            if task.startswith("toys"):
+            if cfg["terrain"] == "toys":
                 for row in rows:
                     row["toy_events"] = 0
                     if a.fmn_toys:
                         row.update(toy_count=16, ppo_planned_steps=1, first_minibatch_kl=0.)
+                    if a.precision_walk:
+                        row.update(segments=0, goal_outside_fov_rate=.5, clearance_loss=.12,
+                                   device_sample_max_mib=6144, effective_budget_mib=20480,
+                                   device_peak_estimate_mib=7168)
 
             def check():
                 (a.out / "metrics.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
@@ -132,6 +164,16 @@ class LabSmoke(unittest.TestCase):
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"PASS T1 Lab | {task} | waypoint", result.stdout)
+            if task == "precision-walk-v2":
+                for value in (0, 24):
+                    bad = dict(manifest, cuda_budget_gib=value)
+                    (a.out / "config_0.json").write_text(json.dumps(bad, default=str))
+                    self.assertNotEqual(check().returncode, 0)
+                (a.out / "config_0.json").write_text(json.dumps(manifest, default=str))
+            if a.precision_walk:
+                rows[0]["device_sample_max_mib"] = 20481
+                self.assertNotEqual(check().returncode, 0)
+                rows[0]["device_sample_max_mib"] = 6144
             rows[0]["numeric_reset"] = 1
             self.assertNotEqual(check().returncode, 0)
             rows[0]["numeric_reset"] = 0

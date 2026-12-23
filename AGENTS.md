@@ -2,7 +2,7 @@
 
 ## 全向精准落足 · 本地 4090
 
-当前分支 `t1-fmn-precision-walk`。按 [精准落足说明](PRECISION_WALK.md) 核对目标显卡及进程。仅在用户要求启动时，使用独立目录执行 `./t1.sh lab smoke precision-walk`。首次正式训练用 `./t1.sh lab precision-walk --fresh --iterations 40 --timing-every 5`，检查后同目录去掉 --fresh 并用 --until 50000。不要复用旧往返目录。验证 precision_walk=true、omni_footprint_v1、L4、512 × 64 和 20 GiB 软预算。保留前向与侧后向分段评测，报告真实更新次数与吞吐。下文仅用于旧任务。
+当前分支 `t1-fmn-precision-walk`。按 [精准落足说明](PRECISION_WALK.md) 核对目标显卡及进程。仅在用户要求启动时，使用独立目录执行 `./t1.sh lab smoke precision-walk-v2`。首次正式训练用 `./t1.sh lab precision-walk-v2 --fresh --iterations 40 --timing-every 5`，检查后同目录去掉 --fresh 并用 --until 50000。不要复用旧往返目录。新训练验证 precision_walk=true、omni_footprint_v2、L4、512 × 64 和 20 GiB 软预算。旧版 omni_footprint_v1 续训保留原奖励。查看 device_sample_max_mib 和 device_peak_estimate_mib，区分采样超限与估算超限。保留前向与侧后向分段评测，报告真实更新次数与吞吐。下文仅用于旧任务。
 
 ## Isaac Lab 3.1 玩具 FMN V3
 

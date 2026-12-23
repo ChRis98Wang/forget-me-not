@@ -1,7 +1,8 @@
 """Camera-independent privileged toy-map labels for the periodic walking field."""
 import torch
 
-from .precision_terrain import CELL, CELLS, PARTS
+from .precision_terrain import CELL, CELLS, PARTS, SLOTS
+from .precision_walk import extents
 from .toy_map import X_EDGES, Y_EDGES
 
 try:
@@ -19,6 +20,40 @@ if wp is not None:
     _Y = wp.constant(_Edges(*Y_EDGES))
     _CELL = wp.constant(CELL)
     _N = wp.constant(CELLS)
+    _PARTS = wp.constant(PARTS)
+
+    @wp.kernel(enable_backward=False)
+    def _foot_clearance(points: wp.array3d[float], rx: wp.array2d[float], ry: wp.array2d[float],
+                        layout: wp.array3d[float], ids: wp.array[wp.int64], out: wp.array2d[float]):
+        b, i = wp.tid()
+        lane = ids[b]
+        if lane < wp.int64(0) or lane >= wp.int64(layout.shape[0]):
+            return
+        world = int(lane)
+        x, y = points[b, i, 0], points[b, i, 1]
+        hx, hy = rx[b, i // 49], ry[b, i // 49]
+        if not (wp.isfinite(x) and wp.isfinite(y)):
+            out[world, i] = wp.NAN
+            return
+        # Each solid is entirely inside its 65 cm cell. Only cells touching
+        # the footprint plus the 6 cm clamp can affect the minimum. An extra
+        # millimetre protects the bounds at rounded periodic seams.
+        ex, ey = hx + 0.061, hy + 0.061
+        lo_x, hi_x = int(wp.floor((x-ex)/_CELL)), int(wp.floor((x+ex)/_CELL))
+        lo_y, hi_y = int(wp.floor((y-ey)/_CELL)), int(wp.floor((y+ey)/_CELL))
+        gap = float(0.06)
+        for ix in range(lo_x, hi_x+1):
+            for iy in range(lo_y, hi_y+1):
+                # Field.refresh indexes the physical window by signed world
+                # cell modulo three. The boxes have already been unwrapped.
+                cell = ((ix % 3 + 3) % 3)*3 + (iy % 3 + 3) % 3
+                start = cell*_PARTS
+                for k in range(start, start+_PARTS):
+                    if layout[world, k, 4] > 0.0:
+                        dx = wp.abs(x - layout[world, k, 0]) - layout[world, k, 2] - hx
+                        dy = wp.abs(y - layout[world, k, 1]) - layout[world, k, 3] - hy
+                        gap = wp.min(gap, wp.max(dx, dy))
+        out[world, i] = wp.max(gap, -0.06)
 
     @wp.kernel(enable_backward=False)
     def _heights(xyz: wp.array2d[float], cosines: wp.array[float], sines: wp.array[float],
@@ -79,5 +114,38 @@ def heights(xyz, yaw, maps):
         # Match Torch's trig functions for poses that land exactly on a boundary.
         wp.launch(_heights, dim=(n, 9, 9), device=str(device), stream=stream,
                   inputs=[wp.from_torch(x) for x in (xyz, yaw.cos(), yaw.sin(), maps)],
+                  outputs=[wp.from_torch(out)])
+    return out
+
+
+def foot_clearance(task, xyz, yaw, layout, ids, previous=None):
+    """Compute the 196 auxiliary labels for new frames in a Field.refresh layout.
+
+    A partial reset keeps other labels from the same tick. Never alter a
+    previous observation held by PPO. IDs are unique, as scheduled by LabEnv.
+    """
+    if wp is None:
+        raise ImportError("Precision map acceleration requires warp-lang")
+    n, device = len(xyz), xyz.device
+    if (xyz.shape != (n, 3) or yaw.shape != (n,) or layout.shape != (n, SLOTS, 5)
+            or ids.ndim != 1 or task.candidates.shape != (196, 2)
+            or task.half_x.shape != (4,) or task.half_y.shape != (4,)
+            or (previous is not None and previous.shape != (n, 196))):
+        raise ValueError("Expected T1 poses, a 3x3 collision window, and a 4x7x7 candidate grid")
+    out = xyz.new_zeros((n, 196)) if previous is None else previous.clone()
+    if (ids.device != device or ids.dtype != torch.long or
+            any(t.dtype != torch.float32 or t.device != device for t in (xyz, yaw, layout, out))):
+        raise TypeError("Use float32 geometry and int64 lane IDs on one device")
+    if len(ids):
+        # Match the Torch reference for rotations, including matmul precision.
+        angle = yaw[ids]
+        c, s = angle.cos(), angle.sin()
+        basis = torch.stack((c, s, -s, c), -1).view(-1, 2, 2)
+        points = task.candidates @ basis + xyz[ids, None, :2]
+        rx, ry = extents(task, angle)
+        wp.init()
+        stream = wp.stream_from_torch(torch.cuda.current_stream(device)) if xyz.is_cuda else None
+        wp.launch(_foot_clearance, dim=(len(ids), 196), device=str(device), stream=stream,
+                  inputs=[wp.from_torch(t) for t in (points, rx, ry, layout, ids)],
                   outputs=[wp.from_torch(out)])
     return out

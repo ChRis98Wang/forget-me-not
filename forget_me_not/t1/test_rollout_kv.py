@@ -41,8 +41,14 @@ class RolloutKVTests(unittest.TestCase):
             bank._split_pose(live).normal_(0., .25)
             for p in (bank.pose_proj, bank.pose_read, bank.pose_bias):
                 p.normal_(0., .025)
+            if bank.age_rel:
+                bank.age_offset.normal_(0., .015)
+                bank.age_rel_map.normal_(0., .02)
             reference = live.clone()
             kv = RolloutKV(bank, live)
+            # Force multi-chunk sparse, full and uneven tail updates on
+            # either device on both sides of a partial environment reset.
+            kv.chunk = min(kv.chunk, max(1, n // 3))
             self.assertEqual(kv.nbytes(bank, n), sum(t.numel() * t.element_size()
                                                      for t in (kv.table, kv.slots, *kv.relative)))
             expected_ids = kv.slots.clone()
@@ -90,6 +96,23 @@ class RolloutKVTests(unittest.TestCase):
     def test_cuda(self):
         self._check("paper", 16, "cuda")
 
+    @torch.no_grad()
+    def test_head_layout_flattens_without_copying_the_bank(self):
+        model = T1Policy("small", "waypoint")
+        bank, live = model.actor, model.initial(5)
+        cache = bank._unpack(live[None])[0].normal_()
+        kv = RolloutKV(bank, live)
+        ids = torch.tensor([0, 2, 4])
+        rows = kv.rows(bank, ids)
+        for i, block in enumerate(bank.layers):
+            token = torch.randn(len(ids), 1, bank.d_model)
+            keys, values, _ = rows.project(i, token)
+            inputs = torch.cat((block.attention_norm(cache[ids, i]), token), 1)
+            for tensor, projection in ((keys, block.k_proj), (values, block.v_proj)):
+                torch.testing.assert_close(tensor.flatten(2), projection(inputs))
+                # view() would fail if a time-major reorder was still needed.
+                tensor.transpose(1, 2).view(len(ids) * block.num_heads, -1, block.head_dim)
+
     def test_cache_is_rollout_only(self):
         model = T1Policy("small", "waypoint", "tof_v25")
         model.enable_fmn_toys()
@@ -106,6 +129,24 @@ class RolloutKVTests(unittest.TestCase):
             model.actor.layers[0].k_proj.weight.mul_(.9)
             with self.assertRaisesRegex(RuntimeError, "Rebuild"):
                 kv.rows(model.actor, rows)
+
+    def test_critic_only_cache_under_pressure_with_a_partial_reset(self):
+        model = T1Policy("small", "waypoint", "tof_v25")
+        model.enable_fmn_toys()
+        cfg = dict(terrain="toys", camera="tof_v25", stable=True, command_mode="waypoint")
+        stream = train.Stream.start(model, 3, cfg, 733)
+        self.addCleanup(stream.envs.close)
+        stream.envs[1].max_steps = 7
+        budget = Mock()
+        budget.can_fit.side_effect = [True, False]
+        initial, batch = train.collect(model, stream, 18, compact=True, kv_budget=budget)
+        self.assertTrue(batch["done"][:, 1].any())
+        self.assertEqual(stream.kv_mib, RolloutKV.nbytes(model.critic, 3) / 2**20)
+        with torch.no_grad():
+            torch.testing.assert_close(train.packed_value(model, batch), batch["value"], atol=1.e-5, rtol=1.e-4)
+            dist = train._distribution(model, train.packed_replay(model, initial, batch)["mean"])
+            torch.testing.assert_close(dist.log_prob(batch["raw"]).sum(-1), batch["old_logp"],
+                                       atol=3.e-5, rtol=1.e-5)
 
     def test_collect_and_replay_across_ppo_and_cache_fallback(self):
         model = T1Policy("small", "waypoint", "tof_v25")

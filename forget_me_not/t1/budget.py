@@ -27,11 +27,17 @@ class CudaBudget:
         self._limit = 0
         self.torch_limit_mib = self.outside_mib = 0.
 
-    def refresh(self):
+    def _sample(self):
+        """Whole-card usage before any cache trim, plus bytes outside Torch."""
         free, total = torch.cuda.mem_get_info(self.device)
         reserved = torch.cuda.memory_reserved(self.device)
         outside = max(0, total - free - reserved)
-        limit = min(self.budget_bytes, total) - outside - _GIB
+        return total, total - free, reserved, outside
+
+    def refresh(self):
+        total, used, reserved, outside = self._sample()
+        self.effective_bytes = min(self.budget_bytes, total)
+        limit = self.effective_bytes - outside - _GIB
         self.outside_mib = outside / _MIB
         if limit <= 0:
             raise ValueError(f"CUDA budget exhausted by {self.outside_mib:.0f} MiB outside Torch "
@@ -44,6 +50,46 @@ class CudaBudget:
         # Keep the cache warm when it already fits.
         if reserved > limit and reserved > torch.cuda.memory_allocated(self.device):
             torch.cuda.empty_cache()
+        if used > self.effective_bytes:
+            # External allocations can grow while the rollout runs. If releasing
+            # idle blocks did not fix an actual overrun, do not start more work.
+            _, current, _, _ = self._sample()
+            if current > self.effective_bytes:
+                raise ValueError(f"CUDA device still uses {current / _MIB:.0f} MiB after cache check "
+                                 f"against a {self.effective_bytes / _MIB:.0f} MiB budget")
+        return used, outside
+
+    def start_rollout(self):
+        self._start_used, self._start_outside = self.refresh()
+        torch.cuda.reset_peak_memory_stats(self.device)
+
+    def start_ppo(self):
+        self.collect_peak_mib = torch.cuda.max_memory_allocated(self.device) / _MIB
+        self._collect_reserved = torch.cuda.max_memory_reserved(self.device)
+        self._mid_used, self._mid_outside = self.refresh()
+        torch.cuda.reset_peak_memory_stats(self.device)
+        self.ppo_base_mib = torch.cuda.memory_allocated(self.device) / _MIB
+
+    def report(self):
+        # CUDA's allocator high-water marks include blocks freed before the
+        # end of a phase. Combine them with sampled non-Torch usage, never
+        # add allocated tensors to total device usage (that counts them twice).
+        _, used, _, outside = self._sample()
+        reserved = torch.cuda.max_memory_reserved(self.device)
+        sampled = max(self._start_used, self._mid_used, used)
+        estimate = max(sampled, self._collect_reserved + max(self._start_outside, self._mid_outside),
+                       reserved + max(self._mid_outside, outside))
+        peak = torch.cuda.max_memory_allocated(self.device) / _MIB
+        return dict(cuda_budget_mib=self.budget_bytes / _MIB,
+                    effective_budget_mib=self.effective_bytes / _MIB,
+                    torch_limit_mib=self.torch_limit_mib, outside_torch_mib=self.outside_mib,
+                    collect_peak_mib=self.collect_peak_mib, ppo_base_mib=self.ppo_base_mib,
+                    ppo_peak_mib=peak, peak_cuda_mib=max(self.collect_peak_mib, peak),
+                    torch_reserved_peak_mib=max(reserved, self._collect_reserved) / _MIB,
+                    device_used_mib=used / _MIB, device_sample_max_mib=sampled / _MIB,
+                    device_peak_estimate_mib=estimate / _MIB,
+                    budget_exceeded=int(sampled > self.effective_bytes),
+                    budget_risk=int(estimate > self.effective_bytes))
 
     def can_fit(self, extra_bytes):
         """Estimate available room for optional allocations after the last refresh."""
@@ -64,6 +110,16 @@ class BudgetTuner:
         self.medians = {}
         self._times = []
         self._growth = 0.
+        self._per_env = 0.
+
+    def fit_before_update(self, base_mib, limit_mib):
+        """Recheck even a tuned choice when the simulator or another process grows."""
+        if self._per_env and base_mib + self._per_env * self.width > limit_mib:
+            # Only resize full sequences. The optimizer still consumes exactly
+            # the same minibatch, even on the first iteration after a change.
+            fit = max(1, int((limit_mib - base_mib) / (1.15 * self._per_env)))
+            self._finish(fit)
+        return self.width
 
     def _finish(self, safe_limit):
         self.limit = min(self.limit, safe_limit)
@@ -77,14 +133,18 @@ class BudgetTuner:
         if metrics["batch_retries"] or actual < self.width:
             # A retry mixes several widths and may follow a previously tuned run.
             return self._finish(actual)
-        if self.finished or not metrics["ppo_steps"]:
+        if not metrics["ppo_steps"]:
+            return self.width
+        growth = max(0., metrics["ppo_peak_mib"] - metrics["ppo_base_mib"])
+        self._per_env = growth / actual
+        if self.finished:
             return self.width
 
         # A KL-rejected minibatch still ran its forward/backward pass.
         attempts = metrics["ppo_steps"] + int(bool(metrics.get("kl_stop")))
         self._times.append(metrics["update_s"] / attempts)
         base = metrics["ppo_base_mib"]
-        self._growth = max(self._growth, metrics["ppo_peak_mib"] - base)
+        self._growth = max(self._growth, growth)
         if len(self._times) < 4:
             return self.width
 

@@ -70,22 +70,29 @@ def online_value(model, obs, state, step, fresh_ids, *, peek=False, kv=None):
         if len(ids):
             moved.index_copy_(0, ids, tags.index_select(0, ids))
         tags.copy_(moved)
-    chunk = kv.chunk if kv is not None and not peek else 128
+    # A bootstrap peek must not consume a frame or edit the live cache.
+    if peek:
+        kv = None
+    full = len(ids) == len(state)
+    chunk = kv.chunk if kv is not None else 128
     for start in range(0, len(ids), chunk):
-        rows = ids[start:start + chunk]
-        active = state.index_select(0, rows)
-        active[:, c.cache_state_dim + c.memory_dim] = c.frame_stride
-        token = c.memory_encoder(x.index_select(0, rows))
-        c._pose_step = step.index_select(0, rows)
-        current, updated, chosen = c._backbone_step(
-            token, active[None], return_choice=True,
-            kv=kv.rows(c, rows) if kv is not None and not peek else None)
-        choices.index_copy_(0, rows, chosen)
-        if peek:
-            readout.index_copy_(0, rows, current)
+        part = slice(start, start + chunk)
+        rows = part if full else ids[part]
+        if kv is not None:
+            active = state
         else:
+            active = state[part].clone() if full else state.index_select(0, rows)
+            active[:, c.cache_state_dim + c.memory_dim] = c.frame_stride
+        token = c.memory_encoder(x[rows])
+        c._pose_step = step[rows]
+        current, updated, chosen = c._backbone_step(
+            token, active[None], return_choice=True, kv=kv.rows(c, rows) if kv is not None else None)
+        choices[rows] = chosen
+        if peek:
+            readout[rows] = current
+        elif kv is None:
             # readout is a view of the same storage and receives this update.
-            state.index_copy_(0, rows, updated[0])
+            state[rows] = updated[0]
         del active, updated
     value = c.module(c._head_input(readout, c.residual_encoder(x))).squeeze(-1)
     return value, state, choices

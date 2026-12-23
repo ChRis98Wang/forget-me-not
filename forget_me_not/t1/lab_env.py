@@ -8,7 +8,7 @@ import warp as wp
 from . import challenges, depth, domain, gait, lab_rays, lab_task, lab_tof, route, stair_speed, waypoint
 from .env import _BASE_TURN, _CAMERA_STEPS, _layout, _scene
 from .lab_physics import Physics
-from . import precision_terrain as terrain, precision_walk as walk
+from . import precision_heights, precision_terrain as terrain, precision_walk as walk
 
 
 @contextmanager
@@ -36,6 +36,7 @@ class LabEnv:
         self.walk = cfg.get("precision_walk", False)
         if self.walk:
             self.field = terrain.Field(count, device, seed)
+            self.clearance = None
         self.enhanced = lab_tof_mode == "enhanced"
         if lab_tof_mode not in ("v25", "enhanced") or cfg.get("camera") != "tof_v25":
             raise ValueError("Isaac Lab T1 requires the fixed tof_v25 camera")
@@ -53,7 +54,8 @@ class LabEnv:
                  if self.challenge else _layout(rng))
         if self.walk:
             boxes = np.tile([0., 0., .01, .01, -1.], (terrain.SLOTS, 1))
-        self.layouts = np.broadcast_to(boxes, (count, *boxes.shape)).astype(np.float32)
+        else:
+            self.layouts = np.broadcast_to(boxes, (count, *boxes.shape)).astype(np.float32)
         self.stones = np.zeros(count, bool)
         self.ticks = np.zeros(count, np.int64)
         m = _scene(boxes, self.challenge, rolling=self.dr is not None)
@@ -74,7 +76,8 @@ class LabEnv:
         allocate(torch.int32, steps=(), waited=(), stage=())
         if self.walk:
             walk.init(self.task, device, seed)
-            allocate(torch.float32, goal=(2,), goal_yaw=(), twist=(3,), length=(), best=(), remaining=(),
+            allocate(torch.float32, layout=(terrain.SLOTS, 5), goal=(2,), goal_yaw=(), twist=(3,),
+                     length=(), best=(), remaining=(),
                      cap=(), cmd_hist=(3, 3), cmd_bias=(3,), since_landing=(2,), clean_distance=())
             allocate(torch.bool, initial_blind=(), dirty=(), touched=(2,), rear_active=(2,))
             allocate(torch.int32, toy_object=(terrain.SLOTS,), air=(2,), walk_level=())
@@ -144,7 +147,9 @@ class LabEnv:
             else:
                 dst[name].index_copy_(0, ids, self.tensor(values[lanes]))
 
-        update(s, "layout", self.layouts)
+        # The periodic field writes its physical slots directly on device.
+        if not self.walk:
+            update(s, "layout", self.layouts)
         update(s, "stones", self.stones)
         if self.walk:
             level = challenges.toy_level(cfg["difficulty"])
@@ -199,11 +204,12 @@ class LabEnv:
                                                -obs["proprio"][:, 5], forward_cap=s["cap"],
                                                previous=s["speed"])
             s["walk_cmd"] = gait.walk_blend(task.xp, s["twist"], requested)
-            # A partial reset recomputes this observation for all rows, including
-            # non-reset rows whose camera is due on that same control tick.
-            fresh_ids = self.tensor(np.flatnonzero(self.ticks % _CAMERA_STEPS == 0)) if reset else ids
-            obs["clearance"] = walk.labels(task, obs["pose"][:, :3], obs["pose"][:, 3],
-                                           s["layout"], fresh_ids)
+            # A partial reset replaces only the affected camera frames. Reuse
+            # any other fresh labels already computed on this control tick.
+            previous = self.clearance if reset and len(ids) < self.count else None
+            self.clearance = precision_heights.foot_clearance(
+                task, obs["pose"][:, :3], obs["pose"][:, 3], s["layout"], ids, previous)
+            obs["clearance"] = self.clearance
         elif task.waypoint:
             s.update(wp_command=obs["command"], wp_cruise=task.cruise(s, obs))
         if task.stair_velocity:
@@ -324,3 +330,4 @@ class LabEnv:
 
     def close(self):
         self.physics = self.state = self.visual = self.params = None
+        self.clearance = self.field = None

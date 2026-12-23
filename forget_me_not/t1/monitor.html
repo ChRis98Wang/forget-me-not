@@ -821,7 +821,16 @@ function memoryMetrics(a,one=false){
   [one?'显存预算':'末轮显存预算',a.cuda_budget_mib===0?'未启用':unit(a.cuda_budget_mib,' MiB')],
   [one?'采样 K/V 缓存':'末轮采样 K/V 缓存',unit(a.rollout_kv_mib,' MiB',1)],
   [one?'Torch 显存峰值':'Torch 峰值记录最大值',unit(a.peak_cuda_mib,' MiB')],
-  [one?'设备显存占用':'设备占用记录最大值',unit(a.device_used_mib,' MiB')]
+  [one?'设备显存占用':'设备占用记录最大值',unit(a.device_used_mib,' MiB')],
+  ...(ok(a.device_sample_max_mib)?[
+   [one?'实际显存预算':'末轮实际显存预算',unit(a.effective_budget_mib,' MiB')],
+   ['Torch 保留峰值',unit(a.torch_reserved_peak_mib,' MiB')],
+   ['整卡阶段采样最大值',unit(a.device_sample_max_mib,' MiB')],
+   ['整卡峰值估计',unit(a.device_peak_estimate_mib,' MiB')],
+   ['整卡采样超预算轮数',fmt(a.budget_exceeded)],
+   ['整卡估计超预算轮数',fmt(a.budget_risk)],
+   ['预先减小微批轮数',fmt(a.budget_downshift)]
+  ]:[])
  ];
 }
 function timingMetrics(a,one=false){
@@ -830,6 +839,10 @@ function timingMetrics(a,one=false){
   ok(a.rollout_samples)&&a.rollout_samples!==65536?'样本数不同':ok(a.ppo_planned_steps)&&a.ppo_planned_steps!==8?'计划更新数不同':'缺少记录';
  return [
   [one?'采样步数':'末轮采样步数',fmt(a.rollout_samples)],
+  ...(a.walk_measured_rows?[
+   ['20 GiB · 32,768 步 × 8 次更新合格轮数',fmt(a.walk_full_rows)+' / '+fmt(a.walk_measured_rows)],
+   ['合格样本 / 全部稳定轮耗时',unit(a.walk_full_samples_per_s,' 步/秒',1)]
+  ]:[]),
   ['采样 + 更新',unit(a.iteration_s,' s',3)],['整轮含落盘',unit(a.wall_iteration_s,' s',3)],
   ['65,536 步 × 8 次更新 · 目标 ≤2 s',ok(a.wall_iteration_s)||ok(rows)?result:'—'],
   ['基准轮完整更新 / 可核验',!one&&rows?fmt(full)+' / '+fmt(rows):'—'],
@@ -1211,7 +1224,7 @@ function reportBody(r,width){
   toyDiagnostics('单轮 · ',t);
  }
  if(!r.sampleOnly)values('训练设置',[['引擎',s.engine],['网络',s.profile||r.profile],['并行环境',fmt(r.num_envs)],['步数',s.steps],['epochs',s.epochs],['minibatches',s.minibatches],['学习率',s.lr],['目标 KL',s.target_kl],['种子',s.seed]]);
- if(!r.sampleOnly)values('任务设置',[['奖励',precision(r)?'全向精准落足':s.toy_objective==='footprint_v3'?'分段避障 v3':s.toy_corridor?'足迹预判 v2':null],['物理随机化',s.dr_preset],['视觉随机化',s.vision_dr],['ToF 采样',s.lab_tof],['视觉强度',pct(l.vision_ramp)],['标称速度',unit(s.speed,' m/s',2)],['自适应速度',s.adaptive_speed===undefined?null:s.adaptive_speed?'开':'关']]);
+ if(!r.sampleOnly)values('任务设置',[['奖励',precision(r)?(s.toy_objective==='omni_footprint_v2'?'全向精准落足 v2':'全向精准落足 v1'):s.toy_objective==='footprint_v3'?'分段避障 v3':s.toy_corridor?'足迹预判 v2':null],['物理随机化',s.dr_preset],['视觉随机化',s.vision_dr],['ToF 采样',s.lab_tof],['视觉强度',pct(l.vision_ramp)],['标称速度',unit(s.speed,' m/s',2)],['自适应速度',s.adaptive_speed===undefined?null:s.adaptive_speed?'开':'关']]);
  if(!r.sampleOnly)values('采样设置',rolloutSettings(s));
  values('课程',[['课程数据轮次',l.course_step!==r.step?fmt(l.course_step):null],['等级',level(l.level)],['难度',stageInfo(r)],['本段等级',spread(a.level_min,a.level_max)],[previousWindow(l),pct(l.last_window_rate)],['当前窗口',ok(l.window_episodes)&&ok(l.window_wins)?`${fmt(l.window_wins)}/${fmt(l.window_episodes)} 胜`:'—'],['晋级门槛',pct(l.promotion_threshold)],['连续达标',l.promotion_streak]]);
  const goal=windowGoal(r);

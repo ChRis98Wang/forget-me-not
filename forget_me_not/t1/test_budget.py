@@ -46,6 +46,52 @@ class CudaBudgetTest(unittest.TestCase):
         self.cuda.memory_allocated.return_value = 8 * GIB
         self.assertFalse(budget.can_fit(0))
 
+    def test_phase_peaks_distinguish_sampled_pressure_from_estimate(self):
+        budget = CudaBudget("cuda:2", 20)
+        budget.start_rollout()  # whole card 11, outside 3
+        self.cuda.max_memory_allocated.return_value = 15 * GIB
+        self.cuda.max_memory_reserved.return_value = 16 * GIB
+        self.cuda.mem_get_info.return_value = (11 * GIB, 24 * GIB)  # now 13, outside 5
+        budget.start_ppo()
+        self.assertEqual(budget.ppo_base_mib, 5 * 1024)
+        self.assertEqual(budget.torch_limit_mib, 14 * 1024)
+        self.cuda.max_memory_allocated.return_value = 12 * GIB
+        self.cuda.max_memory_reserved.return_value = 14 * GIB
+        self.cuda.mem_get_info.return_value = (12 * GIB, 24 * GIB)
+        row = budget.report()
+        self.assertEqual(row["peak_cuda_mib"], 15 * 1024)
+        self.assertEqual(row["torch_reserved_peak_mib"], 16 * 1024)
+        self.assertEqual(row["device_used_mib"], 12 * 1024)
+        self.assertEqual(row["device_sample_max_mib"], 13 * 1024)
+        self.assertEqual(row["device_peak_estimate_mib"], 21 * 1024)
+        self.assertEqual((row["budget_exceeded"], row["budget_risk"]), (0, 1))
+        self.assertEqual(self.cuda.reset_peak_memory_stats.call_count, 2)
+        self.cuda.mem_get_info.return_value = (3 * GIB, 24 * GIB)
+        self.assertEqual(budget.report()["budget_exceeded"], 1)
+
+    def test_persistent_whole_card_overrun_blocks_next_phase(self):
+        budget = CudaBudget("cuda", 20)
+        self.cuda.mem_get_info.return_value = (3 * GIB, 24 * GIB)
+        with self.assertRaisesRegex(ValueError, "20480 MiB budget"):
+            budget.start_rollout()
+        self.cuda.empty_cache.assert_called_once()
+        self.cuda.reset_peak_memory_stats.assert_not_called()
+        self.cuda.mem_get_info.side_effect = [(3 * GIB, 24 * GIB), (6 * GIB, 24 * GIB)]
+        budget.start_rollout()
+        self.cuda.reset_peak_memory_stats.assert_called_once()
+
+    def test_budget_above_physical_capacity(self):
+        self.cuda.mem_get_info.return_value = (5 * GIB, 16 * GIB)
+        self.cuda.max_memory_reserved.return_value = 9 * GIB
+        self.cuda.max_memory_allocated.return_value = 8 * GIB
+        budget = CudaBudget("cuda", 20)
+        budget.start_rollout()
+        budget.start_ppo()
+        row = budget.report()
+        self.assertEqual((row["cuda_budget_mib"], row["effective_budget_mib"]), (20480, 16384))
+        self.assertEqual(row["torch_limit_mib"], 12288)
+        self.assertEqual(row["budget_risk"], 0)
+
     def test_invalid_backend_budget_and_no_room(self):
         for device, gib in (("cpu", 20), ("cuda", 1), ("cuda", float("inf")), ("cuda", float("nan"))):
             with self.subTest(device=device, gib=gib), self.assertRaises(ValueError):
@@ -95,6 +141,18 @@ class BudgetTunerTest(unittest.TestCase):
         tuner = BudgetTuner(128, 256, tuned=True)
         self.assertEqual(tuner.observe(dict(batch_retries=1, batch_envs_used=64)), 64)
         self.assertEqual(tuner.limit, 64)
+
+    def test_preflight_shrinks_already_tuned_width_before_oom(self):
+        tuner = BudgetTuner(128, 256, tuned=True)
+        self.assertEqual(tuner.fit_before_update(5000, 16000), 128)
+        tuner.observe(dict(batch_envs_used=128, batch_retries=0, ppo_steps=8,
+                           ppo_base_mib=5000, ppo_peak_mib=13000))
+        self.assertEqual(tuner.fit_before_update(5000, 16000), 128)
+        width = tuner.fit_before_update(5000, 10000)
+        self.assertTrue(0 < width < 128)
+        self.assertLessEqual(5000 + 8000 * width / 128 * 1.15, 10000)
+        self.assertEqual(tuner.fit_before_update(5000, 16000), width)
+        self.assertEqual(tuner.fit_before_update(5000, 5001), 1)
 
     def test_single_width_and_non_power_of_two_limit(self):
         self.assertTrue(BudgetTuner(4, 4).finished)
