@@ -217,16 +217,25 @@ class ActiveToF:
         self.previous = torch.full((count, *_POLICY), _FAR, device=device, dtype=torch.float32)
         self.params = {}
 
-    def reset(self, mask, control_steps=0):
+    def reset(self, mask, control_steps=0, *, packed=False):
         """Resample V25 parameters for reset rows, returning the full NumPy arrays."""
         mask = np.asarray(mask, bool)
         p = self.episodes.reset(mask, control_steps)
-        ids = torch.as_tensor(np.flatnonzero(mask), device=self.ids.device)
+        ids = torch.from_numpy(np.flatnonzero(mask)).to(self.ids.device, non_blocking=packed)
         self.steps.index_fill_(0, ids, 0)
         self.previous.index_fill_(0, ids, _FAR)
-        for k in ("key", "latency", "strength", "scale", "sigma", "hole_fraction", "pixel_drop"):
-            values = p[k].view(np.int32) if k == "key" else p[k]
-            self.params[k] = torch.as_tensor(values, device=self.ids.device)
+        fields = ("key", "latency", "strength", "scale", "sigma", "hole_fraction", "pixel_drop")
+        if packed:
+            # One independent host snapshot per reset. Preserve all 32 bits
+            # of each RNG key instead of converting it to a float value.
+            bits = np.stack([p[k].view(np.int32) for k in fields])
+            rows = torch.from_numpy(bits).to(self.ids.device, non_blocking=True)
+            for k, row in zip(fields, rows.unbind()):
+                self.params[k] = row if k in ("key", "latency") else row.view(torch.float32)
+        else:
+            for k in fields:
+                values = p[k].view(np.int32) if k == "key" else p[k]
+                self.params[k] = torch.as_tensor(values, device=self.ids.device)
         return p
 
     def _ids(self, ids):

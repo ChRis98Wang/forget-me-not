@@ -79,10 +79,14 @@ class SyncReader(nn.Module):
         return held + self.out((weights[..., None] * value).sum(-2))
 
     def online(self, actor, state, held, sensors, age_s):
-        cache, flags, _, _ = actor._unpack(state[None])
-        recent = cache[:, -1, -RECENT:]
+        # Flat state starts with [layer, slot, channel] followed by flags.
+        # View only the last layer's recent slots. _unpack would also run
+        # round/clamp on the camera counter, unused in a read-only query.
+        end = actor.cache_state_dim - actor.memory_length
+        recent = state[:, end - RECENT * actor.d_model:end].view(-1, RECENT, actor.d_model)
+        flags = state[:, actor.cache_state_dim - RECENT:actor.cache_state_dim]
         pose = actor._split_pose(state)[:, :, -RECENT:].transpose(1, 2)
-        return self(held, sensors, age_s, recent, pose, flags[:, -RECENT:] > .5)
+        return self(held, sensors, age_s, recent, pose, flags > .5)
 
     def replay(self, held, sensors, age_s, cache, flags, tags, new_tokens, optical,
                valid, frame_ep, index, episode, motion):

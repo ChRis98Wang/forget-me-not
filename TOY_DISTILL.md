@@ -25,6 +25,27 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 
 若旧版在 `wp.capture_begin` 报 `Warp error: unknown stream`，更新本蒸馏分支并用新进程重跑上面的短测。相机构建 BVH 和渲染深度图都复用物理仿真已绑定的 Warp 流。默认 GPU 短测在两张地图上分别验证物理图，当前 Toy 版本每张地图执行 60 个物理步，其中 5 步预热，`physics_replays_this_iter` 应为 55。请保持 `--lab-graph` 开启。
 
+## 24 GiB 卡上的 Trot 蒸馏扩容
+
+在更新后的 FMN 蒸馏分支根目录运行。沿用原来的 `TOY_ROOT`，将 `CUDA_VISIBLE_DEVICES` 指向已分配的空闲卡。示例按原存档目录在 `runs/` 下编写。仅当原任务用过 `--robot-mesh-dir` 时，才需补上同一资产目录。
+
+```bash
+: "${TOY_ROOT:?请设置 Toy C-DR 目录}" "${CUDA_VISIBLE_DEVICES:?请指定一张空闲卡}"
+RUN="$PWD/runs/fmn-trot-precision-gpu4-1798006129"
+./t1.sh lab toys-distill-scale --toy-root "$TOY_ROOT" --from-run "$RUN" \
+  --out "${RUN}-20g" --target-gib 20 --until 5000
+```
+
+脚本只读一次原目录的 `latest.pt`，校验 `frozen_teacher.pt` 的散列。它从 1024 个环境开始，按 128 个环境为单位搜索 256 至 4096 个环境。每档在单独进程内用相同起点试训 4 轮，包含物理仿真、相机、教师、学生采样、完整回放和反传。第一轮计入显存，速度取后 3 轮中位数。候选档若有数值故障、无效样本或缺少物理图回放，检查会报错。显存不足会缩小批次重新试跑。教师图捕获失败会打印错误并改用独立的新进程重测，保留物理图。
+
+目标是训练时整张独占卡接近 20 GiB。每轮采样结束和更新结束各读取一次设备占用，覆盖 Torch、Warp、仿真及卡上其他进程。取各次读数最大值，优先在 19 至 20 GiB 内选环境步/秒最高的实测档，至少留 1.5 GiB。若没有命中就选预算内占用最接近目标的已测档。没有安全档会停止。未预占显存，测点之间的瞬时峰值和后续高难度场景仍可能超出测得范围。卡上若有其他大进程，请先换空卡。
+
+选档后会从原始快照在新目录续训。可加 `--tune-only` 仅选档和准备目录。新目录的 `sizing.json` 含各档结果和后续恢复命令 `resume`。不会覆盖已存在的输出目录。续训保留网络、优化器、辅助头、冻结教师、课程窗口、随机域与接管日程。历史步数按原并行度累计。试跑产生的梯度与回合均丢弃。与正常恢复一样，重建仿真和记忆状态。增加环境后每次更新的样本变多，每张地图可能更快积累两个过关窗口，实际训练轨迹会变化。对比时看同档、同时间的纯学生出界率、轻碰达标率与有效步数。
+
+原有 `toys-distill` 命令也可以只加 `--fast-distill --profile-every 25`，在原并行度做对照。快速路径的学生回放默认每块 64 个环境，支持 `--batch-envs 32` 等显式设置。采样只更新活跃记忆，回放只保存真实送达的深度帧。CUDA 下默认启用融合 V25 和教师规划、辅助监督两张确定性图，保留原物理图。可分别加 `--no-fused-tof` 或 `--no-teacher-graph` 排查。原始评估、上机输入、相机采样率和记忆容量保持不变。
+
+在 `metrics.jsonl` 查看分段时间 `sample_camera_s`、`sample_student_s`、`sample_teacher_s`、`sample_env_s`、`sample_other_s` 和 `update_s`。采样分段含该时间段内的等待，环境段含物理仿真、重置和辅助监督。整卡用量见 `device_sample_used_mib` 和 `device_update_used_mib`，Torch 单轮分配与保留峰值见 `torch_peak_mib` 和 `torch_reserved_peak_mib`。教师与监督回放次数见 `teacher_graph_replays_this_iter` 和 `label_graph_replays_this_iter`。
+
 ## 高速 Trot 学生，网格深度与时间同步
 
 新实验 `trot-precision-sync` 和原 `trot-precision` 共用冻结教师、升档规则和采样预算。同步版还改变了相机、记忆读取、航点误差和摩擦锥。两组比较只能判断组合效果。要单独测自身遮挡，可在两个新目录分别带和不带 `--robot-mesh-dir`，固定其余参数。

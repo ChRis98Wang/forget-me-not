@@ -12,7 +12,8 @@ from .packed import integrated_steps, packed_replay
 def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_weight=1.,
                *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1.):
     # Keep privileged tensors outside the actor, including during replay.
-    inputs = {k: batch[k] for k in ("proprio", "command", "depth", "fresh", "done", "choice")}
+    depth = "depth_frames" if "depth_frames" in batch else "depth"
+    inputs = {k: batch[k] for k in ("proprio", "command", depth, "fresh", "done", "choice")}
     if getattr(model, "sync_read", False):
         inputs["depth_age_s"] = batch["depth_age_s"]
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
@@ -133,6 +134,8 @@ def update_student(model, optimizer, initial, batch, batch_envs=16, *, heads=Non
     # Only the final bootstrap is lane-major. It has already been consumed.
     data = {k: v.detach() for k, v in batch.items() if k != "bootstrap"}
     arrivals = fresh.sum(0)
+    if "depth_frames" in batch and len(batch["depth_frames"]) < max(1, int(arrivals.max())):
+        raise ValueError("ToF buffer does not contain every fresh frame")
     # Normalize each loss over the whole rollout, independently of splits
     # and of asynchronous camera arrival counts.
     frame_count = int((fresh & valid).sum())

@@ -48,6 +48,10 @@ class JointControl(LegControl):
         self.foothold_labels = foothold
         self.terrain_labels, self.contact_labels = terrain, contact
         self.risk = None
+        self.fast_distill = False
+        self.label_graph = None
+        self.pending_plan = None
+        self.last_reset_ids = None
         lo, hi = leg_ik.limits(wired.lo)
         self.lo = torch.maximum(wired.lo, lo.flatten())
         self.hi = torch.minimum(wired.hi, hi.flatten())
@@ -56,6 +60,11 @@ class JointControl(LegControl):
         return getattr(self._wired, name)
 
     def reset(self, env_ids=None):
+        self.pending_plan = None
+        if env_ids is None or isinstance(env_ids, slice):
+            ids = torch.arange(self.n, device=self.device)
+            env_ids = ids if env_ids is None else ids[env_ids]
+        self.last_reset_ids = env_ids
         self.did_reset = True
         super().reset(env_ids)
 
@@ -68,16 +77,30 @@ class JointControl(LegControl):
         self._lab_ctrl[ids] = home
         self.feedback.previous_target[ids] = home
 
+    @torch.no_grad()
+    def plan_inputs(self):
+        """Reuse the camera pose for feedback, preserving Lab's post-reset sample."""
+        before = self.state()
+        if self.feedback is None:
+            return before, before
+        if self._observed is None:
+            self._observed = self.feedback.observe(before)
+        return self._observed, before
+
     def process_actions(self, angles):
         self.did_reset = False
-        self.before = self.state()
-        self.policy_state()
+        self.last_reset_ids = None
+        pending, self.pending_plan = self.pending_plan, None
+        self.before = self.state() if pending is None else pending[0]
+        if pending is None:
+            self.policy_state()
         self._observed = None
         self.target = angles.clamp(self.lo, self.hi)
         if self.labels:
             # Only the frozen teacher reads these buffers. Carry its plan
             # from the true pre-step pose, as in the original Task.reward.
-            self.held = world_reference.prepare(self.task, self.before, self.phase, self.held, route=self.route)
+            self.held = (world_reference.prepare(self.task, self.before, self.phase, self.held, route=self.route)
+                         if pending is None else pending[1])
             self.prev = encode_command(self, self.target)
         self._commands = self.feedback.command_sequence(self.target)
         self.episodes.begin_step()
@@ -90,6 +113,21 @@ class JointControl(LegControl):
         # termination guards since training continues through contact.
         self.episodes.observe_peaks(self.fast_contacts.toy_peaks)
         return self.fast_contacts.forces.clone()
+
+    @torch.no_grad()
+    def _label_step(self, before, after, held, contact_s):
+        """Training labels only. The scene, its maps and the risk head are frozen."""
+        targets = {}
+        if self.foothold_labels:
+            from .distill_aux import foothold_label
+            delta, valid = foothold_label(held, before[1])
+            targets.update(foothold_delta=delta, foothold_valid=valid)
+        if self.terrain_labels or self.contact_labels:
+            targets.update(supervision_targets(
+                self.task, before, after, {"toy_contact_s": contact_s}, terrain=self.terrain_labels,
+                contact=self.contact_labels, risk=self.risk, fast=self.fast_distill,
+            ))
+        return targets
 
     def finish_step(self):
         sample = self.accum + self.sample_forces()
@@ -108,15 +146,10 @@ class JointControl(LegControl):
                          target_blocked=torch.zeros_like(done))
         if self.foot_observer is not None:
             self.info.update(self.foot_observer(self, after, forces, sample[:, :4, 3] > 0))
-        if self.foothold_labels:
-            from .distill_aux import foothold_label
-            delta, valid = foothold_label(self.held, self.before[1])
-            self.info.update(foothold_delta=delta, foothold_valid=valid)
-        if self.terrain_labels or self.contact_labels:
-            self.info.update(supervision_targets(
-                self.task, self.before, after, episode, terrain=self.terrain_labels,
-                contact=self.contact_labels, risk=self.risk,
-            ))
+        if self.foothold_labels or self.terrain_labels or self.contact_labels:
+            inputs = self.before, after, self.held, episode["toy_contact_s"]
+            self.info.update(self._label_step(*inputs) if self.label_graph is None
+                             else self.label_graph.run(self._label_step, *inputs))
         # Lab checks finite reward/forces before auto-reset. Expose invalid
         # state to its quarantine path even though we never optimize reward.
         sentinel = self.qpos.sum(-1) * 0. + self.qvel.sum(-1) * 0.

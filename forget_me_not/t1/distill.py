@@ -58,7 +58,7 @@ def _schedule(parser, args):
     if args.layout_iters is None:
         args.layout_iters = 100 // scale
     if args.batch_envs is None:
-        args.batch_envs = 32 // scale
+        args.batch_envs = 64 if args.fast_distill else 32 // scale
     if args.teacher_only_iters is None:
         args.teacher_only_iters = math.ceil(250 / scale)
     if args.anneal_iters is None:
@@ -116,6 +116,14 @@ def options(argv=None):
                         help="ToF seeds per layout (new runs) or legacy shifted lanes. Student eval defaults to the checkpoint.")
     parser.add_argument("--device", choices=("cuda:0", "cpu"), default="cuda:0")
     parser.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--fast-distill", action="store_true",
+                        help="Batch frozen plans, update live memories in place and replay larger student chunks")
+    parser.add_argument("--teacher-graph", action=argparse.BooleanOptionalAction, default=None,
+                        help="Capture deterministic teacher plans and supervision on CUDA (default with --fast-distill)")
+    parser.add_argument("--fused-tof", action=argparse.BooleanOptionalAction, default=None,
+                        help="Fuse V25 camera processing on CUDA (default with --fast-distill)")
+    parser.add_argument("--profile-every", type=int, default=0,
+                        help="Time sampling stages in the first and every Nth training iteration (0 disables)")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--toys", type=int, help="Fixed toy count. Omit for a course from 4 or evaluation at 64.")
     parser.add_argument("--course-max-toys", type=int, choices=(80, 96),
@@ -131,7 +139,7 @@ def options(argv=None):
     parser.add_argument("--num-envs", type=int)
     parser.add_argument("--until", type=int, help="Total student iterations")
     parser.add_argument("--steps", type=int, help="Rollout length (32 normally, 128 for the Trot preset)")
-    parser.add_argument("--batch-envs", type=int, help="Replay lanes per chunk (32 normally, 8 at Trot 128)")
+    parser.add_argument("--batch-envs", type=int, help="Replay lanes per chunk (32 normally, 8 at Trot 128, 64 with --fast-distill)")
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--terrain-weight", type=float, help="Training-only foot height loss (new runs: 0.02)")
     parser.add_argument("--foothold-weight", type=float,
@@ -160,6 +168,19 @@ def options(argv=None):
             parser.error("--select-teacher requires multiple --teacher files, >=2 layouts and no --toys")
         args.eval_teacher = True
     args.eval = args.eval_teacher or args.eval_student is not None
+    if args.profile_every < 0:
+        parser.error("--profile-every must be nonnegative")
+    if args.eval and (args.fast_distill or args.teacher_graph or args.fused_tof or args.profile_every):
+        parser.error("Distillation optimizations are for training only. Evaluation uses the reference path")
+    fast_gpu = args.fast_distill and args.device.startswith("cuda")
+    if args.teacher_graph is None:
+        args.teacher_graph = fast_gpu
+    if args.teacher_graph and not fast_gpu:
+        parser.error("--teacher-graph requires --fast-distill on CUDA")
+    if args.fused_tof is None:
+        args.fused_tof = fast_gpu and args.vision_dr == "v25"
+    if args.fused_tof and (args.vision_dr != "v25" or not args.device.startswith("cuda")):
+        parser.error("--fused-tof requires V25 on CUDA")
     if args.robot_mesh_dir is not None and (args.eval_teacher or not (
             args.preset == SYNC_PRESET or args.eval_student or args.ppo_from or args.init_student or args.resume)):
         parser.error("--robot-mesh-dir requires a sync student")
@@ -796,6 +817,8 @@ def train(args, root):
         config["vision_seed_mode"] = vision_seed_mode
     optimizer = heads = writer = env = stream = None
     start = 0
+    previously_collected = 0
+    scale_origin = None
     if not args.resume or "teacher_toys" in saved:
         config["teacher_toys"] = teacher.toys
     if not args.resume or "teacher_speed" in saved:
@@ -824,6 +847,8 @@ def train(args, root):
         if config != saved:
             raise ValueError("Teacher, robot, schedule or training configuration changed. Use a new directory")
         start = ck["iteration"]
+        previously_collected = ck.get("steps_collected", start * args.num_envs * args.steps)
+        scale_origin = ck.get("scale_origin")
         if course:
             if course.layout_steps >= args.layout_iters or course.promoted_at > start:
                 raise ValueError("Invalid saved course timing")
@@ -872,7 +897,9 @@ def train(args, root):
                 _model_limits(model, env.legs)
                 stream = Stream(env, teacher, model, seed, args.vision_dr,
                                 demo_fraction=args.demo_fraction, vision_seed_mode=vision_seed_mode,
-                                heavy_probability=heavy if args.progressive_dr else None, ppo=ppo)
+                                heavy_probability=heavy if args.progressive_dr else None, ppo=ppo,
+                                fast_distill=args.fast_distill, teacher_graph=args.teacher_graph,
+                                fused_tof=args.fused_tof)
 
             env.begin_rollout(iteration)
             beta = probability(args, iteration) if ppo is None else 0.
@@ -880,13 +907,19 @@ def train(args, root):
                 beta = max(beta, course.teacher_floor(iteration, args.steps if args.preset else 32))
             model.eval()
             before = env.sim.replays
+            prior_graphs = stream.graph_replays() if args.teacher_graph else {}
+            profile = args.profile_every > 0 and (iteration == start + 1 or iteration % args.profile_every == 0)
+            if args.device.startswith("cuda"):
+                torch.cuda.reset_peak_memory_stats()
             t0 = time.perf_counter()
             control_steps = (iteration - 1) * args.steps
             if ppo is not None:
                 from .vision_dr import V25_RAMP_STEPS
                 control_steps += V25_RAMP_STEPS
-            initial, batch, scores = stream.collect(args.steps, control_steps, beta)
+            initial, batch, scores = stream.collect(args.steps, control_steps, beta, profile)
             _verify_graph(env, args.lab_graph, smoke_steps=args.steps if args.smoke else None)
+            if args.device.startswith("cuda"):
+                free_after_sample, total_bytes = torch.cuda.mem_get_info()
             t1 = time.perf_counter()
             model.train()
             metrics = update_student(model, optimizer, initial, batch, args.batch_envs,
@@ -899,6 +932,18 @@ def train(args, root):
             if args.device.startswith("cuda"):
                 torch.cuda.current_stream().synchronize()
             t2 = time.perf_counter()
+            speed = stream.clock.seconds() if profile else {}
+            if args.teacher_graph:
+                for key, count in stream.graph_replays().items():
+                    speed[key] = count - prior_graphs[key]
+            if args.device.startswith("cuda"):
+                free_after_update, _ = torch.cuda.mem_get_info()
+                speed.update(device_total_mib=round(total_bytes / 2**20, 1),
+                             device_sample_used_mib=round((total_bytes-free_after_sample) / 2**20, 1),
+                             device_update_used_mib=round((total_bytes-free_after_update) / 2**20, 1),
+                             torch_peak_mib=round(torch.cuda.max_memory_allocated() / 2**20, 1),
+                             torch_reserved_peak_mib=round(torch.cuda.max_memory_reserved() / 2**20, 1))
+            collected = previously_collected + (iteration - start) * args.num_envs * args.steps
             fraction = scores.pop("teacher_fraction")
             demos = scores.pop("teacher_only")
             domains = scores.pop("domain")
@@ -937,9 +982,12 @@ def train(args, root):
                           num_envs=args.num_envs, rollout=args.steps, elapsed_s=round(t2 - t0, 5),
                           student_only=scores, teacher_fraction=fraction,
                           physics_graph_replays=env.sim.replays, physics_replays_this_iter=env.sim.replays - before,
+                          fast_distill=args.fast_distill, fused_tof=args.fused_tof, teacher_graph=args.teacher_graph,
+                          batch_envs=args.batch_envs, planned_chunks=math.ceil(args.num_envs / args.batch_envs),
+                          **speed,
                           sample_s=round(t1 - t0, 5), update_s=round(t2 - t1, 5),
                           steps_per_second=round(args.num_envs * args.steps / (t2 - t0)),
-                          steps=iteration * args.num_envs * args.steps,
+                          steps=collected,
                           **env.fault_stats(), **metrics)
             line = json.dumps(record, allow_nan=False)
             with (args.out / "metrics.jsonl").open("a") as f:
@@ -957,6 +1005,9 @@ def train(args, root):
                 payload = dict(format=FORMAT, profile=args.profile, frequency=teacher.frequency, iteration=iteration,
                                config=config, student=model.state_dict())
                 resume = dict(**payload, optimizer=optimizer.state_dict())
+                resume["steps_collected"] = collected
+                if scale_origin is not None:
+                    resume["scale_origin"] = scale_origin
                 if heads is not None:
                     resume["auxiliary"] = heads.state_dict()
                 if course:

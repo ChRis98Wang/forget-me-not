@@ -9,6 +9,10 @@ import math
 import numpy as np
 import torch
 
+from forget_me_not.algorithms.modules.memory_backbones.odometer import (
+    MIRROR_STEP_SIGNS, lt_pose_move_torch,
+)
+
 from . import gait, waypoint
 from .depth import FAR, NEAR
 from .inference import T1Controller, _vector
@@ -56,6 +60,10 @@ class JointStudent(T1Policy):
         home, scale = _normalization(self.scale.device, self.scale.dtype)
         self.register_buffer("home", home.clone(), persistent=False)
         self.register_buffer("joint_scale", scale.clone(), persistent=False)
+        # Keep constants on the actor's device instead of constructing three
+        # CPU tensors and copying them to CUDA on every odometer tick.
+        self.register_buffer("_step_bound", home.new_tensor(self.actor.odometer_step_bounds[:3]), persistent=False)
+        self.register_buffer("_step_sign", home.new_tensor(MIRROR_STEP_SIGNS[:3]), persistent=False)
         if (lo is None) != (hi is None):
             raise ValueError("Supply both lower and upper actuator limits")
         if lo is None:
@@ -77,6 +85,39 @@ class JointStudent(T1Policy):
         """12 absolute joint angles in radians. Use clamp=False only for regression."""
         angles = self.home + self.joint_scale * mean
         return angles.clamp(self.lo, self.hi) if clamp else angles
+
+    def _sample_odometer(self, encoded, odo):
+        """Evaluate both reflected views in a single GRU gate, as in packed replay."""
+        a = self.actor
+        width = a.odometer_hidden_dim
+        h, mirrored, total, started = odo.split((width, width, 3, 1), -1)
+        both = a._side_odometer_gate(encoded, torch.cat((h, mirrored), 0))
+        raw = a.odometer_increment_scale * a.odo_head(both)[:, :3]
+        normal, reflected = (self._step_bound * (raw / self._step_bound).tanh()).chunk(2)
+        step = .5 * started * (normal + self._step_sign * reflected)
+        # The reference is stationary. Keep its integrated pose in the state
+        # even though the policy head consumes masked odometry.
+        total = lt_pose_move_torch(total, torch.cat((step, torch.zeros_like(step)), -1))
+        return step, torch.cat((*both.chunk(2), total, torch.ones_like(started)), -1)[None]
+
+    @torch.no_grad()
+    def sample_inplace(self, obs, state, fresh_ids):
+        """Consume one tick on private rollout storage. Snapshot once before collecting.
+
+        Each choice owns its storage for subsequent imitation or PPO replay.
+        The public act() used on the robot and during replay remains functional.
+        """
+        a = self.actor
+        if not (a.odometer_mirror and a.odometer_integrate == "lt_pose"
+                and a.odometer_reference_step == "none" and a.odometer_head_mask
+                and a.odometer_policy_input and a.odometer_gyro is None):
+            raise ValueError("In-place collection requires the standard T1 odometer")
+        mean, updated, aux = self._actor_tick(
+            obs["proprio"], obs["command"], obs["depth"], obs["fresh"], state,
+            fresh_ids=fresh_ids, depth_age_s=obs.get("depth_age_s"),
+            rollout_odometer=self._sample_odometer,
+        )
+        return mean, updated, aux["choice"]
 
 
 class JointController(T1Controller):

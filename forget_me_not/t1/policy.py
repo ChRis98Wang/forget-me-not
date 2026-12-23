@@ -145,6 +145,16 @@ class T1Policy(nn.Module):
         in fresh_ids (equivalent to fresh.nonzero().flatten().tolist()). This
         avoids a device-to-host synchronization on each CUDA control tick.
         """
+        return self._actor_tick(proprio, command, depth, fresh, state, replay_choice=replay_choice,
+                                fresh_ids=fresh_ids, depth_age_s=depth_age_s)
+
+    def _actor_tick(self, proprio, command, depth, fresh, state, *, fresh_ids, depth_age_s,
+                    replay_choice=None, rollout_odometer=None):
+        """JointStudent.sample_inplace owns mutable state and only needs mean and choice."""
+        inplace = rollout_odometer is not None
+        if inplace and (torch.is_grad_enabled() or state.requires_grad or replay_choice is not None):
+            raise ValueError("In-place sampling requires detached rollout state and no replay")
+        complete = state
         a = self.actor
         n = a.state_dim - a.odometer_side_state_dim
         if self.sync_reader is not None:
@@ -158,10 +168,13 @@ class T1Policy(nn.Module):
         # A tiny view would pin the whole 200-token state for every 50 Hz tick.
         if torch.is_grad_enabled():
             odo = odo.clone()
-        increments, next_odo = a._side_odometer_step(
-            torch.cat(x.chunk(2), dim=-1), odo[None], a.reference_step_input(p)
-        )
-        step = increments[:, :3]
+        if inplace:
+            step, next_odo = rollout_odometer(x, odo)
+        else:
+            increments, next_odo = a._side_odometer_step(
+                torch.cat(x.chunk(2), dim=-1), odo[None], a.reference_step_input(p)
+            )
+            step = increments[:, :3]
         tail = ()
         if self.sync_reader is not None:
             window = torch.cat((history.view(-1, HISTORY, 3), step.detach()[:, None]), 1)
@@ -179,9 +192,12 @@ class T1Policy(nn.Module):
         residual = a.residual_encoder(features)
         if count:
             token = a.memory_encoder(features if full else features.index_select(0, ids))
-            # Only change the counter on a private copy. index_select already
-            # returns independent storage for asynchronous arrivals.
-            active = memory.clone() if full else memory.index_select(0, ids)
+            # Only rollout owns the full input. Gather from contiguous rows
+            # to avoid materializing a contiguous bank for a sparse arrival.
+            if full:
+                active = memory if inplace else memory.clone()
+            else:
+                active = complete.index_select(0, ids)[:, :n] if inplace else memory.index_select(0, ids)
             active[:, a.cache_state_dim + a.memory_dim] = a.frame_stride
             a._pose_step = step.detach() if full else step.detach().index_select(0, ids)
             entry_pose = None
@@ -194,16 +210,25 @@ class T1Policy(nn.Module):
                 token, active[None], sequence_grad=True, return_choice=True,
                 replay_choice=replay_choice, entry_pose=entry_pose,
             )
+        if inplace:
+            updated = complete
+            updated[:, n:].copy_(torch.cat((next_odo[0], vision, *tail), -1))
         if full:
             # The backbone already advanced every pose and produced every row.
-            updated = torch.cat((new[0], next_odo[0], vision, *tail), -1)
+            if inplace:
+                memory.copy_(new[0])
+            else:
+                updated = torch.cat((new[0], next_odo[0], vision, *tail), -1)
             choice = selected
         else:
-            # Hold the cache and move pose tags on non-camera ticks. Assemble
-            # once, then patch any fresh rows before using the new tensor.
+            # Between camera arrivals only pose tags and the small state tail
+            # change. Never rewrite the held Transformer bank in rollout.
             valid = memory[:, a.cache_state_dim - a.memory_length:a.cache_state_dim] > .5
             tags = pose_advance_torch(a._split_pose(memory), step.detach()) * valid[:, None]
-            updated = torch.cat((memory[:, :-3*a.memory_length], tags.flatten(1), next_odo[0], vision, *tail), -1)
+            if inplace:
+                a._split_pose(memory).copy_(tags)
+            else:
+                updated = torch.cat((memory[:, :-3*a.memory_length], tags.flatten(1), next_odo[0], vision, *tail), -1)
             choice = p.new_zeros((len(p), a.long_term_length), dtype=torch.bool)
             if count:
                 updated[:, :n].index_copy_(0, ids, new[0])
@@ -213,6 +238,12 @@ class T1Policy(nn.Module):
             readout = readout.clone()
         if self.sync_reader is not None:
             readout = self.sync_reader.online(a, updated, readout, features[..., :-self.depth_dim], depth_age_s)
+        if inplace:
+            # Auxiliary labels are trained in packed replay. The T1 policy
+            # masks integrated odometry at the action head in both paths.
+            head = a._combine_memory(a._memory_features(readout), residual)
+            masked = head.new_zeros((len(head), a.odometer_width))
+            return a.module(torch.cat((head, masked), -1)), updated, {"choice": choice}
         head = a._with_estimate(a._head_input(readout, residual), increments)
         mean = a.module(head)
         aux = dict(height=a.aux_terrain_prediction, velocity=a.aux_odometry_prediction,

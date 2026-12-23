@@ -144,9 +144,58 @@ class Teacher:
         hold = legs.qpos[:, 7:].index_select(1, legs.actuated)
         return torch.where(legs.external_block[:, None], hold, target)
 
+    @torch.no_grad()
+    def plan_step(self, legs, measured, before, prev, phase, held, route, remaining, external_block):
+        """Compute both plans in one batch. All changing inputs are explicit for graph replay."""
+        from t1 import leg_ik, world_reference
+
+        task, agent = legs.task, legs.agent
+        if getattr(agent, "policy", None) is not self.policy or agent.task is not task:
+            raise RuntimeError("Bind the teacher to this Toy scene before requesting labels")
+        # Toy acts on delayed sensors but updates the next lock from the true
+        # state. Keep those rows independent even when a foot just lifted off.
+        states = tuple(torch.cat((sensor, actual)) for sensor, actual in zip(measured, before))
+        decision, next_held = world_reference.prepare(
+            task, states, torch.cat((phase, phase)), torch.cat((held, held)),
+            route=torch.cat((route, route)),
+        ).chunk(2)
+        obs = agent.proprio(measured, prev, phase, remaining, route=route)
+        residual = self.policy(obs, agent._scan(measured, obs, decision=decision))
+        encoded = world_reference.compose(task, measured, phase, decision, residual)[0]
+
+        # Same arithmetic as limit_action and task.targets, sharing the gait
+        # reference. Do not clamp the combined world IK action to [-1, 1].
+        upcoming = task.advance(phase)
+        nominal = task.gait.reference(upcoming)
+        lo, hi = leg_ik.limits(encoded)
+        bounded = encoded.clamp((lo.flatten() - nominal) / task.scale, (hi.flatten() - nominal) / task.scale)
+        target = (nominal + task.scale * bounded).clamp(legs.lo, legs.hi)
+        hold = before[4].index_select(1, legs.actuated)
+        angles = torch.where(external_block[:, None], hold, target)
+        return angles, next_held, ~task.gait.clock(upcoming)[0]
+
+
+def _swept_probes(task, before, after):
+    """Batch Toy's two whole-body FK passes and both swept clearance queries."""
+    from t1 import robot
+
+    p, rotation, q = (torch.cat((before[i], after[i])) for i in (0, 1, 4))
+    _, points, radii = robot.toy_probes(p, rotation, q, whole_body=True)
+    a, b = points.chunk(2)
+    # Match contact_geometry.sweep_with_endpoint. The first 20 probes
+    # also sample both quarter times. The remaining bodies use two times.
+    start, end = a[..., :20, :], b[..., :20, :]
+    coarse = torch.stack(((a + b) * .5, b), -3)
+    fine = torch.stack((torch.lerp(start, end, .25), torch.lerp(start, end, .75)), -3)
+    gaps = task.toy_field.query(torch.cat((coarse, fine), -2))
+    coarse_gap, fine_gap = gaps.split((radii.numel(), 20), -1)
+    coarse_gap = coarse_gap - radii
+    distal = torch.minimum(coarse_gap[..., :20], fine_gap - radii[:20])
+    return torch.cat((distal.amin(-2), coarse_gap[..., 20:].amin(-2)), -1)
+
 
 @torch.no_grad()
-def supervision_targets(task, before, after, episode, *, terrain, contact, risk):
+def supervision_targets(task, before, after, episode, *, terrain, contact, risk, fast=False):
     """Detached training labels for the executed interval, before auto-reset."""
     targets = {}
     if terrain:
@@ -167,7 +216,8 @@ def supervision_targets(task, before, after, episode, *, terrain, contact, risk)
 
             # Reproduce the frozen head's real-transition training features
             # for either controller. Keep its probability separate from mix().
-            probes = task.path_clearance(before, after, sweep=True)[2]
+            probes = (_swept_probes(task, before, after) if fast
+                      else task.path_clearance(before, after, sweep=True)[2])
             targets["teacher_risk"] = risk(grouped_gaps(probes)).sigmoid()
     return targets
 

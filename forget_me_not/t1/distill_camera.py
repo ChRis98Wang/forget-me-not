@@ -133,13 +133,15 @@ def _trace(origin: wp.array[wp.vec3], optical: wp.array[wp.mat33], lanes: wp.arr
 
 
 class ToyCamera:
-    def __init__(self, toys, count, device, seed, vision_dr="v25", *, mesh=False, robot_mesh=None):
+    def __init__(self, toys, count, device, seed, vision_dr="v25", *, mesh=False, robot_mesh=None,
+                 fused_tof=False):
         if vision_dr not in ("v25", "off"):
             raise ValueError("Expected v25 or off for camera randomization")
         wp.init()
         self.device = torch.device(device)
         self._external_streams = {}
         self.visual = lab_tof.ActiveToF(count, seed, device, enhanced=True) if vision_dr == "v25" else None
+        self.fused_tof = bool(fused_tof and self.visual is not None)
         self.ticks = np.full(count, -1, np.int64)
         self.track_exposure = mesh
         self.scene_mesh = None
@@ -149,6 +151,7 @@ class ToyCamera:
         self._stamp = np.full(count, -1, np.int64)
         self.depth_age_s = torch.zeros(count, device=self.device, dtype=torch.float32)
         self.fresh_ids = []
+        self.fresh_device_ids = torch.empty(0, dtype=torch.long, device=self.device)
         self.image = torch.full((count, depth.HEIGHT, depth.WIDTH), depth.FAR, device=device)
         self.poses = torch.empty((count, vision.max_latency("v25") + 1,
                                   12 if robot_mesh is None else 26), device=device)
@@ -251,38 +254,46 @@ class ToyCamera:
                 self._speeds = torch.cat((speed, self._speeds[:, :-1]), 1)
         if reset.any():
             self.ticks[reset] = 0
-            ids = torch.as_tensor(np.flatnonzero(reset), device=self.device)
+            ids = torch.from_numpy(np.flatnonzero(reset)).to(self.device, non_blocking=True)
             self.poses[ids] = current[ids, None]
             if self.track_exposure and self.visual is not None:
                 self._speeds[ids] = speed[ids]
-            dr = self.visual.reset(reset, control_steps) if self.visual else None
+            dr = self.visual.reset(reset, control_steps, packed=self.fused_tof) if self.visual else None
             optical = depth.rotation(np, dr["roll"] if dr else 0.,
                                      self.pitch + (dr["pitch"] if dr else 0.), dr["yaw"] if dr else 0.)
             mount = self.mount + dr["mount"] if dr else self.mount
-            self.offset = torch.as_tensor(mount, dtype=p.dtype, device=self.device).expand(len(p), 3)
-            self.optical = torch.as_tensor(optical, dtype=p.dtype, device=self.device).expand(len(p), 3, 3)
+            self.offset = torch.as_tensor(mount, dtype=p.dtype).to(self.device, non_blocking=True).expand(len(p), 3)
+            self.optical = torch.as_tensor(optical, dtype=p.dtype).to(self.device, non_blocking=True).expand(len(p), 3, 3)
         fresh = self.ticks % lab_tof._TICKS == 0
         if self.track_exposure:
             age = self._delivery(fresh, reset)
-        self.fresh_ids = np.flatnonzero(fresh).tolist()
+        fresh_ids = np.flatnonzero(fresh)
+        self.fresh_ids = fresh_ids.tolist()
+        self.fresh_device_ids = torch.from_numpy(fresh_ids).to(self.device, non_blocking=True)
         self.ticks += 1
         if self.fresh_ids:
             # Previous frames may be referenced by the learner's rollout.
             self.image = self.image.clone()
-            due = torch.as_tensor(self.fresh_ids, device=self.device)
-            for ix in due.split(lab_tof._RAW_CHUNK):
+            # The fused path only retains a single full-sized noisy depth
+            # tensor besides the renderer outputs. At 256 frames that is ~54 MiB.
+            chunk = 256 if self.fused_tof else lab_tof._RAW_CHUNK
+            for ix in self.fresh_device_ids.split(chunk):
                 delay = age[ix] if self.track_exposure else (self.visual.latency(ix) if self.visual else 0)
                 pose = self.poses[ix, delay]
                 rotation = pose[:, 3:12].view(-1, 3, 3)
-                origin = pose[:, :3] + (rotation @ self.offset[ix, :, None]).squeeze(-1)
-                z, normals, rho = self._render(origin, rotation @ self.optical[ix], ix)
+                offset, optical = self.offset[ix], self.optical[ix]
+                origin = pose[:, :3] + (rotation @ offset[:, :, None]).squeeze(-1)
+                z, normals, rho = self._render(origin, rotation @ optical, ix)
                 if self.robot_mesh is not None:
-                    self.robot_mesh.render(pose[:, 12:].contiguous(), self.offset[ix], self.optical[ix],
-                                           z, normals, rho, self._stream())
+                    self.robot_mesh.render(pose[:, 12:].contiguous(), offset, optical, z, normals, rho, self._stream())
                 if self.visual:
                     motion = self._speeds[ix, delay] if self.track_exposure else v[ix, :2].norm(dim=-1)
+                    if self.fused_tof:
+                        from .distill_tof import deliver
+                        deliver(self.visual, z, ix, normals, rho, motion, self.image, self._stream())
+                        continue
                     image = self.visual.capture(z, ix, normals=normals, reflectance=rho, speed=motion)
                 else:
                     image = lab_tof.reduce_depth(z)
                 self.image.index_copy_(0, ix, image)
-        return self.image, torch.as_tensor(fresh, device=self.device)
+        return self.image, torch.from_numpy(fresh).to(self.device, non_blocking=True)

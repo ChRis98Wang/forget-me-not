@@ -5,8 +5,10 @@ import numpy as np
 import torch
 
 from .distill_camera import ToyCamera
+from .distill_frames import DepthFrames
 from .distill_navigation import NavigationBias
 from .distill_policy import student_observation
+from .distill_speed import SampleClock, StaticGraph
 from .train import _local_step, _sample_action
 
 
@@ -31,6 +33,24 @@ def episode_totals(info, mask):
               mask & info["fall"], mask & info["outside"], mask & info["timeout"],
               mask & info["numeric_reset"], mask * events, mask * peak]
     return torch.stack([x.sum() for x in counts])
+
+
+_TERMINAL_FIELDS = ("goal", "fall", "outside", "timeout", "numeric_reset",
+                    "episode_toy_events", "episode_peak_toy_force_n")
+
+
+def _terminal_totals(rows, like):
+    if not rows:
+        return torch.zeros(2, 10, device=like.device), torch.zeros(4, device=like.device)
+    done, demos, full, records = zip(*rows)
+    done, demos = torch.stack(done), torch.stack(demos)
+    info = {key: torch.stack([r[key] for r in records]) for key in _TERMINAL_FIELDS}
+    student = done & ~demos
+    totals = torch.stack((episode_totals(info, student), episode_totals(info, done & demos)))
+    strong = student & torch.stack(full)
+    goals = strong & info["goal"]
+    return totals, torch.stack((strong.sum(), goals.sum(), _gentle(info, goals).sum(),
+                                (strong & info["timeout"]).sum()))
 
 
 def report(totals):
@@ -77,8 +97,14 @@ class Stream:
     """Keep memories and control authority across truncations, never across episodes."""
 
     def __init__(self, env, teacher, model, seed, vision_dr, *, demo_fraction=0., vision_seed_mode="layout",
-                 heavy_probability=None, ppo=None):
+                 heavy_probability=None, ppo=None, fast_distill=False, teacher_graph=False, fused_tof=False):
         self.env, self.teacher, self.model = env, teacher, model
+        self.fast = fast_distill
+        self.clock = None
+        self.teacher_graph = StaticGraph() if teacher_graph else None
+        if self.fast:
+            env.legs.fast_distill = True
+            env.legs.label_graph = StaticGraph() if teacher_graph else None
         self.ppo = ppo
         if ppo is not None and (demo_fraction or teacher is None or model is None):
             raise ValueError("PPO requires autonomous students and a teacher for labels only")
@@ -106,11 +132,16 @@ class Stream:
             camera_seed = (int(seed) << 32) if vision_seed_mode == "layout" else seed
             self.robot_mesh = getattr(env, "robot_mesh", None)
             self.camera = ToyCamera(env.legs.task.toys, n, env.device, camera_seed, vision_dr=vision_dr,
-                                    mesh=getattr(model, "sync_read", False), robot_mesh=self.robot_mesh)
+                                    mesh=getattr(model, "sync_read", False), robot_mesh=self.robot_mesh,
+                                    fused_tof=fused_tof)
             if getattr(model, "sync_read", False):
                 self.navigation = NavigationBias(seed, env.legs.dynamics.intensity)
             if heavy_probability is not None and self.camera.visual is not None:
                 self.camera.visual.episodes.light_probability = 1. - heavy_probability
+
+    def graph_replays(self):
+        return dict(teacher_graph_replays_this_iter=self.teacher_graph.replays if self.teacher_graph else 0,
+                    label_graph_replays_this_iter=getattr(getattr(self.env.legs, "label_graph", None), "replays", 0))
 
     def _sensors(self, legs, measured):
         _, rotation, _, omega, q, qd = measured
@@ -123,17 +154,27 @@ class Stream:
             command=self.navigation(command) if self.navigation is not None else command,
         )
 
-    def _student(self, legs, measured, control_steps):
+    def _student(self, legs, measured, control_steps, *, state=None):
         obs = self._sensors(legs, measured)
         # Ground truth enters the renderer and auxiliary targets only.
-        state = legs.state()
+        if state is None:
+            state = legs.state()
         p, R, v = state[:3]
         reset = self.reset if legs.did_reset else self.no_reset
+        if self.clock:
+            self.clock.end("other")
         obs["depth"], obs["fresh"] = self.camera.capture(
             p, R, v, reset, control_steps, joints=state[4] if self.robot_mesh is not None else None)
+        if self.clock:
+            self.clock.end("camera")
         if getattr(self.model, "sync_read", False):
             obs["depth_age_s"] = self.camera.depth_age_s
-        mean, self.state, obs["choice"] = _sample_action(self.model, obs, self.state, self.camera.fresh_ids)
+        if self.fast:
+            mean, self.state, obs["choice"] = self.model.sample_inplace(obs, self.state, self.camera.fresh_device_ids)
+        else:
+            mean, self.state, obs["choice"] = _sample_action(self.model, obs, self.state, self.camera.fresh_ids)
+        if self.clock:
+            self.clock.end("student")
         pose = torch.cat((p, torch.atan2(R[:, 1, 0], R[:, 0, 0])[:, None]), -1)
         prior = self.previous_pose if self.previous_pose is not None else pose
         obs["motion"] = _local_step(prior, pose).masked_fill_(self.reset[:, None], 0.)
@@ -147,13 +188,27 @@ class Stream:
     @torch.no_grad()
     def _step(self, control_steps, beta):
         legs = self.env.legs
-        measured = legs.policy_state()
+        measured, before = legs.plan_inputs() if self.fast else (legs.policy_state(), None)
         if self.model is not None:
-            command, row = self._student(legs, measured, control_steps)
+            command, row = self._student(legs, measured, control_steps, state=before)
         else:
             row = {}
         if self.teacher is not None:
-            expert = self.teacher.angles(legs, measured)
+            if self.clock:
+                self.clock.end("other")
+            if self.fast:
+                inputs = (measured, before, legs.prev, legs.phase, legs.held, legs.route,
+                          legs.remaining, legs.external_block)
+                if self.teacher_graph is None:
+                    expert, lock, swing = self.teacher.plan_step(legs, *inputs)
+                else:
+                    expert, lock, swing = self.teacher_graph.run(
+                        lambda *args: self.teacher.plan_step(legs, *args), *inputs)
+                legs.pending_plan = (before, lock)
+            else:
+                expert = self.teacher.angles(legs, measured)
+            if self.clock:
+                self.clock.end("teacher")
             if self.model is None:
                 command = expert
             else:
@@ -165,9 +220,15 @@ class Stream:
                 command = torch.where(self.takeover[:, None], expert, command)
                 # Only supervision consumes the phase mask. Align with the
                 # next-phase target computed by Teacher.angles.
-                stance, _, _ = legs.task.gait.clock(legs.task.advance(legs.phase))
-                row.update(swing=~stance, takeover=self.takeover, teacher=expert, valid=~legs.external_block & torch.isfinite(expert).all(-1))
+                if not self.fast:
+                    stance, _, _ = legs.task.gait.clock(legs.task.advance(legs.phase))
+                    swing = ~stance
+                row.update(swing=swing, takeover=self.takeover, teacher=expert, valid=~legs.external_block & torch.isfinite(expert).all(-1))
+        if self.clock:
+            self.clock.end("other")
         self.env.step(command)
+        if self.clock:
+            self.clock.end("env")
         self.reset = row["done"] = legs.transition["done"]
         if self.ppo is not None:
             row["reward"] = traversal_reward(legs.info)
@@ -185,15 +246,22 @@ class Stream:
                 if self.navigation is not None:
                     self.navigation.reset(self.reset, legs.dynamics.intensity)
                 self.previous_q = torch.where(self.reset[:, None], self.model.home, legs.target)
-                self.state.masked_fill_(self.reset[:, None], 0.)
+                if self.fast and legs.last_reset_ids is not None:
+                    self.state.index_fill_(0, legs.last_reset_ids, 0.)
+                else:
+                    self.state.masked_fill_(self.reset[:, None], 0.)
         return row
 
     @torch.no_grad()
-    def collect(self, steps, control_steps, beta):
+    def collect(self, steps, control_steps, beta, profile=False):
         if self.ppo is not None and beta:
             raise ValueError("No teacher takeovers during on-policy fine-tuning")
-        initial = self.state.detach()
+        self.clock = SampleClock(self.env.device) if profile else None
+        # Replay needs the pre-rollout recurrent state even after in-place writes.
+        initial = self.state.detach().clone() if self.fast else self.state.detach()
         rows = []
+        frames = DepthFrames() if self.fast else None
+        terminals = []
         summaries, demos, full = [], [], []
         physical = _physical_dr(self.env.legs)
         for tick in range(steps):
@@ -202,10 +270,19 @@ class Stream:
             if tick == 0 or self.env.legs.did_reset:
                 is_full = self.env.legs.dynamics.intensity.eq(1.)
             rows.append(self._step(control_steps + tick, beta))
+            if frames is not None:
+                frames.append(rows[-1].pop("depth"), self.camera.fresh_device_ids, self.camera.fresh_ids)
             if tick == 0:
                 dr = _vision_dr(self.camera, control_steps)
             # Separate student-only episodes even during the hand-off.
             info = self.env.legs.info
+            if self.fast:
+                if self.env.legs.did_reset:
+                    # Snapshot the just-finished transitions before the counters
+                    # are reused. Reduce all terminal ticks once per rollout.
+                    terminals.append((self.reset, self.takeover, is_full,
+                                      {key: info[key].clone() for key in _TERMINAL_FIELDS}))
+                continue
             autonomous = self.reset & ~self.takeover
             summaries.append(episode_totals(info, autonomous))
             demos.append(episode_totals(info, self.reset & self.takeover))
@@ -214,6 +291,9 @@ class Stream:
                 goals = done & info["goal"]
                 full.append(torch.stack((done, goals, _gentle(info, goals), done & info["timeout"])))
         batch = {k: torch.stack([r[k] for r in rows]) for k in rows[0]}
+        if frames is not None:
+            rows.clear()
+            batch["depth_frames"] = frames.pack()
         if self.env.rejected:
             batch["valid"][:, sorted(self.env.rejected)] = False
         if self.ppo is not None:
@@ -221,10 +301,13 @@ class Stream:
             legs = self.env.legs
             # policy_state caches the sample used at the next control tick.
             batch["bootstrap"] = value(self.model, **self._sensors(legs, legs.policy_state()))
-        totals = torch.stack((torch.stack(summaries).sum(0), torch.stack(demos).sum(0)))
+        if self.fast:
+            totals, counts = _terminal_totals(terminals, self.reset)
+        else:
+            totals = torch.stack((torch.stack(summaries).sum(0), torch.stack(demos).sum(0)))
+            counts = torch.stack(full).sum((0, 2)) if full else totals.new_zeros(4)
         stats = report(totals[0])
         stats["teacher_only"] = report(totals[1])
-        counts = torch.stack(full).sum((0, 2)) if full else totals.new_zeros(4)
         # Same host read as the DR counters. Use pre-reset world X motion,
         # excluding invalid labels and lanes rejected anywhere in this rollout.
         speeds = {}
@@ -248,6 +331,8 @@ class Stream:
             dr["dr_full_" + name] = int(value)
             dr["dr_weak_" + name] = stats[name] - int(value)
         stats["domain"] = dr
+        if self.clock:
+            self.clock.end("other")
         return initial, batch, stats
 
     @torch.no_grad()
