@@ -32,6 +32,10 @@ class RayTests(unittest.TestCase):
                                   np.array([0., -5., 15.])).astype(np.float32)
         args = [torch.as_tensor(x, device=device) for x in (pose, rotation, boxes, stone, ids)]
         z, normals, reflect = lab_rays.render(*args, challenge)
+        only, none1, none2 = lab_rays.render(*args, challenge, depth_only=True)
+        self.assertIsNone(none1)
+        self.assertIsNone(none2)
+        torch.testing.assert_close(only, z, atol=0., rtol=0.)
         self.assertEqual(z.shape, (3, 190, 288))
         self.assertEqual(normals.shape, (3, 3, 190, 288))
         self.assertTrue(((reflect >= 0.) & (reflect <= 1.)).all())
@@ -52,10 +56,28 @@ class RayTests(unittest.TestCase):
             with self.subTest(course=course):
                 self.reference(course, "cpu")
 
+    def test_depth_only_batch_output_budget_and_faults(self):
+        # One depth plane per lane versus the five planes of the full output.
+        self.assertLessEqual(lab_rays.render_chunk(True), 5 * lab_rays.render_chunk(False))
+        for lanes in ([], [0, -1, 3]):
+            b = len(lanes)
+            args = (torch.zeros(b, 3), torch.eye(3).expand(b, 3, 3), torch.empty(1, 0, 5),
+                    torch.tensor([False]), torch.tensor(lanes, dtype=torch.long))
+            z, norm, rho = lab_rays.render(*args)
+            only, none1, none2 = lab_rays.render(*args, depth_only=True)
+            self.assertIsNone(none1)
+            self.assertIsNone(none2)
+            torch.testing.assert_close(only, z, atol=0., rtol=0., equal_nan=True)
+            self.assertTrue(only[1:].isnan().all())
+            self.assertFalse(norm[1:].any() or rho[1:].any())
+
     def test_normals_floor_and_tall_toy_fallback(self):
         pose, rot = torch.tensor([[0., 0., .5]]), torch.eye(3)[None]
         layout = torch.tensor([[[1., 0., .1, .2, .75]]])
         z, normal, _ = lab_rays.render(pose, rot, layout, torch.tensor([False]), torch.tensor([0]), "toys")
+        only, _, _ = lab_rays.render(pose, rot, layout, torch.tensor([False]), torch.tensor([0]),
+                                     "toys", depth_only=True)
+        torch.testing.assert_close(only, z, atol=0., rtol=0.)
         self.assertAlmostEqual(z[0, 94, 144].item(), .9, places=5)
         torch.testing.assert_close(normal[0, :, 94, 144], torch.tensor([0., 0., -1.]))
         torch.testing.assert_close(normal[0, :, -1, 144], torch.tensor([0., -1., 0.]))

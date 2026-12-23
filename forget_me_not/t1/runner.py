@@ -19,7 +19,9 @@ from .doctor import resolve_device
 from .env import T1Env
 from .monitor_device import launch_metadata
 from .policy import T1Policy
-from .train import Stream, collect, make_optimizer, update
+from .train import Stream, adapt_actor_lr, collect, make_optimizer, update
+from .budget import BudgetTuner, CudaBudget
+from .timing import PhaseTimer
 
 
 # Keep legacy stairs layouts and checkpoints available for evaluation and transfer.
@@ -46,6 +48,8 @@ def parser(server):
                    help="Default on CUDA server: mjx-warp. Use mujoco for CPU workers")
     p.add_argument("--lab-tof", choices=("v25", "enhanced"),
                    help="Isaac Lab only. Both reduce full 288x190 frames. Enhanced adds sensor artifacts")
+    p.add_argument("--lab-fused-tof", action=argparse.BooleanOptionalAction, default=None,
+                   help="Use the fused Warp tile reduction after full-resolution V25 exposure")
     p.add_argument("--lab-graph", action=argparse.BooleanOptionalAction, default=None,
                    help="Capture the Newton physics substeps in a CUDA graph (default on CUDA)")
     p.add_argument("--profile", choices=["small", "paper"])
@@ -80,6 +84,19 @@ def parser(server):
     p.add_argument("--fresh", action="store_true", help="Require an unused output directory and no resume")
     p.add_argument("--target-kl", type=float, help="Reject minibatch above this approximate KL and stop PPO (0 disables)")
     p.add_argument("--lr", type=float)
+    p.add_argument("--adaptive-actor-lr", action=argparse.BooleanOptionalAction, default=None,
+                   help="Adjust only the FMN actor rate between rollouts, preserving the target KL cutoff")
+    p.add_argument("--actor-lr", type=float, help="Initial FMN actor rate, leaving critic and GRU at --lr")
+    p.add_argument("--cuda-budget-gib", type=float, help="FMN CUDA soft device budget, including MJX (0 disables)")
+    p.add_argument("--tf32", action=argparse.BooleanOptionalAction, default=None,
+                   help="Enable CUDA TF32 matrix multiplication for FMN (FP32 weights, state and losses)")
+    p.add_argument("--timing-every", type=int, default=None,
+                   help="Sample rollout phase durations every N iterations (0 disables)")
+    p.add_argument("--rollout-kv", action=argparse.BooleanOptionalAction, default=None,
+                   help="Reuse projected keys and values during collection within the CUDA budget")
+    p.add_argument("--route-guard", action=argparse.BooleanOptionalAction, default=None,
+                   help="Bounded correction for worsening route errors in the FMN V3 toy corridor")
+    p.add_argument("--level-floor", type=int, help="Lowest allowed FMN toy curriculum level")
     p.add_argument("--seed", type=int)
     course = p.add_mutually_exclusive_group()
     course.add_argument("--challenge", type=training_terrain, choices=TRAIN_CHALLENGES, help="Stable curriculum on one terrain")
@@ -100,7 +117,7 @@ def parser(server):
                    help="Adapt the nominal speed for direct velocity or waypoint training on bridge and toys. "
                         "Enabled by default on these tasks unless disabled in the checkpoint")
     p.add_argument("--forward-cap", type=float,
-                   help="Direct velocity forward limit in m/s (0.10..0.50, default 0.40)")
+                   help="FMN toy waypoint forward limit (up to 1.0 m/s), or direct velocity (up to 0.50)")
     p.add_argument("--reverse-cap", type=float,
                    help="Direct velocity reverse magnitude limit in m/s (0.10..0.50, default 0.30)")
     p.add_argument("--dr-preset", choices=domain.PRESETS,
@@ -120,11 +137,13 @@ def parser(server):
 
 def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
+    explicit_lr = args.lr is not None
     previous_fmn = ckpt.get("training", {}).get("fmn_toys", False)
     if args.resume:
         if args.fmn_toys and not previous_fmn:
             raise ValueError("Use --init-from and a new --out for the FMN memory critic")
         args.fmn_toys = previous_fmn
+    new_lab_fmn = args.fmn_toys and args.engine == "isaaclab" and not args.resume
     if args.fmn_toys:
         if ckpt.get("training", {}).get("toy_memory", False):
             raise ValueError("Choose the original waypoint model, without an external toy cache")
@@ -144,6 +163,13 @@ def configure(args, ckpt, server):
                 args.num_envs = 1024 if server else 4
             defaults = dict(steps=512, epochs=4, minibatches=gcd(8, args.num_envs),
                             lr=2.e-5 if args.init_from else 3.e-5)
+            if new_lab_fmn:
+                # Same 65,536 samples and 8 planned steps as the 512x128 MJX run.
+                # Shorter GRU/BPTT spans trade for fewer sequential solver calls.
+                defaults.update(steps=64, minibatches=gcd(2, args.num_envs))
+                args.lab_tof = args.lab_tof or "v25"
+                if args.level_floor is None and (args.start_level is None or args.start_level >= 4):
+                    args.level_floor = 4
             for key, default in defaults.items():
                 if getattr(args, key) is None:
                     setattr(args, key, default)
@@ -157,6 +183,8 @@ def configure(args, ckpt, server):
     if args.resume and previous_lab != (args.engine == "isaaclab"):
         raise ValueError("Use --init-from and a new directory when switching to or from Isaac Lab")
     if args.engine == "isaaclab":
+        if args.lab_fused_tof is None:
+            args.lab_fused_tof = stored.get("lab_fused_tof", new_lab_fmn)
         previous_tof = stored.get("lab_tof", "enhanced")
         if args.resume and args.lab_tof and args.lab_tof != previous_tof:
             raise ValueError("Use --init-from and a new directory to change --lab-tof")
@@ -166,7 +194,7 @@ def configure(args, ckpt, server):
             raise ValueError("Isaac Lab requires --camera tof_v25 and --vision-dr v25 or off")
         if not ckpt or args.init_from:
             args.vision_dr = args.vision_dr or "v25"
-    elif args.lab_tof is not None or args.lab_graph is not None:
+    elif args.lab_tof is not None or args.lab_graph is not None or args.lab_fused_tof is not None:
         raise ValueError("Lab options require --engine isaaclab")
     saved = ckpt.get("curriculum")
     saved_env = ckpt.get("env", {})
@@ -234,17 +262,58 @@ def configure(args, ckpt, server):
     args.replay = args.replay or stored.get("replay", "packed" if server else "serial")
     args.device = str(resolve_device(args.device))
     args.auto_batch_envs = args.batch_tuned = False
+    if not args.fmn_toys and any(x is not None for x in (
+            args.actor_lr, args.adaptive_actor_lr, args.level_floor, args.route_guard, args.cuda_budget_gib,
+            args.rollout_kv, args.tf32)):
+        raise ValueError("Use FMN tuning options with --fmn-toys")
+    cuda = args.device.startswith("cuda")
+    if args.timing_every is None:
+        args.timing_every = stored.get("timing_every", 20 if args.fmn_toys else 0)
+    if args.timing_every < 0:
+        raise ValueError("--timing-every must be nonnegative")
+    if args.tf32 is None:
+        args.tf32 = cuda and stored.get("tf32", new_lab_fmn)
+    if args.tf32 and not cuda:
+        raise ValueError("--tf32 requires CUDA")
+    if args.adaptive_actor_lr is None:
+        args.adaptive_actor_lr = stored.get("adaptive_actor_lr", new_lab_fmn)
+    if args.adaptive_actor_lr and not args.target_kl:
+        raise ValueError("--adaptive-actor-lr requires a positive --target-kl")
+    if args.actor_lr is None:
+        if args.adaptive_actor_lr:
+            args.actor_lr = min(args.lr, stored.get("actor_lr", .1*args.lr)
+                                if stored.get("adaptive_actor_lr") else .1*args.lr)
+            args.actor_lr = max(.01*args.lr, args.actor_lr)
+        elif not explicit_lr and not stored.get("adaptive_actor_lr"):
+            args.actor_lr = stored.get("actor_lr", args.lr)
+        else:
+            args.actor_lr = args.lr
+    if not 0 < args.actor_lr <= args.lr or (args.adaptive_actor_lr and args.actor_lr < .01*args.lr):
+        raise ValueError("Expected 0 < actor rate <= --lr and at least 1% of --lr in adaptive mode")
+    # Device availability and the memory budget are properties of this launch.
+    if args.cuda_budget_gib is None:
+        args.cuda_budget_gib = stored.get("cuda_budget_gib", 20. if new_lab_fmn else 0.) if cuda else 0.
+    if args.cuda_budget_gib and (not args.device.startswith("cuda") or not 1. < args.cuda_budget_gib < float("inf")):
+        raise ValueError("--cuda-budget-gib requires CUDA and a finite budget above 1 GiB")
+    if args.rollout_kv is None:
+        args.rollout_kv = bool(args.cuda_budget_gib) and (not stored.get("cuda_budget_gib") or stored.get("rollout_kv", True))
+    if args.rollout_kv and not args.cuda_budget_gib:
+        raise ValueError("--rollout-kv requires a CUDA budget")
     if args.batch_envs is None:
         default = (16 if args.replay == "packed" else 4) if args.profile == "paper" else 32
         if args.fmn_toys:
             default = "auto" if args.device.startswith("cuda") else 8
             args.auto_batch_envs = stored.get("auto_batch_envs", False)
             args.batch_tuned = stored.get("batch_tuned", False)
-        if args.auto_batch_envs and not args.batch_tuned:
+        if args.cuda_budget_gib and args.cuda_budget_gib != stored.get("cuda_budget_gib"):
+            args.batch_envs = "auto"
+            args.batch_tuned = False
+        elif args.auto_batch_envs and not args.batch_tuned and not args.cuda_budget_gib:
             args.batch_envs = stored.get("batch_limit", "auto")
         else:
             args.batch_envs = stored.get("batch_envs", default)
     if args.batch_envs == "auto":
+        args.batch_tuned = False
         if not args.fmn_toys:
             raise ValueError("--batch-envs auto requires --fmn-toys")
         args.auto_batch_envs = True
@@ -283,6 +352,10 @@ def configure(args, ckpt, server):
     env = dict(terrain="flat", wait_s=1., frequency=1.65, duty=.60, speed=.2, difficulty=1., approach_m=.30)
     fields = tuple(env)
     env.update(saved_env)
+    # Support the server patch that also stored the course floor outside the curriculum.
+    floor = env.pop("level_floor", None)
+    if args.fmn_toys and args.resume and args.level_floor is None:
+        args.level_floor = (saved or {}).get("level_floor", stored.get("level_floor", ckpt.get("level_floor", floor)))
     if args.init_from is not None:
         # Transfer model weights, not a source task's control mode or stone geometry.
         env.pop("stair_velocity", None)
@@ -297,6 +370,8 @@ def configure(args, ckpt, server):
         option = "--" + key.replace("_", "-")
         previous = env.pop(key, default)
         if not args.stair_velocity:
+            if key == "forward_cap" and args.fmn_toys:
+                continue
             if requested is not None:
                 raise ValueError(f"{option} requires direct velocity")
             continue
@@ -337,7 +412,10 @@ def configure(args, ckpt, server):
         if fixed:
             raise ValueError("Choose a curriculum or fixed terrain/difficulty")
         if saved is not None:
-            course = Curriculum(**saved)
+            restored = dict(saved)
+            if args.level_floor is not None:
+                restored["level_floor"] = args.level_floor
+            course = Curriculum(**restored)
             if args.window is not None and args.window != course.window:
                 raise ValueError("Use a new run to change the saved episode window")
         else:
@@ -345,7 +423,8 @@ def configure(args, ckpt, server):
             first = COUNTS.index(16) if args.fmn_toys else 0
             course = Curriculum(level=args.start_level if args.start_level is not None else first,
                                 window=args.window if args.window is not None else (2048 if args.stable else 64),
-                                stable=args.stable, challenge=args.challenge, toy_warmup=args.fmn_toys)
+                                stable=args.stable, challenge=args.challenge, toy_warmup=args.fmn_toys,
+                                level_floor=args.level_floor)
         course.apply(env)
     elif args.start_level is not None or args.window is not None:
         raise ValueError("--start-level and --window require a curriculum")
@@ -372,6 +451,21 @@ def configure(args, ckpt, server):
         env["toy_corridor"] = True
     else:
         env.pop("toy_corridor", None)
+    prior_guard = env.pop("route_guard", False)
+    prior_cap = env.pop("waypoint_forward_cap", None)
+    if args.fmn_toys:
+        if args.route_guard is None:
+            args.route_guard = prior_guard if args.resume else new_lab_fmn and args.toy_corridor
+        if args.route_guard:
+            if not args.toy_corridor:
+                raise ValueError("--route-guard requires FMN corridor waypoints")
+            env["route_guard"] = True
+        if args.forward_cap is None and args.adaptive_speed:
+            args.forward_cap = prior_cap if args.resume else 1.
+        if args.forward_cap is not None:
+            if not args.adaptive_speed:
+                raise ValueError("FMN --forward-cap requires adaptive waypoints")
+            env["waypoint_forward_cap"] = args.forward_cap
     T1Env(**env)  # Validate before spawning workers.
     return start, end, env, course
 
@@ -449,9 +543,10 @@ class _BatchTuner:
         if metrics["batch_retries"]:
             # No timing from a partial retry. Never revisit an unsafe width.
             self._restart(int(metrics["batch_envs_used"]))
-        elif not self.finished and not metrics.get("kl_stop"):
+        elif not self.finished and metrics.get("ppo_steps", not metrics.get("kl_stop")):
             times = self.samples.setdefault(self.width, [])
-            times.append(metrics["update_s"])
+            attempts = metrics.get("ppo_steps", 1) + int(bool(metrics.get("kl_stop")))
+            times.append(metrics["update_s"] / attempts)
             if len(times) == 4:
                 self.medians[self.width] = median(times[1:])  # one warm-up per shape
                 if self.width <= 8:
@@ -487,6 +582,11 @@ def run(args, server=False):
     if start >= end:
         print(f"Already at update {start}, target {end}. Use --until or --iterations to extend.")
         return
+    budget = CudaBudget(args.device, args.cuda_budget_gib) if args.cuda_budget_gib else None
+    if budget is not None:
+        budget.refresh()
+    if args.fmn_toys and args.device.startswith("cuda"):
+        torch.backends.cuda.matmul.allow_tf32 = args.tf32
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed + start)
     model = T1Policy(args.profile, command_mode=args.command_mode, camera=env["camera"])
@@ -501,28 +601,41 @@ def run(args, server=False):
             raise ValueError("Use toys-fmn to transfer an FMN toys checkpoint")
         model.load_state_dict(ckpt["model"], strict=True)
     model = model.to(args.device)
-    optimizer = make_optimizer(model, args.lr)
+    # Use CUDA fused Adam on new budgeted runs. Loading a checkpoint restores
+    # its optimizer and its step-tensor placement, including on legacy resumes.
+    optimizer = make_optimizer(model, args.lr, fused=True if budget is not None else None)
     if args.resume:
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         for group in optimizer.param_groups:
             group["lr"] = args.lr
+    if args.fmn_toys:
+        optimizer.param_groups[0]["lr"] = args.actor_lr
     samples = ckpt.get("total_samples", 0) if args.resume else 0
     vision_steps = env.get("vision_steps", 0)
     del ckpt
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
     training["tof_sampling"] = depth.sampling_info(env["camera"])
-    tuner = _BatchTuner(args.batch_envs, args.batch_tuned) if args.auto_batch_envs else None
+    tuner = None
+    if args.auto_batch_envs:
+        if budget is not None:
+            tuner = BudgetTuner(args.batch_envs, args.num_envs // args.minibatches, args.batch_tuned)
+        else:
+            tuner = _BatchTuner(args.batch_envs, args.batch_tuned)
     if args.fmn_toys:
         training.update(fmn_toys=True, auto_batch_envs=args.auto_batch_envs,
+                        fused_adam=bool(optimizer.param_groups[0].get("fused")),
+                        actor_lr=args.actor_lr, adaptive_actor_lr=args.adaptive_actor_lr,
+                        cuda_budget_gib=args.cuda_budget_gib, rollout_kv=args.rollout_kv,
+                        level_floor=args.level_floor, tf32=args.tf32, timing_every=args.timing_every,
                         critic_memory="copy_actor", critic_memory_tag="true_step",
                         gae_lambda=.7, max_grad_norm=3., toy_occ_weight=.2)
     randomization = dict(domain_randomization=domain.describe(args.dr_preset),
                          vision_randomization=vision_dr.describe(args.vision_dr))
     options = {}
     if args.engine == "isaaclab":
-        training.update(lab_tof=args.lab_tof, lab_graph=args.lab_graph)
-        options.update(lab_tof_mode=args.lab_tof, lab_graph=args.lab_graph)
+        training.update(lab_tof=args.lab_tof, lab_graph=args.lab_graph, lab_fused_tof=args.lab_fused_tof)
+        options.update(lab_tof_mode=args.lab_tof, lab_graph=args.lab_graph, lab_fused_tof=args.lab_fused_tof)
         from .lab_tof import describe
         randomization["vision_randomization"] = describe(
             args.vision_dr, "warp_terrain", enhanced=args.lab_tof == "enhanced")
@@ -558,11 +671,18 @@ def run(args, server=False):
 
         pending = None
         for iteration in range(start + 1, end + 1):
+            wall_begin = time.perf_counter()
             if args.engine != "mujoco":
                 stream.envs.iteration = iteration
+            if budget is not None:
+                budget.refresh()
+                torch.cuda.reset_peak_memory_stats(args.device)
             begin = time.perf_counter()
+            sample = args.timing_every and (iteration == start + 1 or iteration % args.timing_every == 0)
+            timer = PhaseTimer(args.device) if sample else None
             try:
-                initial, batch = collect(model, stream, args.steps, compact=args.replay == "packed")
+                initial, batch = collect(model, stream, args.steps, compact=args.replay == "packed",
+                                         kv_budget=budget if args.rollout_kv else None, timer=timer)
             except (RuntimeError, FloatingPointError):
                 # Collection never updates the optimizer or model weights. The
                 # course may already have advanced in the incomplete rollout.
@@ -573,9 +693,16 @@ def run(args, server=False):
                     except Exception as exc:
                         print(f"Emergency checkpoint failed: {exc}", file=sys.stderr)
                 raise
+            if timer:
+                timer.mark("other")
             if args.device.startswith("cuda"):
                 # Keep pending rollout work out of the measured update time.
                 torch.cuda.synchronize(args.device)
+            if budget is not None:
+                collect_peak = torch.cuda.max_memory_allocated(args.device) / 2**20
+                budget.refresh()
+                torch.cuda.reset_peak_memory_stats(args.device)
+                ppo_base = torch.cuda.memory_allocated(args.device) / 2**20
             collected = time.perf_counter()
             metrics = update(model, optimizer, initial, batch, args.epochs, args.batch_envs,
                              packed=args.replay == "packed", minibatches=args.minibatches,
@@ -585,6 +712,29 @@ def run(args, server=False):
             samples += args.num_envs * args.steps
             metrics.update(stream.tracker.metrics(), total_samples=samples, collect_s=collected-begin,
                            update_s=finish-collected, samples_per_s=args.num_envs * args.steps / (finish-begin))
+            if timer:
+                metrics.update(timer.seconds())
+            if args.fmn_toys:
+                metrics.update(iteration_s=finish - begin, rollout_samples=args.num_envs * args.steps)
+                metrics["ppo_updates_per_s"] = metrics["ppo_steps"] / (finish - begin)
+                metrics["rollout_kv_mib"] = stream.kv_mib
+                if args.adaptive_actor_lr:
+                    next_lr = adapt_actor_lr(optimizer, metrics, args.target_kl, args.lr)
+                    training["actor_lr"] = metrics["actor_lr_next"] = next_lr
+                # If the unchanged policy fails its first check, do not
+                # weaken KL protection. Revert to ordinary sampling next time.
+                metrics["replay_fallbacks"] = int(stream.kv_mib > 0 and not metrics["ppo_steps"])
+                if metrics["replay_fallbacks"]:
+                    training["rollout_kv"] = args.rollout_kv = False
+                if args.tf32 and not metrics["ppo_steps"]:
+                    torch.backends.cuda.matmul.allow_tf32 = False
+                    training["tf32"] = args.tf32 = False
+                    metrics["tf32_fallback"] = 1
+            if budget is not None:
+                metrics.update(cuda_budget_mib=args.cuda_budget_gib*1024,
+                               torch_limit_mib=budget.torch_limit_mib, outside_torch_mib=budget.outside_mib,
+                               collect_peak_mib=collect_peak, ppo_base_mib=ppo_base,
+                               ppo_peak_mib=torch.cuda.max_memory_allocated(args.device) / 2**20)
             if tuner is not None:
                 args.batch_envs = tuner.observe(metrics)
                 training.update(batch_envs=args.batch_envs, batch_limit=tuner.limit, batch_tuned=tuner.finished)
@@ -593,10 +743,12 @@ def run(args, server=False):
                 if args.engine != "mujoco":
                     free, total = torch.cuda.mem_get_info(args.device)
                     metrics["device_used_mib"] = (total - free) / 2**20
-                metrics["peak_cuda_mib"] = torch.cuda.max_memory_allocated(args.device) / 2**20
+                metrics["peak_cuda_mib"] = max(metrics.get("collect_peak_mib", 0.),
+                                               torch.cuda.max_memory_allocated(args.device) / 2**20)
             if args.vision_dr == "v25":
                 vision_steps += args.steps
                 metrics.update(vision_control_steps=vision_steps, vision_ramp=vision_dr.v25_progress(vision_steps))
+            # Validate before touching a good checkpoint.
             line = json.dumps(dict(iteration=iteration, **metrics), allow_nan=False)
             archive = args.archive_every and iteration % args.archive_every == 0
             stopping = bool(stop)
@@ -614,6 +766,10 @@ def run(args, server=False):
                     pending = None
                     if archive:
                         save(args.out / f"update_{iteration:07d}.pt", state)
+            if args.fmn_toys:
+                # Includes checkpoint and archive writes. Excludes console/TensorBoard I/O.
+                metrics["wall_iteration_s"] = time.perf_counter() - wall_begin
+                line = json.dumps(dict(iteration=iteration, **metrics), allow_nan=False)
             print(line, file=log)
             print(line, flush=True)
             if writer:
@@ -645,7 +801,7 @@ def main(argv=None):
         if shortcut:
             p.error("Use ./t1.sh toys-fmn or server --fmn-toys")
         if args.out == p.get_default("out"):
-            args.out = Path("runs/t1_toys_fmn_waypoint")
+            args.out = Path("runs/t1_lab31_toys-fmn" if args.engine == "isaaclab" else "runs/t1_toys_fmn_waypoint")
     if args.engine == "isaaclab":
         if shortcut:
             p.error("Use ./t1.sh lab <task> or server --engine isaaclab for isolated outputs")

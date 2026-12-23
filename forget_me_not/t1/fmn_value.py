@@ -49,7 +49,7 @@ def features(critic, scaled_p, encoded_cmd, height, velocity):
 
 
 @torch.no_grad()
-def online_value(model, obs, state, step, fresh_ids, *, peek=False):
+def online_value(model, obs, state, step, fresh_ids, *, peek=False, kv=None):
     """Advance the critic in place, or peek at a bootstrap value without consuming it.
 
     Keep a separate copy of the rollout's initial state for PPO. Only rows with
@@ -70,13 +70,16 @@ def online_value(model, obs, state, step, fresh_ids, *, peek=False):
         if len(ids):
             moved.index_copy_(0, ids, tags.index_select(0, ids))
         tags.copy_(moved)
-    for start in range(0, len(ids), 128):
-        rows = ids[start:start + 128]
+    chunk = kv.chunk if kv is not None and not peek else 128
+    for start in range(0, len(ids), chunk):
+        rows = ids[start:start + chunk]
         active = state.index_select(0, rows)
         active[:, c.cache_state_dim + c.memory_dim] = c.frame_stride
         token = c.memory_encoder(x.index_select(0, rows))
         c._pose_step = step.index_select(0, rows)
-        current, updated, chosen = c._backbone_step(token, active[None], return_choice=True)
+        current, updated, chosen = c._backbone_step(
+            token, active[None], return_choice=True,
+            kv=kv.rows(c, rows) if kv is not None and not peek else None)
         choices.index_copy_(0, rows, chosen)
         if peek:
             readout.index_copy_(0, rows, current)

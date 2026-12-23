@@ -101,10 +101,12 @@ def _capture_due(due, cached, expose):
     return jax.lax.fori_loop(0, (due.sum() + chunk - 1) // chunk, capture, cached)
 
 
-def targets(phase, speed, vx, action, frequency, duty, recovery=False):
+def targets(phase, speed, vx, action, frequency, duty, recovery=False, *, fast=False):
     """Batched counterpart of gait.advance, clock, reference and targets."""
-    speed = speed + jnp.clip(vx - speed, -gait.DT, gait.DT)
+    speed = gait.ramp(jnp, speed, vx, fast)
     speed = jnp.where(jnp.abs(speed) < 1.e-7, 0., speed)
+    if fast:
+        frequency = gait.cadence(jnp, speed, frequency)
     moving = (speed != 0.) | recovery
     phase = jnp.where(moving, (phase + frequency * gait.DT) % 1., phase)
     u = (phase[:, None] + _f32(gait._OFFSETS) - .5 * (duty - .5)) % 1.
@@ -145,7 +147,9 @@ class Task:
         self.stair_velocity, self.fixed_speed = spec.stair_velocity, spec.fixed_speed
         self.waypoint = spec.command_mode == "waypoint"
         self.adaptive_speed = spec.adaptive_speed
+        self.waypoint_forward_cap = spec.waypoint_forward_cap
         self.toy_corridor = spec.toy_corridor
+        self.route_guard = spec.route_guard
         self.forward_cap, self.reverse_cap = spec.forward_cap, spec.reverse_cap
         self.mount, self.pitch = spec.mount, spec.pitch_deg
         self.v25 = cfg.get("vision_dr") == "v25"
@@ -239,7 +243,7 @@ class Task:
             path, index = task["path"], task["wp_index"]
             motion, cross, heading, shaping = waypoint.tracking(
                 jnp, path, index, stage, before, data.qpos[:, :2], r, data.qvel, task["wp_cruise"],
-                challenge=bool(self.challenge), toy_corridor=self.toy_corridor)
+                challenge=bool(self.challenge), toy_corridor=self.toy_corridor, route_guard=self.route_guard)
             stage, next_index, waited, home, hit, distance = waypoint.advance(
                 jnp, path, index, stage, task["waited"], self.wait, data.qpos[:, :2], data.qvel, r[:, 0, 0])
             task = dict(task, wp_index=next_index)

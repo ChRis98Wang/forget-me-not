@@ -27,7 +27,7 @@ class T1Controller:
 
     def __init__(self, policy, *, device="cpu", frequency=1.65, duty=0.60,
                  max_age_s=0.15, timeout_s=0.50, stable=False, speed=0.2, stair_velocity=False,
-                 adaptive_speed=False, enhanced_tof=False):
+                 adaptive_speed=False, enhanced_tof=False, waypoint_forward_cap=None):
         self.stable = stable
         self.command_mode = policy.command_mode
         if stair_velocity and self.command_mode != "velocity":
@@ -35,6 +35,10 @@ class T1Controller:
         self.stair_velocity = stair_velocity
         self.adaptive_speed = adaptive_speed
         self.speed = speed
+        if waypoint_forward_cap is not None and not (
+                self.command_mode == "waypoint" and adaptive_speed and speed <= waypoint_forward_cap <= 1.):
+            raise ValueError("Expected adaptive waypoints with a forward cap from nominal to 1.0 m/s")
+        self.waypoint_forward_cap = waypoint_forward_cap
         if policy.camera not in CAMERAS:
             raise ValueError(f"Unknown camera {policy.camera!r}")
         self.camera = policy.camera
@@ -67,6 +71,7 @@ class T1Controller:
                    stable=env.get("stable", False), speed=env.get("speed", .2),
                    stair_velocity=env.get("stair_velocity", False),
                    enhanced_tof=ckpt.get("training", {}).get("lab_tof") == "enhanced",
+                   waypoint_forward_cap=env.get("waypoint_forward_cap"),
                    adaptive_speed=env.get("adaptive_speed", False), **timing)
 
     @torch.inference_mode()
@@ -142,7 +147,8 @@ class T1Controller:
             if not 0. <= command[4] <= np.finfo(np.float32).max:
                 raise ValueError("Expected nonnegative waypoint time in seconds representable in float32")
             command = command.astype(np.float32)
-            cruise = (waypoint.cruise(np, command, self.speed, -np.float32(gravity[2]))
+            cruise = (waypoint.cruise(np, command, self.speed, -np.float32(gravity[2]),
+                                      forward_cap=self.waypoint_forward_cap, previous=self.state.speed)
                       if self.adaptive_speed else self.speed)
             vx = waypoint.gait_speed(np, command, cruise)
         elif self.stair_velocity:
@@ -166,7 +172,8 @@ class T1Controller:
                 command = route.command(np, vx, y, yaw)
         x = gait.proprio(omega, gravity, q, qd, self.prev, self.state)
         recover = self.command_mode == "waypoint" and waypoint.recovery(np, command)
-        next_state = gait.advance(self.state, vx, self.frequency, recovery=recover)
+        next_state = gait.advance(self.state, vx, self.frequency, recovery=recover,
+                                  fast=self.waypoint_forward_cap is not None)
         depth, stamp, fresh = self._frame(time_s, depth_m, depth_time_s)
         mean, memory, _ = self.policy.act(
             torch.as_tensor(x[None], device=self.device),

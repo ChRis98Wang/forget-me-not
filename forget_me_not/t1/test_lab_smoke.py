@@ -19,6 +19,7 @@ class LabSmoke(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.enterContext(patch.dict(os.environ, T1_LAB31_VENV=""))
         self.root = Path(tmp.name)
         shutil.copy(ROOT / "t1.sh", self.root)
         # Capture the commands at the host probe and isolated Python boundaries.
@@ -42,7 +43,7 @@ class LabSmoke(unittest.TestCase):
         with patch.object(runner, "resolve_device", return_value="cuda:0"):
             start, end, cfg, course = runner.configure(a, {}, True)
         self.assertEqual((start, course.level, a.lab_tof, cfg["vision_dr"], cfg["dr_preset"]),
-                         (0, 0, "enhanced", "v25", "deploy"))
+                         (0, 4 if a.fmn_toys else 0, "v25" if a.fmn_toys else "enhanced", "v25", "deploy"))
         calls = (self.root / "host").read_text().splitlines()
         self.assertEqual(calls[2], "probe")
         if args[0] == "smoke":
@@ -67,6 +68,36 @@ class LabSmoke(unittest.TestCase):
                 self.assertTrue(formal.fresh)
                 self.assertIsNone(formal.init_from)
 
+    def test_reuse_managed_lab_runtime(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lab_cli", ROOT / "tools/t1_lab31.py")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        shared = self.root / "other-runtime"
+        (self.root / ".venv-t1-lab31").rename(shared)
+        (shared / "pyvenv.cfg").touch()
+        (shared / ".t1-lab31").write_text("experimental-580")
+        with patch.dict(os.environ, T1_LAB31_VENV=str(shared), CUDA_VISIBLE_DEVICES="1"):
+            self.launch("toys-fmn", "--fresh")
+            with patch.object(cli.subprocess, "run") as call:
+                cli.probe("experimental-580")
+                self.assertEqual(call.call_args.args[0][0], str(shared / "bin/python"))
+                (shared / ".t1-lab31").unlink()
+                with self.assertRaisesRegex(ValueError, "managed Lab"):
+                    cli.probe("experimental-580")
+
+    def test_fmn_preset_and_smoke_match(self):
+        a, cfg = self.launch("toys-fmn", "--fresh")
+        probe, tiny = self.launch("smoke", "toys-fmn")
+        self.assertEqual(cfg, tiny)
+        self.assertTrue(a.fmn_toys and a.lab_fused_tof and a.tf32 and a.lab_graph)
+        self.assertEqual((a.cuda_budget_gib, a.batch_envs, a.rollout_kv), (20, 64, True))
+        self.assertEqual((a.epochs, a.minibatches, a.auto_batch_envs, a.level_floor), (4, 2, True, 4))
+        self.assertEqual((a.command_mode, cfg["waypoint_forward_cap"]), ("waypoint", 1.))
+        self.assertTrue(cfg["route_guard"] and a.adaptive_actor_lr)
+        self.assertEqual(a.out.name, "t1_lab31_toys-fmn")
+        self.assertEqual((probe.epochs, probe.minibatches), (1, 1))
+
     def test_original_probe_and_graph_override(self):
         a, cfg = self.launch("smoke", "--no-lab-graph")
         self.assertFalse(a.lab_graph)
@@ -77,15 +108,19 @@ class LabSmoke(unittest.TestCase):
         self.assertEqual(a.out, Path("runs/custom"))
 
     def test_check_uses_training_config_and_both_metric_rows(self):
-        for task in ("bridge", "toys"):
+        for task in ("bridge", "toys", "toys-fmn"):
             a, cfg = self.launch("smoke", task)
             manifest = dict(vars(a), env=cfg, tof_sampling=depth.sampling_info(cfg["camera"]))
+            if a.fmn_toys:
+                manifest.update(critic_memory_tag="true_step", toy_objective="footprint_v3")
             (a.out / "config_0.json").write_text(json.dumps(manifest, default=str))
             rows = [dict(iteration=i, total_samples=i*64, loss=1., camera_frames=12,
                          numeric_reset=0, ppo_steps=1, waypoint_hits=0) for i in (1, 2)]
-            if task == "toys":
+            if task.startswith("toys"):
                 for row in rows:
                     row["toy_events"] = 0
+                    if a.fmn_toys:
+                        row.update(toy_count=16, ppo_planned_steps=1, first_minibatch_kl=0.)
 
             def check():
                 (a.out / "metrics.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
@@ -100,5 +135,5 @@ class LabSmoke(unittest.TestCase):
             rows[0]["numeric_reset"] = 1
             self.assertNotEqual(check().returncode, 0)
             rows[0]["numeric_reset"] = 0
-            del rows[-1]["toy_events" if task == "toys" else "waypoint_hits"]
+            del rows[-1]["toy_events" if task.startswith("toys") else "waypoint_hits"]
             self.assertNotEqual(check().returncode, 0)

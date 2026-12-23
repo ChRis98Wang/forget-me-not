@@ -78,7 +78,7 @@ def _approach(xp, along, speed):
     return xp.where(xp.abs(along) > STOP_DISTANCE, speed*xp.clip(along/APPROACH_DISTANCE, -1., 1.), 0.)
 
 
-def cruise(xp, cmd, speed, upright):
+def cruise(xp, cmd, speed, upright, *, forward_cap=None, previous=0.):
     """Increase cruise speed only on clear approaches, using deployable inputs."""
     along = cmd[..., 0]*cmd[..., 3] + cmd[..., 1]*cmd[..., 2]
     cross = cmd[..., 1]*cmd[..., 3] - cmd[..., 0]*cmd[..., 2]
@@ -87,7 +87,18 @@ def cruise(xp, cmd, speed, upright):
     aligned = xp.clip((cmd[..., 3]-.98)/.018, 0., 1.)
     gain = room * centered * aligned * stair_speed.upright_gain(xp, upright)
     ceiling = xp.where(along >= 0., .28, .24)
-    return speed + xp.maximum(0., ceiling-speed)*gain
+    legacy = speed + xp.maximum(0., ceiling-speed)*gain
+    if forward_cap is None:
+        return legacy
+    # No additional policy input. Only accelerate on a straight, aligned
+    # approach with time and distance to brake back to nominal before a gate.
+    space = xp.maximum(0., along - RADIUS - gait.DT*forward_cap)
+    brake = xp.sqrt(speed**2 + 2.*gait.FAST_ACCEL*space)
+    deadline = speed + gait.FAST_ACCEL*xp.maximum(cmd[..., 4] - .2, 0.)
+    desired = speed + (forward_cap-speed)*gain
+    ramp = xp.maximum(speed, previous + gait.FAST_ACCEL*gait.DT)
+    fast = xp.minimum(xp.minimum(desired, ramp), xp.minimum(brake, deadline))
+    return xp.where(along >= 0., fast, legacy)
 
 
 def gait_speed(xp, cmd, speed):
@@ -130,8 +141,32 @@ def advance(xp, path, index, stage, waited, required, xy, velocity, heading_cos)
     return stage, index, waited, home, hit, error
 
 
+def _route_guard(xp, before, xy, f, cross, approaching, rotation, velocity):
+    """Bounded training reward in [-.82, .12]. No changes to the command or gates."""
+    # Signed closure of excess cross-track error E=max(0, |cross|-14 cm)
+    # at up to 15 cm/s. Use the SAME segment before and after the step.
+    # A sidestep entirely inside the tube earns and costs zero here.
+    delta = xy - before
+    prior = cross - (f[..., 0]*delta[..., 1] - f[..., 1]*delta[..., 0])
+    closed = xp.maximum(0., xp.abs(prior)-RADIUS) - xp.maximum(0., xp.abs(cross)-RADIUS)
+    correction = xp.where(approaching, .12*xp.clip(closed/(.15*gait.DT), -1., 1.), 0.)
+
+    # Apply the two one-sided guards in the exit frame, including on return.
+    # Each costs at most .35, scaled by proximity times outward speed.
+    y = xp.abs(xy[..., 1])
+    edge = xp.clip((y-.26)/.16, 0., 1.)
+    outward = xp.clip((y-xp.abs(before[..., 1]))/(.15*gait.DT), 0., 1.)
+    # R[0,0] is the actual heading exit test. For a MuJoCo free joint the
+    # angular rates are body-local, so dR/dt = R [omega]_x. Include pitch.
+    forward = rotation[..., 0, 0]
+    rate = rotation[..., 0, 1]*velocity[..., 5] - rotation[..., 0, 2]*velocity[..., 4]
+    heading = xp.clip((.8-forward)/.3, 0., 1.)
+    worsening = xp.clip(-rate/.5, 0., 1.)
+    return correction - .35*(edge*outward + heading*worsening)
+
+
 def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed, *, challenge=False,
-             toy_corridor=False):
+             toy_corridor=False, route_guard=False):
     """Measure both endpoints of this step against the SAME pre-switch goal."""
     goal, f = segment(xp, path, index, stage)
     direction = 1 - stage
@@ -192,4 +227,6 @@ def tracking(xp, path, index, stage, before, xy, rotation, velocity, speed, *, c
         excess = advance_v - xp.abs(reference) - .015
         travel = travel - xp.where(approaching, .45*xp.clip(excess/.10, 0., 1.), 0.)
     shaping = travel - .45*stall - lateral_cost - 1.8*(1.-heading)
+    if toy_corridor and route_guard:
+        shaping = shaping + _route_guard(xp, before, xy, f, cross, approaching, rotation, velocity)
     return motion, cross, heading, shaping

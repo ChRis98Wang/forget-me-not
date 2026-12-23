@@ -2,6 +2,10 @@
 
 `isaaclab-3.1` 分支使用 Isaac Lab 3.1 的无 Kit Newton MJWarp 求解器。训练循环保留原来的 Forget-Me-Not 视觉记忆、序列 PPO、步态时钟、课程、奖励及检查点格式。物理为 500 Hz，控制为 50 Hz，ToF 为 10 Hz。没有引入 RSL-RL、Isaac Sim、RTX 渲染或 OptiX 依赖。旧的 MJX-Warp 与原生 MuJoCo 命令仍可使用。
 
+## FMN V3 玩具往返
+
+在 `t1-toy-fmn` 分支按 [FMN V3 专用指南](TOY_FMN.md) 执行 `./t1.sh lab smoke toys-fmn` 和 `./t1.sh lab toys-fmn`。该入口有独立的课程、优化器和显存设置。下文中的 `isaaclab-3.1` 分支及普通 `lab toys` 命令用于旧基线。
+
 ## 在 Linux x86_64 上先验证一张卡
 
 [Isaac Lab 3.1 官方安装要求](https://isaac-sim.github.io/IsaacLab/release/3.1.0/source/isaaclab/installation.html)为驱动 **595.58.03** 或以上。R580 仅作为实验路径。本分支按 [CUDA 13.0 GA 对应的 Linux 驱动](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html) 将实验下限设为 **580.65.06**。这只能筛选候选主机，Warp JIT、CUDA Graph 和显存容量都要上机验证。低于下限请继续用已验证的 MJX-Warp 环境。

@@ -28,9 +28,12 @@ class Curriculum:
     last_gentle_rate: float | None = None
     toy_warmup: bool = False
     last_window_level: int | None = None
+    level_floor: int | None = None
 
     @property
     def min_level(self):
+        if self.level_floor is not None:
+            return self.level_floor
         return min(TOY_PREP) if self.toy_warmup else 0
 
     @property
@@ -42,6 +45,10 @@ class Curriculum:
             self.toy_warmup = True
         if self.toy_warmup and self.challenge != "toys":
             raise ValueError("Toy preparation requires the toy curriculum")
+        if self.level_floor is not None and (
+                self.challenge != "toys" or type(self.level_floor) is not int
+                or not (min(TOY_PREP) if self.toy_warmup else 0) <= self.level_floor <= self.max_level):
+            raise ValueError("Invalid toy level floor")
         if not self.min_level <= self.level <= self.max_level or self.window < 1:
             raise ValueError("Expected a valid starting level and positive episode window")
         if self.challenge is not None:
@@ -157,6 +164,8 @@ class EpisodeTracker:
                 result.update(promotion_threshold=CHALLENGE_PROMOTION, promotion_streak=max(c.streak, 0))
             if c.challenge in STAIRS:
                 result["stair_height_cm"] = 2 + c.level
+            if c.level_floor is not None:
+                result["level_floor"] = c.level_floor
             if c.challenge == "toys":
                 result.update(toy_count=toy_count(c.level), window_size=c.window,
                               window_arrivals=c.arrivals, window_gentle=c.gentle_arrivals)

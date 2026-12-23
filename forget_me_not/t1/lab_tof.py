@@ -108,12 +108,12 @@ def _reduce(z):
 
 def reduce_depth(z, enhanced=True):
     """Reduce a raw batch once. The legacy enhanced flag does not affect resizing."""
+    # A depth-only ray batch can exceed the exposure memory limit. Validate
+    # each sub-batch separately so no full-batch image temporaries survive.
+    if z.ndim == 3 and z.shape[1:] == _RAW and len(z) > _RAW_CHUNK:
+        return torch.cat([_reduce(_valid(x)) for x in z.split(_RAW_CHUNK)])
     z = _valid(z)
-    if z.shape[1:] == _POLICY:
-        return z
-    if len(z) > _RAW_CHUNK:
-        return torch.cat([_reduce(x) for x in z.split(_RAW_CHUNK)])
-    return _reduce(z)
+    return z if z.shape[1:] == _POLICY else _reduce(z)
 
 
 # Signed int32 with logical shifts, matching vision_dr's modular uint32 draws.
@@ -198,7 +198,8 @@ class ActiveToF:
     """
     preset = "v25"
 
-    def __init__(self, count, seed, device, enhanced=True):
+    def __init__(self, count, seed, device, enhanced=True, *, fused=False):
+        self.fused = fused
         self.episodes = vision_dr.Episodes(count, seed, "v25")
         self.enhanced = enhanced
         self.ids = torch.arange(count, device=device)
@@ -210,12 +211,12 @@ class ActiveToF:
         """Resample V25 parameters for reset rows, returning the full NumPy arrays."""
         mask = np.asarray(mask, bool)
         p = self.episodes.reset(mask, control_steps)
-        ids = torch.as_tensor(np.flatnonzero(mask), device=self.ids.device)
+        ids = torch.from_numpy(np.flatnonzero(mask)).to(self.ids.device, non_blocking=True)
         self.steps.index_fill_(0, ids, 0)
         self.previous.index_fill_(0, ids, _FAR)
         for k in ("key", "latency", "strength", "scale", "sigma", "hole_fraction", "pixel_drop"):
             values = p[k].view(np.int32) if k == "key" else p[k]
-            self.params[k] = torch.as_tensor(values, device=self.ids.device)
+            self.params[k] = torch.as_tensor(values).to(self.ids.device, non_blocking=True)
         return p
 
     def _ids(self, ids):
@@ -248,20 +249,35 @@ class ActiveToF:
         steps = self.steps[ids, None, None]
         frame = _mix(p["key"] + steps * 0x9e3779b9)
         counter = frame + y * _RAW[1] + x + 1
-        lost, fly = _pair(_mix(counter))
         invalid = (z >= _FAR) | _hole(p, frame, y, x)
         drop = p["pixel_drop"]
         if self.enhanced:
+            lost, fly = _pair(_mix(counter))
             z, extra_drop, edge_loss = _artifacts(z, y, x, p["strength"], fly,
                                                   normals, reflectance, speed)
             invalid = invalid | edge_loss
             drop = drop + extra_drop
+            del fly, extra_drop, edge_loss
+        else:
+            # Keep the exact V25 dropout draw. The upper 16 bits only drive
+            # the optional edge artifact and need no full-size float plane.
+            lost = (_mix(counter) & 0xffff).float() / 65536.
+        invalid = invalid | (lost < drop)
+        del lost, drop
         a, b = _pair(_mix(counter ^ 0x68bc21eb))
+        del counter
         noise = (-2 * (a + .5 / 65536.).log()).sqrt() * (2 * math.pi * b).cos()
+        del a, b
         noisy = z * p["scale"] + noise * (p["sigma"] * (z / _FAR))
-        image = torch.where(invalid | (lost < drop), _FAR, noisy.clamp(_NEAR, _FAR))
+        image = torch.where(invalid, _FAR, noisy.clamp(_NEAR, _FAR))
+        # Release the raw image planes before the tile medians allocate scratch.
+        del invalid, noisy, noise, z
         if raw:
-            image = _reduce(image)
+            if self.fused:
+                from .lab_tiles import reduce
+                image = reduce(image)
+            else:
+                image = _reduce(image)
         if self.enhanced:
             freeze, _ = _pair(_mix(frame ^ 0x357b1a45))
             hold = (steps > 0) & (freeze < .04 * p["strength"])
@@ -289,10 +305,12 @@ class ActiveToF:
             raise ValueError("Expected speed [B]")
         if not len(ids):
             return self.previous[:0]
-        if z.shape[1:] == _RAW and len(ids) > _RAW_CHUNK:
+        # Fused reduction needs no image-sized median or plane-fit scratch.
+        chunk = 2 * _RAW_CHUNK if self.fused and not self.enhanced else _RAW_CHUNK
+        if z.shape[1:] == _RAW and len(ids) > chunk:
             out = []
-            for start in range(0, len(ids), _RAW_CHUNK):
-                s = slice(start, start + _RAW_CHUNK)
+            for start in range(0, len(ids), chunk):
+                s = slice(start, start + chunk)
                 args = [v[s] if v is not None else None for v in (normals, reflectance, speed)]
                 out.append(self._expose(z[s], ids[s], *args))
             return torch.cat(out)

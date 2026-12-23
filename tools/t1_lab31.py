@@ -88,19 +88,25 @@ def install(mode, experimental):
     print(f"Installed {python}. Select a free GPU with CUDA_VISIBLE_DEVICES and run probe.")
 
 
+def runtime_venv():
+    """An isolated checkout can reuse another managed Lab installation for execution only."""
+    return Path(os.environ.get("T1_LAB31_VENV") or VENV).absolute()
+
+
 def probe(mode):
     mask = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if not mask or mask == "-1" or "," in mask:
         raise ValueError("Set CUDA_VISIBLE_DEVICES to one assigned GPU index or UUID before probe")
-    marker = VENV / ".t1-lab31"
-    if VENV.is_symlink() or not marker.is_file() or not (VENV / "pyvenv.cfg").is_file():
-        raise ValueError("Run install first")
+    runtime = runtime_venv()
+    marker = runtime / ".t1-lab31"
+    if runtime.is_symlink() or marker.is_symlink() or not marker.is_file() or not (runtime / "pyvenv.cfg").is_file():
+        raise ValueError(f"Expected a managed Lab environment at {runtime}. Check T1_LAB31_VENV or run install")
     installed = marker.read_text().strip()
     if installed not in ("official", "experimental-580"):
         raise ValueError("Installation incomplete. Retry install")
     if mode != "official" and installed != "experimental-580":
         raise ValueError("Below the Lab driver minimum. Run install --experimental-580 to opt in")
-    subprocess.run([str(VENV / "bin/python"), "-I", str(Path(__file__).resolve()), "_gpu"],
+    subprocess.run([str(runtime / "bin/python"), "-I", str(Path(__file__).resolve()), "_gpu"],
                    env=clean_env(), check=True)
 
 
@@ -117,7 +123,7 @@ def warp_check(wp, tensor):
 def gpu_probe():
     from importlib.metadata import version
 
-    if Path(sys.prefix).resolve() != VENV or sys.version_info[:2] != (3, 12):
+    if Path(sys.prefix).resolve() != runtime_venv().resolve() or sys.version_info[:2] != (3, 12):
         raise ValueError("Expected the managed Python 3.12 environment")
     for requirement in PACKAGES:
         if "==" in requirement:
@@ -163,6 +169,12 @@ def check_smoke(task, out):
     if (cfg["engine"], env["terrain"], env["command_mode"], env["camera"], env["vision_dr"]) != (
             "isaaclab", terrain, mode, "tof_v25", "v25"):
         raise ValueError(f"Unexpected environment for {task} in {out}")
+    if task == "toys-fmn" and not (
+            cfg.get("fmn_toys") and cfg.get("critic_memory_tag") == "true_step"
+            and cfg.get("toy_objective") == "footprint_v3" and cfg.get("replay") == "packed"
+            and env.get("toy_corridor") and env.get("adaptive_speed")
+            and env.get("waypoint_forward_cap") == 1.):
+        raise ValueError(f"Expected FMN V3 five-dimensional waypoints in {out}")
     tof = cfg["tof_sampling"]
     if tof["raw_shape"] != [190, 288] or tof["policy_shape"] != [42, 72]:
         raise ValueError(f"Unexpected ToF dimensions in {out}")
@@ -175,9 +187,13 @@ def check_smoke(task, out):
                 or not math.isfinite(row["loss"]) or row["numeric_reset"] != 0
                 or row["ppo_steps"] <= 0 or row["camera_frames"] <= 0
                 or (mode == "waypoint" and "waypoint_hits" not in row)
+                or (task == "toys-fmn" and (row.get("toy_count") != 16
+                    or row.get("ppo_steps") != row.get("ppo_planned_steps")
+                    or not math.isfinite(row.get("first_minibatch_kl", math.inf))))
                 or (terrain == "toys" and "toy_events" not in row)):
             raise ValueError(f"Failed {task} smoke metrics at update {i} in {out}")
-    print(f"PASS T1 Lab | {terrain} | {mode} | 2 updates | {out}")
+    label = task if task == "toys-fmn" else terrain
+    print(f"PASS T1 Lab | {label} | {mode} | 2 updates | {out}")
 
 
 def main():
@@ -189,7 +205,7 @@ def main():
                            help="allow testing drivers 580.65.06 through versions below 595.58.03")
     commands.add_parser("probe", help="execute Torch and Warp on one selected GPU")
     check = commands.add_parser("check-smoke", help="validate an isolated T1 smoke run")
-    check.add_argument("task", choices=("bridge", "toys", "stairs-velocity", "toys-velocity"))
+    check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "stairs-velocity", "toys-velocity"))
     check.add_argument("out", type=Path)
     args = parser.parse_args()
     if args.command == "check-smoke":
@@ -197,11 +213,13 @@ def main():
         return
     mode = inspect_host()
     if args.command == "install":
+        if os.environ.get("T1_LAB31_VENV"):
+            raise ValueError("T1_LAB31_VENV is for runtime reuse. Unset it to install in this checkout")
         install(mode, args.experimental_580)
     elif args.command == "probe":
         probe(mode)
     else:
-        print(f"uv: {shutil.which('uv') or 'missing'} | Python: {VENV / 'bin/python'}")
+        print(f"uv: {shutil.which('uv') or 'missing'} | Python: {runtime_venv() / 'bin/python'}")
 
 
 if __name__ == "__main__":

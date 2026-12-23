@@ -23,7 +23,7 @@ def _device(device):
 class LabEnv:
     """50 Hz batched rollout with partial reset and 10 Hz per-lane exposures."""
 
-    def __init__(self, count, cfg, seed, device, *, lab_tof_mode="v25", graph=True):
+    def __init__(self, count, cfg, seed, device, *, lab_tof_mode="v25", graph=True, fused_tof=False):
         wp.init()
         self.device = torch.device(device)
         self.count, self.cfg = count, cfg.copy()
@@ -38,8 +38,10 @@ class LabEnv:
         if visual not in ("v25", "off"):
             raise ValueError("Use --vision-dr v25 or off for Isaac Lab T1")
         self.vision_steps = cfg.get("vision_steps", 0)
-        self.visual = lab_tof.ActiveToF(count, seed, device, self.enhanced) if visual == "v25" else None
+        self.visual = (lab_tof.ActiveToF(count, seed, device, self.enhanced, fused=fused_tof)
+                       if visual == "v25" else None)
         self.dr = domain.Episodes(count, seed, preset) if preset != "off" else None
+        self.params = {} if self.dr else None
         self.rng = [np.random.default_rng(seed+i) for i in range(count)]
         rng = np.random.default_rng(0)
         boxes = (challenges.layout(self.challenge, rng, 1., cfg.get("approach_m", .5))
@@ -84,7 +86,7 @@ class LabEnv:
         self.image = torch.full((count, depth.HEIGHT, depth.WIDTH), depth.FAR, device=device)
 
     def tensor(self, x, dtype=None):
-        return torch.as_tensor(x, device=self.device, dtype=dtype)
+        return torch.as_tensor(x, dtype=dtype).to(self.device, non_blocking=True)
 
     def reset(self):
         return self.reset_done(np.ones(self.count, bool), self.cfg)
@@ -97,16 +99,16 @@ class LabEnv:
         self.stones[done] = cfg["terrain"] == "stones"
         self.ticks[done] = 0
         task, s = self.task, self.state
-        starts = np.broadcast_to(self.home, (self.count, len(self.home))).copy()
-        for i in lanes:
+        starts = np.broadcast_to(self.home, (len(lanes), len(self.home))).copy()
+        for row, i in enumerate(lanes):
             if self.challenge:
                 self.layouts[i] = challenges.layout(self.challenge, self.rng[i], cfg["difficulty"], task.approach)
             elif self.stones[i]:
                 self.layouts[i] = _layout(self.rng[i], cfg["difficulty"], task.approach)
             if task.stable:
                 y, yaw = route.spawn(self.rng[i])
-                starts[i, 1] = y
-                starts[i, 3:7] = (np.cos(yaw/2), 0., 0., np.sin(yaw/2))
+                starts[row, 1] = y
+                starts[row, 3:7] = (np.cos(yaw/2), 0., 0., np.sin(yaw/2))
             if task.stair_velocity:
                 self.programs[i] = stair_speed.sample(self.speed_rng[i], task.speed, task.fixed_speed)
             if task.waypoint:
@@ -119,23 +121,34 @@ class LabEnv:
             if k in s:
                 s[k] = s[k].index_fill(0, ids, 0)
         s["last_ctrl"] = s["last_ctrl"].index_copy(0, ids, task.home.expand(len(ids), -1))
-        s.update(layout=self.tensor(self.layouts), stones=self.tensor(self.stones))
+        # Layout and program buffers are internal state, never observations
+        # retained by PPO. Only transfer changed lanes after the first reset.
+        def update(dst, name, values):
+            if name not in dst or len(lanes) == self.count:
+                dst[name] = self.tensor(values)
+            else:
+                dst[name].index_copy_(0, ids, self.tensor(values[lanes]))
+
+        update(s, "layout", self.layouts)
+        update(s, "stones", self.stones)
         if task.waypoint:
-            s.update(path=self.tensor(self.paths), wp_index=s["wp_index"].index_fill(0, ids, 1))
+            update(s, "path", self.paths)
+            s["wp_index"] = s["wp_index"].index_fill(0, ids, 1)
         if task.stair_velocity:
-            s.update(program=self.tensor(self.programs))
+            update(s, "program", self.programs)
         v = self.visual.reset(done, self.vision_steps) if self.visual else None
         pitch = task.pitch + (v["pitch"] if v else 0.)
         r = depth.rotation(np, v["roll"] if v else 0., np.clip(pitch, -90., 90.), v["yaw"] if v else 0.)
         self.optical = self.tensor(r, torch.float32).expand(self.count, 3, 3)
         self.mount = self.tensor(task.mount + v["mount"] if v else task.mount, torch.float32).expand(self.count, 3)
         p = self.dr.reset(done) if self.dr else None
-        self.params = None
         if p:
-            keys = ("delay", "feedback_delay", "sensor_bias", "wrench", "push_tick")
-            self.params = {k: self.tensor(p[k]) for k in keys}
-            self.params["key"] = self.tensor(p["key"].view(np.int32))
-        vel = domain.initial(p, starts) if p else np.zeros((self.count, 20), np.float32)
+            for key in ("delay", "feedback_delay", "sensor_bias", "wrench", "push_tick"):
+                update(self.params, key, p[key])
+            update(self.params, "key", p["key"].view(np.int32))
+            vel = domain.initial({k: p[k][lanes] for k in ("q0", "wheel0")}, starts)
+        else:
+            vel = np.zeros((len(lanes), 20), np.float32)
         with _device(self.device):
             data = self.physics.reset(done, ids, s, starts, vel, p)
         return self._observe(data, ids, reset=True)
@@ -176,13 +189,15 @@ class LabEnv:
             # Trace only due lanes. Bound raw buffers even on a simultaneous
             # reset of 1024+ worlds. Held frames remain immutable for replay.
             self.image = self.image.clone()
-            for ix in ids.split(lab_tof._RAW_CHUNK):
+            depth_only = self.visual is None or not self.enhanced
+            for ix in ids.split(lab_rays.render_chunk(depth_only)):
                 delay = self.visual.latency(ix) if self.visual else 0
                 pose = self.poses[ix, delay]
                 rotation = pose[:, 3:].view(-1, 3, 3)
                 origin = pose[:, :3] + (rotation @ self.mount[ix, :, None]).squeeze(-1)
                 z, normals, rho = lab_rays.render(origin, rotation @ self.optical[ix],
-                                                  s["layout"], s["stones"], ix, self.challenge)
+                                                  s["layout"], s["stones"], ix, self.challenge,
+                                                  depth_only=depth_only)
                 if self.visual:
                     image = self.visual.capture(z, ix, normals=normals, reflectance=rho,
                                                 speed=data.qvel[ix, :2].norm(dim=-1))
@@ -196,26 +211,29 @@ class LabEnv:
         bad_action = ~torch.isfinite(action).all(-1)
         action = torch.where(bad_action[:, None], 0., action)
         task = self.task
+        timer = getattr(self, "phase_timer", None)
         ctrl, phase, speed, stance, lift = task.targets(self.state, action)
         before = self.physics.qpos[:, :2].clone()
         with _device(self.device):
             data, contact, pit, bad, overflow = self.physics.advance(ctrl, self.state, self.params)
+        if timer:
+            timer.mark("physics")
         self.state, metrics, progress = task.finish(data, self.state, action, phase, speed, stance,
                                                     lift, contact, pit, before)
+        if timer:
+            timer.mark("task")
         self.vision_steps += 1
         self.ticks += 1
         arrived = self.ticks % _CAMERA_STEPS == 0
         obs = self._observe(data, self.tensor(np.flatnonzero(arrived)))
+        if timer:
+            timer.mark("observe")
         bad |= ~torch.isfinite(metrics["reward"]) | ~torch.isfinite(progress)
         for key in ("proprio", "command", "height", "velocity", "pose", "depth"):
             bad |= ~torch.isfinite(obs[key].flatten(1)).all(1)
-        for key, value in metrics.items():
-            fallback = -8. if key == "reward" else int(key == "done")
-            metrics[key] = torch.where(bad, torch.full_like(value, fallback), value)
-        metrics["numeric_reset"] = bad
-        metrics["epa_reset"], fatal = self.physics.overflow.masks(overflow)
-        stats = [metrics["done"], metrics["timeout"], metrics["reward"], (self.state["stage"] == 2) & ~bad,
-                 progress.masked_fill(bad, 0.), metrics["success"], bad, fatal, bad_action]
+        epa, fatal = self.physics.overflow.masks(overflow)
+        stats = [metrics["done"], metrics["timeout"], metrics["reward"], self.state["stage"] == 2,
+                 progress, metrics["success"], bad, fatal, bad_action]
         if self.toys:
             stats.extend([metrics["arrived"], metrics["gentle"]])
         done, timeout, rewards, reverse, fraction, wins, codes, full, invalid, *toy = torch.stack(stats).cpu().numpy()
@@ -227,8 +245,18 @@ class LabEnv:
             self.faults += int(codes.sum())
             if self.faults > max(2, self.count // 100):
                 raise FloatingPointError("Too many Newton numeric faults in one rollout")
-            ids = self.tensor(np.flatnonzero(codes))
+            # Healthy steps need no per-metric mask kernels. Patch the same
+            # lanes for the host tracker and the device replay on a fault.
+            failed = codes.astype(bool)
+            ids = self.tensor(np.flatnonzero(failed))
             obs = {k: v.index_fill(0, ids, 0) for k, v in obs.items()}
+            for key, value in metrics.items():
+                fallback = -8. if key == "reward" else int(key == "done")
+                metrics[key] = value.index_fill(0, ids, fallback)
+            done[failed], rewards[failed] = 1., -8.
+            for value in (timeout, reverse, fraction, wins, *toy):
+                value[failed] = 0.
+        metrics["numeric_reset"], metrics["epa_reset"] = bad, epa
         done = done.astype(bool)
         tracker.step_arrays(rewards, done, reverse.astype(bool), fraction, wins.astype(bool),
                             *(v.astype(bool) for v in toy))

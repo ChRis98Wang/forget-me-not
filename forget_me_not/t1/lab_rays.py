@@ -10,7 +10,7 @@ import math
 import torch
 import warp as wp
 
-from . import challenges, depth
+from . import challenges, depth, lab_tof
 from .env import _PIT
 
 _X = wp.constant(math.tan(math.radians(depth.V25_HFOV / 2)))
@@ -63,24 +63,17 @@ def _box_hit(layout: wp.array3d[float], n: int, i: int, o: wp.vec3,
     return best, face, hit_id
 
 
-@wp.kernel(enable_backward=False)
-def _trace(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.array3d[float],
-           stones: wp.array[wp.bool], ids: wp.array[wp.int64], challenge: bool, toys: bool,
-           heads: wp.array2d[int], links: wp.array2d[int], z: wp.array3d[float],
-           normals: wp.array4d[float], reflectance: wp.array3d[float]):
-    b, row, col = wp.tid()
+@wp.func
+def _trace_hit(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.array3d[float],
+               stones: wp.array[wp.bool], ids: wp.array[wp.int64], challenge: bool, toys: bool,
+               heads: wp.array2d[int], links: wp.array2d[int], b: int, row: int, col: int):
     u = ((float(col) + 0.5) * (2.0 / float(_RAW_W)) - 1.0) * _X
     v = ((float(row) + 0.5) * (2.0 / float(_RAW_H)) - 1.0) * _Y
     lane = ids[b]
     if lane < wp.int64(0) or lane >= wp.int64(layout.shape[0]):
         # Avoid undefined device memory reads for a malformed scheduler ID.
         # Expose a numeric fault to the environment for this lane.
-        z[b, row, col] = wp.NAN
-        normals[b, 0, row, col] = 0.0
-        normals[b, 1, row, col] = 0.0
-        normals[b, 2, row, col] = 0.0
-        reflectance[b, row, col] = 0.0
-        return
+        return float(wp.NAN), wp.vec3(0.0), int(-3)
     n = int(lane)
     o, r = origin[b], rotation[b]
     d = r * wp.vec3(1.0, -u, -v)  # Unnormalized: the ray parameter is optical Z.
@@ -122,23 +115,52 @@ def _trace(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.a
     # A too-close occluder is a missing return, even if a valid surface lies behind it.
     if best < _NEAR:
         best, face, hit_id = float(_FAR), wp.vec3(0.0), -2
-    local = wp.transpose(r) * face
+    return best, face, hit_id
+
+
+@wp.kernel(enable_backward=False)
+def _trace_z(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.array3d[float],
+             stones: wp.array[wp.bool], ids: wp.array[wp.int64], challenge: bool, toys: bool,
+             heads: wp.array2d[int], links: wp.array2d[int], z: wp.array3d[float]):
+    b, row, col = wp.tid()
+    best, face, hit_id = _trace_hit(origin, rotation, layout, stones, ids, challenge, toys,
+                                    heads, links, b, row, col)
     z[b, row, col] = best
+
+
+@wp.kernel(enable_backward=False)
+def _trace(origin: wp.array[wp.vec3], rotation: wp.array[wp.mat33], layout: wp.array3d[float],
+           stones: wp.array[wp.bool], ids: wp.array[wp.int64], challenge: bool, toys: bool,
+           heads: wp.array2d[int], links: wp.array2d[int], z: wp.array3d[float],
+           normals: wp.array4d[float], reflectance: wp.array3d[float]):
+    b, row, col = wp.tid()
+    best, face, hit_id = _trace_hit(origin, rotation, layout, stones, ids, challenge, toys,
+                                    heads, links, b, row, col)
+    z[b, row, col] = best
+    local = wp.transpose(rotation[b]) * face if hit_id != -3 else wp.vec3(0.0)
     normals[b, 0, row, col] = -local[1]
     normals[b, 1, row, col] = -local[2]
     normals[b, 2, row, col] = local[0]
     albedo = 0.55 if hit_id == -1 else 0.0
     if hit_id >= 0:
+        n = int(ids[b])
         albedo = 0.12 + 0.8 * float((hit_id * 37 + n * 13 + 19) % 101) / 100.0
     reflectance[b, row, col] = albedo
 
 
-def render(origin, rotation, layout, stones, ids, challenge=None):
+def render_chunk(depth_only):
+    # Depth-only can trace 4x more lanes than the five-channel renderer
+    # without raising its output footprint. Exposure/reduction stay bounded.
+    return lab_tof._RAW_CHUNK * (4 if depth_only else 1)
+
+
+def render(origin, rotation, layout, stones, ids, challenge=None, *, depth_only=False):
     """Trace all 190 x 288 pixels for each selected environment on the current stream.
 
     origin[B,3] and rotation[B,3,3] already include mount/extrinsics.
     ids[B] indexes layout[N,K,5] and stones[N], with valid lane IDs supplied
     by the scheduler. Return optical Z [B,H,W], normals [B,3,H,W], albedo [B,H,W].
+    V25 without extra artifacts can request depth_only for (Z, None, None).
     """
     device, b = origin.device, ids.numel()
     if challenge not in (None, *challenges.TASKS):
@@ -153,8 +175,8 @@ def render(origin, rotation, layout, stones, ids, challenge=None):
         raise TypeError("Use float32 geometry, int64 IDs and boolean stone masks")
     h, w = depth.V25_HEIGHT, depth.V25_WIDTH
     z = origin.new_empty((b, h, w))
-    normals = origin.new_empty((b, 3, h, w))
-    reflectance = torch.empty_like(z)
+    normals = None if depth_only else origin.new_empty((b, 3, h, w))
+    reflectance = None if depth_only else torch.empty_like(z)
     if b == 0:
         return z, normals, reflectance
 
@@ -168,9 +190,10 @@ def render(origin, rotation, layout, stones, ids, challenge=None):
     if toys and layout.shape[1]:
         wp.launch(_bin_toys, dim=(b, layout.shape[1]), inputs=[boxes, lanes, grid, next_box],
                   device=str(device), stream=stream)
-    wp.launch(_trace, dim=(b, h, w), device=str(device), stream=stream,
+    outputs = (z,) if depth_only else (z, normals, reflectance)
+    wp.launch(_trace_z if depth_only else _trace, dim=(b, h, w), device=str(device), stream=stream,
               inputs=[wp.from_torch(origin.contiguous(), dtype=wp.vec3),
                       wp.from_torch(rotation.contiguous(), dtype=wp.mat33), boxes, mask, lanes,
                       challenge is not None, toys, grid, next_box],
-              outputs=[wp.from_torch(t) for t in (z, normals, reflectance)])
+              outputs=[wp.from_torch(t) for t in outputs])
     return z, normals, reflectance

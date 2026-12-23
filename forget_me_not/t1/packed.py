@@ -12,7 +12,43 @@ from forget_me_not.algorithms.modules.memory_backbones.forget_me_not_memory impo
 )
 
 
-def odometer_steps(a, p, init_odo, done, cuts=None):
+def _episode_gru(x, h, weights, training, boundaries):
+    """Run all episodes, including the mirrored lanes, in one unpadded GRU.
+
+    boundaries is done[:-1] already on the host. Split AFTER terminal ticks.
+    Only the first segment of each lane inherits its rollout-boundary state.
+    """
+    ticks, lanes, _ = x.shape
+    n = lanes // 2
+    resets, ids = np.nonzero(boundaries)
+    # Source rows for each segment in x.view(time * lanes, features).
+    start = np.r_[np.zeros(n, np.int64), resets + 1]
+    lane = np.r_[np.arange(n), ids]
+    by_lane = np.lexsort((start, lane))
+    end = np.full(len(start), ticks, dtype=np.int64)
+    prev, following = by_lane[:-1], by_lane[1:]
+    end[prev] = np.where(lane[prev] == lane[following], start[following], ticks)
+    length = end - start
+    order = np.argsort(-length, kind="stable")
+    # Construct exactly ticks * n gather indices, even on reset storms.
+    sizes = np.cumsum(np.bincount(length)[::-1])[::-1][1:].copy()
+    time = np.repeat(np.arange(len(sizes)), sizes)
+    segment = order[np.arange(ticks*n) - (np.cumsum(sizes)-sizes)[time]]
+    flat = (start[segment] + time) * lanes + lane[segment]
+    pairs = np.stack((flat, flat+n), axis=1).ravel()
+    inverse = np.empty_like(pairs)
+    inverse[pairs] = np.arange(len(pairs))
+    first = np.stack((lane[order], lane[order]+n), axis=1)
+    first[start[order] != 0] = lanes
+    mapping = torch.from_numpy(np.concatenate((pairs, inverse, first.ravel()))).to(x.device, non_blocking=True)
+    take, restore, source = mapping.split([ticks*lanes, ticks*lanes, first.size])
+    padded = torch.cat((h, h.new_zeros(1, h.shape[1])))
+    y, _ = torch.gru(x.flatten(0, 1).index_select(0, take), torch.from_numpy(2*sizes),
+                     padded.index_select(0, source)[None], weights, True, 1, 0., training, False)
+    return y.index_select(0, restore).view(ticks, lanes, -1)
+
+
+def odometer_steps(a, p, init_odo, done, cuts=None, *, boundaries=None):
     """Return predicted local [dx, dy, dyaw] for [time, env, 44] scaled observations.
 
     The T1 action head masks the integrated pose. Replay needs only increments,
@@ -34,17 +70,22 @@ def odometer_steps(a, p, init_odo, done, cuts=None):
                a.odo_gru_input.bias, recurrent_bias]
     if cuts is None:
         cuts = (np.flatnonzero(done[:-1].cpu().numpy().any(axis=1)) + 1).tolist()
-    h = h[None]
-    trajectory = []
-    start = 0
-    for stop in (*cuts, len(p)):
-        if start:
-            h = h * keep_both[start - 1]
-        output, h = torch.gru(x[start:stop], h, weights, True, 1, 0., a.training, False, False)
-        trajectory.append(output)
-        start = stop
+    if boundaries is not None and len(cuts) >= 3:
+        # Large microbatches often contain resets on many different ticks.
+        # One packed call avoids reloading recurrent weights at every cut.
+        hidden = _episode_gru(x, h, weights, a.training, boundaries)
+    else:
+        h = h[None]
+        trajectory = []
+        start = 0
+        for stop in (*cuts, len(p)):
+            if start:
+                h = h * keep_both[start - 1]
+            output, h = torch.gru(x[start:stop], h, weights, True, 1, 0., a.training, False, False)
+            trajectory.append(output)
+            start = stop
 
-    hidden = trajectory[0] if len(trajectory) == 1 else torch.cat(trajectory)
+        hidden = trajectory[0] if len(trajectory) == 1 else torch.cat(trajectory)
     raw = a.odometer_increment_scale * a.odo_head(hidden)[..., :3]
     # Scalars avoid Python-tuple-to-device transfers inside the recurrent loop.
     dx, dy, yaw = (b * torch.tanh(v / b) for v, b in zip(raw.unbind(-1), a.odometer_step_bounds[:3]))
@@ -132,7 +173,7 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, schedule=Non
     done = batch["done"]
     steps, count = done.shape
     p = batch["proprio"] * model.scale
-    increment = odometer_steps(a, p, odo, done, cuts)
+    increment = odometer_steps(a, p, odo, done, cuts, boundaries=batch.get("_boundaries"))
 
     if schedule is None:
         schedule = _frame_schedule(batch, frames, cuts=cuts)

@@ -266,7 +266,8 @@ class ForgetMeNotMemory(TransformerXLModule):
         start = self.backbone_state_dim + self.selection_state_dim - 3 * entries
         return state[:, start : start + 3 * entries].reshape(state.shape[0], 3, entries)
 
-    def _selection_block(self, block, h, cache, relative, codes, mask, bias, pose=None, far=None, rel=None):
+    def _selection_block(self, block, h, cache, relative, codes, mask, bias, pose=None, far=None, rel=None,
+                         *, kv=None, layer=None):
         """One or several queries. Batched replay supplies per-query ages, masks and poses."""
         if codes.ndim == 2:
             codes, mask = codes[:, None], mask[:, None]
@@ -278,11 +279,14 @@ class ForgetMeNotMemory(TransformerXLModule):
                 rel = (rel[0][:, None], rel[1])
         batch, steps, d_model = h.shape
         normalized = block.attention_norm(h)
-        keys_input = torch.cat((block.attention_norm(cache), normalized), dim=1)
         q = block.q_proj(normalized).view(batch, steps, block.num_heads, block.head_dim)
-        k = block.k_proj(keys_input).view(batch, keys_input.shape[1], block.num_heads, block.head_dim)
-        v = block.v_proj(keys_input).view(batch, keys_input.shape[1], block.num_heads, block.head_dim)
-        r = block.r_proj(relative)
+        if kv is None:
+            keys_input = torch.cat((block.attention_norm(cache), normalized), dim=1)
+            k, v, r = block.k_proj(keys_input), block.v_proj(keys_input), block.r_proj(relative)
+        else:
+            k, v, r = kv.project(layer, normalized)
+        k = k.view(batch, -1, block.num_heads, block.head_dim)
+        v = v.view(batch, -1, block.num_heads, block.head_dim)
         if far is not None:
             r = r + far.to(r.dtype)
         r = r.view(-1, block.num_heads, block.head_dim)
@@ -313,7 +317,7 @@ class ForgetMeNotMemory(TransformerXLModule):
         h = h + block.ffn_out(F.gelu(block.ffn_in(block.ffn_norm(h))))
         return h, probabilities
 
-    def _selection_attend(self, x, cache, valid, age, p, pose=None):
+    def _selection_attend(self, x, cache, valid, age, p, pose=None, *, kv=None):
         """Run all layers for one new entry. x [B, E], cache [B, L, M, D], valid, age, p [B, M].
         Return the memory readout, the layer inputs [B, L, D], the first-layer attention [B, M]."""
         batch = x.shape[0]
@@ -343,12 +347,12 @@ class ForgetMeNotMemory(TransformerXLModule):
             layer_inputs.append(h[:, 0])
             far = torch.matmul(self.age_far_table, self.age_far_map[layer].to(torch.float32).t()) if self.age_far else None
             rel = (rel_features, self.age_rel_map[layer]) if self.age_rel else None
-            if features is None:
-                h, probabilities = self._selection_block(block, h, cache[:, layer], relative, codes, mask, bias, far=far, rel=rel)
-            else:
-                h, probabilities = self._selection_block(block, h, cache[:, layer], relative, codes, mask, bias,
-                                                    (features, self.pose_proj[layer], self.pose_bias[layer],
-                                                     self.pose_read[layer] if self.pose_code == "logit+read" else None), far=far, rel=rel)
+            pose_info = None if features is None else (
+                features, self.pose_proj[layer], self.pose_bias[layer],
+                self.pose_read[layer] if self.pose_code == "logit+read" else None)
+            h, probabilities = self._selection_block(
+                block, h, cache[:, layer], relative, codes, mask, bias,
+                pose=pose_info, far=far, rel=rel, kv=kv, layer=layer)
             if layer == 0:
                 attention_score = probabilities[:, :, 0, : self.memory_length].mean(dim=1)
         readout = self.down_projection(self.final_norm(h))[:, 0]
@@ -357,7 +361,7 @@ class ForgetMeNotMemory(TransformerXLModule):
             readout = readout + torch.matmul(stats, self.age_head_map.to(torch.float32).t()).to(readout.dtype)
         return readout, torch.stack(layer_inputs, dim=1), attention_score
 
-    def _backbone_step(self, x, hidden, *, sequence_grad=False, replay_choice=None, return_choice=False):
+    def _backbone_step(self, x, hidden, *, sequence_grad=False, replay_choice=None, return_choice=False, kv=None):
         # T1 torch PPO: opt-in gradients within the current rollout, and replay
         # its discrete slot decisions across PPO epochs. Original defaults stay unchanged.
         own, n, tau, attention_score = self._split_selection(hidden[0])
@@ -377,7 +381,8 @@ class ForgetMeNotMemory(TransformerXLModule):
             if self._pose_step is None:
                 raise ValueError("txl_pose_code: the core got no own-step estimate (MemoryModule._side_forward sets it before the core's step)")
             pose = pose_advance_torch(self._split_pose(hidden[0]).float(), self._pose_step.detach().float()) * valid[:, None, :].to(torch.float32)
-        readout, frame, attention = self._selection_attend(x, cache, valid, age, p if self.selection == "learned" else None, pose)
+        readout, frame, attention = self._selection_attend(
+            x, cache, valid, age, p if self.selection == "learned" else None, pose, kv=kv)
 
         # Attention-based selection of entries
         long_term, recent = cache[:, :, :long_term_length], cache[:, :, long_term_length:]
@@ -399,20 +404,24 @@ class ForgetMeNotMemory(TransformerXLModule):
 
         if replay_choice is not None:
             chosen = replay_choice
-
-        next_long_term = torch.where(chosen[:, None, :, None], departing[:, :, None, :], long_term)
+        if kv is not None:
+            # Only fresh rows enter the optional T1 rollout projection cache.
+            kv.advance(chosen, cache, frame)
+        else:
+            next_long_term = torch.where(chosen[:, None, :, None], departing[:, :, None, :], long_term)
+            next_recent = torch.where(is_camera_frame[:, None, None, None],
+                                      torch.cat((recent[:, :, 1:], frame[:, :, None]), dim=2), recent)
         long_term_flags = flags[:, :long_term_length]
         next_long_term_flags = torch.where(chosen, torch.ones_like(long_term_flags), long_term_flags)
         next_long_term_tau = torch.where(chosen, tau_index[:, long_term_length : long_term_length + 1], tau[:, :long_term_length])
         recent_flags, recent_tau = flags[:, long_term_length:], tau[:, long_term_length:]
-        next_recent = torch.where(is_camera_frame[:, None, None, None], torch.cat((recent[:, :, 1:], frame[:, :, None]), dim=2), recent)
         next_recent_flags = torch.where(is_camera_frame[:, None], torch.cat((recent_flags[:, 1:], recent_flags.new_ones((batch, 1))), dim=1), recent_flags)
         next_recent_tau = torch.where(is_camera_frame[:, None], torch.cat((recent_tau[:, 1:], n_query[:, None]), dim=1), recent_tau)
         readout = torch.where(is_camera_frame[:, None], readout, held)
         next_counter = torch.where(is_camera_frame, torch.ones_like(counter), counter + 1)
         next_n = torch.where(is_camera_frame, n_query, n)
         next_rho = self.departure_phase(next_n)
-        parts = [torch.cat((next_long_term, next_recent), dim=2).flatten(1), torch.cat((next_long_term_flags, next_recent_flags), dim=1),
+        parts = [torch.cat((next_long_term_flags, next_recent_flags), dim=1),
                  readout, next_counter[:, None], next_rho[:, None], next_n[:, None], torch.cat((next_long_term_tau, next_recent_tau), dim=1)]
         if attention_score is not None:
             next_long_term_attention_score = torch.where(chosen, attention_score[:, long_term_length : long_term_length + 1], attention_score[:, :long_term_length])
@@ -426,7 +435,14 @@ class ForgetMeNotMemory(TransformerXLModule):
             next_recent_pose = torch.where(is_camera_frame[:, None, None], torch.cat((recent_pose[:, :, 1:], recent_pose.new_zeros((batch, 3, 1))), dim=2), recent_pose)
             next_valid = (torch.cat((next_long_term_flags, next_recent_flags), dim=1) > 0.5).to(pose.dtype)
             parts.append((torch.cat((next_long_term_pose, next_recent_pose), dim=2) * next_valid[:, None, :]).flatten(1))
-        result = readout, torch.cat(parts, dim=-1)[None]
+        if kv is None:
+            parts.insert(0, torch.cat((next_long_term, next_recent), dim=2).flatten(1))
+            result = readout, torch.cat(parts, dim=-1)[None]
+        else:
+            # The caller owns this fresh subset. Its tokens were advanced in
+            # place. Write just the flags, readout, counters, scores and poses.
+            hidden[0, :, self.cache_state_dim - self.memory_length:].copy_(torch.cat(parts, dim=-1))
+            result = readout, hidden
         return (*result, chosen) if return_choice else result
 
     def departure_phase(self, n):

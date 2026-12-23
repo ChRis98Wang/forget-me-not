@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 import numpy as np
 
 DT = 0.02
+FAST_ACCEL = 2.0  # m/s², only when entering/leaving the faster forward gait.
 RECOVERY_LIFT = 0.45  # Fraction of nominal clearance while stepping in place.
 MJCF = Path(__file__).parent / "assets" / "t1.xml"
 LEGS = ("FL", "FR", "RL", "RR")
@@ -35,19 +36,36 @@ class GaitState:
     phase: float = 0.0
     speed: float = 0.0
     recovery: bool = False
+    fast: bool = False
 
 
-def advance(state, vx, frequency=1.65, *, recovery=False):
-    """Ramp the signed command at 1 m/s². Allow in-place steps without longitudinal drive."""
+def cadence(xp, speed, frequency):
+    """Continuous phase. At 1 m/s use at least 3.5 Hz with the original 18 cm stroke."""
+    blend = xp.clip((speed - .28) / .72, 0., 1.)
+    return frequency + xp.maximum(0., 3.5 - frequency) * blend
+
+
+def ramp(xp, speed, vx, fast):
+    change = DT
+    if fast:
+        change = xp.where((speed > .280001) | (vx > .280001), FAST_ACCEL * DT, DT)
+    return speed + xp.clip(vx - speed, -change, change)
+
+
+def advance(state, vx, frequency=1.65, *, recovery=False, fast=False):
+    """Ramp the clock speed. Only the opt-in FMN forward gait can exceed 0.5 m/s."""
     vx = float(np.float32(vx))
-    if not 0.5 <= frequency <= 4 or not -0.5 <= vx <= 0.5:
-        raise ValueError("Expected frequency [0.5,4] Hz and vx in [-0.5,0.5] m/s")
-    speed = state.speed + float(np.clip(vx - state.speed, -DT, DT))
-    if abs(speed) < 1e-8:
+    limit = 1. if fast else .5
+    if not 0.5 <= frequency <= 4 or not -.5 <= vx <= limit:
+        raise ValueError(f"Expected frequency [0.5,4] Hz and vx in [-0.5,{limit}] m/s")
+    speed = float(ramp(np, state.speed, vx, fast))
+    if abs(speed) < (1.e-7 if fast else 1.e-8):
         speed = 0.0
         if not recovery:
             return GaitState(state.phase, speed)
-    return GaitState((state.phase + frequency * DT) % 1.0, speed, bool(recovery))
+    if fast:
+        frequency = float(cadence(np, speed, frequency))
+    return GaitState((state.phase + frequency * DT) % 1.0, speed, bool(recovery), fast)
 
 
 def clock(state, duty=0.60):
@@ -73,6 +91,8 @@ def reference(state, frequency=1.65, duty=0.60):
     # backwards. Keep the bias and halve the stride for reverse walking.
     center = -0.055 * min(abs(state.speed) / 0.2, 1.0)
     gain = 2.0 if state.speed > 0.0 else 1.0
+    if state.fast:
+        frequency = cadence(np, state.speed, frequency)
     stride = np.clip(gain * state.speed * duty / frequency, -0.18, 0.18)
     dx = _X + center + (progress - 0.5) * stride
     dz = _HEIGHT - clearance

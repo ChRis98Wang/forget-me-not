@@ -23,7 +23,12 @@ TOY_MEANS = ("toy_near_cost", "toy_lookahead_cost", "toy_contact_cost", "toy_cle
              "toy_map_loss", "toy_map_precision", "toy_map_recall", "toy_map_positive_rate",
              "toy_occ_front_precision", "toy_occ_front_recall", "toy_occ_near_precision",
              "toy_occ_near_recall", "toy_occ_loss")
-REPLAY_METRICS = ("ppo_microbatches", "batch_envs_used", "batch_retries")
+REPLAY_METRICS = ("ppo_microbatches", "batch_envs_used", "batch_retries", "replay_fallbacks",
+                  "ppo_steps", "ppo_planned_steps", "kl_stop", "first_minibatch_kl", "last_minibatch_kl",
+                  "actor_lr", "ppo_updates_per_s", "cuda_budget_mib", "peak_cuda_mib", "device_used_mib",
+                  "rollout_kv_mib", "rollout_samples", "iteration_s", "wall_iteration_s")
+STAGES = tuple(f"stage_{key}_s" for key in ("policy", "env", "physics", "task", "observe", "reset", "other"))
+FAST_SPEEDS = ("fast_target_abs_vx", "fast_measured_abs_vx")
 COURSE = ("level", "promotion_threshold", "promotion_streak", "last_window_rate",
           "last_window_level", "window_episodes", "window_wins", "stair_height_cm",
           "toy_count", "window_size")
@@ -109,6 +114,70 @@ def _toy_trips(rows):
     return result
 
 
+def _benchmark(rows):
+    """Only comparable, fully recorded rollouts can qualify for the two-second goal."""
+    timed = [r for r in rows if r.get("rollout_samples") == 65536 and r.get("wall_iteration_s", 0) > 0
+             and r.get("ppo_planned_steps") == 8 and r.get("ppo_steps") is not None
+             and r.get("kl_stop") is not None]
+    if not timed:
+        return {}
+    full = [r for r in timed if not r["kl_stop"] and r["ppo_steps"] == r["ppo_planned_steps"]]
+    return dict(benchmark_rows=len(timed), benchmark_full_rows=len(full),
+                benchmark_met_rows=sum(r["wall_iteration_s"] <= 2. for r in full),
+                benchmark_full_s=_mean(full, "wall_iteration_s"))
+
+
+def _ppo_health(rows, config, first_step):
+    """An early stop can still have committed one or more optimizer steps."""
+    stats = _benchmark(rows)
+    measured = [r for r in rows if r.get("ppo_steps") is not None]
+    if measured:
+        stats.update(ppo_step_rows=len(measured), ppo_zero_rows=sum(r["ppo_steps"] == 0 for r in measured))
+        if all(r.get("ppo_planned_steps") is not None for r in measured):
+            stats["ppo_planned_steps"] = _mean(measured, "ppo_planned_steps")
+        elif not any("ppo_planned_steps" in r for r in measured):
+            # Never apply the most recent config across an earlier resume boundary.
+            start = config.get("start", 0)
+            epochs, batches = config.get("epochs"), config.get("minibatches")
+            if (number(start) and first_step > start
+                    and all(type(x) is int and x > 0 for x in (epochs, batches))):
+                stats["ppo_config_steps"] = epochs * batches
+        # Weight by elapsed time. Averaging per-round rates overweights
+        # cheap rounds where early stopping can prevent an update entirely.
+        timed = [r for r in measured if r.get("collect_s") is not None and r.get("update_s") is not None
+                 and r["collect_s"] + r["update_s"] > 0]
+        if timed:
+            stats["ppo_updates_per_s"] = (sum(r["ppo_steps"] for r in timed) /
+                                          sum(r["collect_s"] + r["update_s"] for r in timed))
+    if "ppo_updates_per_s" not in stats:
+        rate = _mean(rows, "ppo_updates_per_s")
+        if rate is not None:
+            stats["ppo_updates_per_s"] = rate
+    for key in ("ppo_microbatches", "first_minibatch_kl", "actor_lr", "iteration_s", "wall_iteration_s",
+                "fast_cmd_fraction", *STAGES):
+        value = _mean(rows, key)
+        if value is not None:
+            stats[key] = value
+    if any(key in stats for key in STAGES):
+        stats["stage_rows"] = sum(any(r.get(k) is not None for k in STAGES) for r in rows)
+    for key in FAST_SPEEDS:
+        value = _weighted_mean(rows, key, "fast_cmd_steps")
+        if value is not None:
+            stats[key] = value
+    for key in ("batch_retries", "replay_fallbacks", "fast_cmd_steps"):
+        counts = [r[key] for r in rows if r.get(key) is not None]
+        if counts:
+            stats[key] = int(sum(counts))
+    for key in ("batch_envs_used", "cuda_budget_mib", "rollout_samples", "rollout_kv_mib"):
+        if rows and rows[-1].get(key) is not None:
+            stats[key] = rows[-1][key]
+    for key in ("peak_cuda_mib", "device_used_mib"):
+        recorded = [r[key] for r in rows if r.get(key) is not None]
+        if recorded:
+            stats[key] = max(recorded)
+    return stats
+
+
 def _window(rows, previous):
     wins, n = _pair(rows)
     old_wins, old_n = _pair(previous)
@@ -138,16 +207,6 @@ def _window(rows, previous):
         if observed:
             stats[key] = int(sum(observed))
     stats.update({k: _mean(rows, k) for k in MEANS})
-    # F/B passes are a per-update mean, retries a window total. Report the
-    # actual final width after any OOM fallback, never a fractional average.
-    passes = _mean(rows, "ppo_microbatches")
-    if passes is not None:
-        stats["ppo_microbatches"] = passes
-    retries = [r["batch_retries"] for r in rows if r.get("batch_retries") is not None]
-    if retries:
-        stats["batch_retries"] = int(sum(retries))
-    if rows and rows[-1].get("batch_envs_used") is not None:
-        stats["batch_envs_used"] = rows[-1]["batch_envs_used"]
     for key in TOY_MEANS:
         value = _mean(rows, key)
         if value is not None:
@@ -216,13 +275,14 @@ def _setup(config):
     env = config.get("env") or {}
     result = {}
     for key in (*SETUP_CHOICES, "steps", "epochs", "minibatches", "seed", "target_kl",
-                "speed", "lr", "adaptive_speed", "fmn_toys", "toy_corridor"):
+                "speed", "lr", "adaptive_speed", "fmn_toys", "toy_corridor", "level_floor",
+                "tf32", "waypoint_forward_cap", "route_guard"):
         value = config.get(key)
-        if value is None:
+        if value is None or key in ("waypoint_forward_cap", "route_guard"):
             value = env.get(key)
         if key in SETUP_CHOICES:
             valid = value in SETUP_CHOICES[key]
-        elif key in ("adaptive_speed", "fmn_toys", "toy_corridor"):
+        elif key in ("adaptive_speed", "fmn_toys", "toy_corridor", "tf32", "route_guard"):
             valid = isinstance(value, bool)
         else:
             valid = type(value) in (int, float) and isfinite(value)
@@ -268,7 +328,10 @@ def summarize(rows, config, fallback_target=None):
         lo = bisect_right(steps, step-w)
         earlier = bisect_right(steps, step-2*w)
         current_steps, previous_steps = steps[lo:], steps[earlier:lo]
-        stats = _window([rows[k] for k in current_steps], [rows[k] for k in previous_steps])
+        current = [rows[k] for k in current_steps]
+        stats = _window(current, [rows[k] for k in previous_steps])
+        if current:
+            stats.update(_ppo_health(current, config, current_steps[0]))
         stats.update(first_step=current_steps[0] if current_steps else None,
                      last_step=current_steps[-1] if current_steps else None,
                      previous_first_step=previous_steps[0] if previous_steps else None,
@@ -280,15 +343,20 @@ def summarize(rows, config, fallback_target=None):
     snapshot, size = _course_snapshot(rows, steps, course.get("window") or config.get("window"))
     latest.update(snapshot)
     target = target if number(target) and target > 0 else fallback_target
-    times = [r["collect_s"] + r["update_s"] for r in (rows[k] for k in steps[-50:])
-             if r.get("collect_s", 0) > 0 and r.get("update_s", 0) > 0]
+    times = [r["wall_iteration_s"] if r.get("wall_iteration_s", 0) > 0 else r["collect_s"] + r["update_s"]
+             for r in (rows[k] for k in steps[-50:]) if r.get("wall_iteration_s", 0) > 0
+             or (r.get("collect_s", 0) > 0 and r.get("update_s", 0) > 0)]
     setup = _setup(config)
     # Unlike "latest" (which tolerates a partial TensorBoard flush), the
     # selected iteration must never substitute an older rollout's counters.
     row = rows.get(step, {})
     cutoff = {k: row[k] for k in ("episodes", "reward", "timeouts", "falls", "outside",
                                   "level", "toy_events", "approx_kl", "toy_first_back_hits",
-                                  "toy_first_out_wait_hits", *TOY_MEANS, *REPLAY_METRICS) if k in row}
+                                  "toy_first_out_wait_hits", *TOY_MEANS, *REPLAY_METRICS, *STAGES,
+                                  "fast_cmd_fraction", "fast_cmd_steps") if k in row}
+    if row.get("fast_cmd_steps", 0) > 0:
+        cutoff.update({k: row[k] for k in FAST_SPEEDS if k in row})
+    cutoff.update(_benchmark([row]))
     cutoff.update(_toy_trips([row]))
     event = _event(row, "successes", "success_rate")
     if event:

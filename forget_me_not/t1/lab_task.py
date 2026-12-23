@@ -45,7 +45,7 @@ class _TorchOps:
     @staticmethod
     def maximum(a, b):
         if not isinstance(a, torch.Tensor):
-            return b.clamp_min(a)
+            return b.clamp_min(a) if isinstance(b, torch.Tensor) else max(a, b)
         return torch.maximum(a, b) if isinstance(b, torch.Tensor) else a.clamp_min(b)
 
     @staticmethod
@@ -90,11 +90,13 @@ def _gait_constants(device):
                            gait._BIAS, gait.HOME, gait.SCALE, gait.LIMITS))
 
 
-def targets(phase, speed, vx, action, frequency, duty, recovery=False):
+def targets(phase, speed, vx, action, frequency, duty, recovery=False, *, fast=False):
     """Advance the 50 Hz diagonal gait clock, solve leg IK, apply residuals."""
     offsets, mid, height, thigh, shank, bias, home, scale_q, limits = _gait_constants(action.device)
-    speed = speed + (vx - speed).clamp(-gait.DT, gait.DT)
+    speed = gait.ramp(xp, speed, vx, fast)
     speed = torch.where(speed.abs() < 1.e-7, 0., speed)
+    if fast:
+        frequency = gait.cadence(xp, speed, frequency)
     moving = (speed != 0.) | recovery
     phase = torch.where(moving, (phase + frequency * gait.DT) % 1., phase)
     u = (phase[:, None] + offsets - .5 * (duty - .5)) % 1.
@@ -134,7 +136,9 @@ class Task:
         self.stair_velocity, self.fixed_speed = spec.stair_velocity, spec.fixed_speed
         self.waypoint = spec.command_mode == "waypoint"
         self.adaptive_speed = spec.adaptive_speed
+        self.waypoint_forward_cap = spec.waypoint_forward_cap
         self.toy_corridor = spec.toy_corridor
+        self.route_guard = spec.route_guard
         self.forward_cap, self.reverse_cap = spec.forward_cap, spec.reverse_cap
         self.mount, self.pitch = spec.mount, spec.pitch_deg
         joints = m.actuator_trnid[:, 0]
@@ -157,7 +161,8 @@ class Task:
 
     def cruise(self, state, obs):
         if self.adaptive_speed:
-            return waypoint.cruise(self.xp, obs["command"], self.speed, -obs["proprio"][:, 5])
+            return waypoint.cruise(self.xp, obs["command"], self.speed, -obs["proprio"][:, 5],
+                                   forward_cap=self.waypoint_forward_cap, previous=state["speed"])
         return torch.full_like(state["speed"], self.speed)
 
     def targets(self, state, action):
@@ -169,7 +174,8 @@ class Task:
             recovery = waypoint.recovery(self.xp, state["wp_command"])
         else:
             vx = self.command(state["stage"])
-        return targets(state["phase"], state["speed"], vx, action, self.frequency, self.duty, recovery)
+        return targets(state["phase"], state["speed"], vx, action, self.frequency, self.duty, recovery,
+                       fast=self.waypoint_forward_cap is not None)
 
     def observe(self, data, task):
         r = data.xmat[:, self.base].reshape(-1, 3, 3)
@@ -221,7 +227,7 @@ class Task:
             path, index = task["path"], task["wp_index"]
             motion, cross, heading, shaping = waypoint.tracking(
                 self.xp, path, index, stage, before, data.qpos[:, :2], r, data.qvel, task["wp_cruise"],
-                challenge=bool(self.challenge), toy_corridor=self.toy_corridor)
+                challenge=bool(self.challenge), toy_corridor=self.toy_corridor, route_guard=self.route_guard)
             stage, next_index, waited, home, hit, distance = waypoint.advance(
                 self.xp, path, index, stage, task["waited"], self.wait, data.qpos[:, :2], data.qvel, r[:, 0, 0])
             # torch.where with two integer literals promotes the index to int64.

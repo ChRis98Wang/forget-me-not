@@ -75,6 +75,86 @@ class FeedbackTests(unittest.TestCase):
         self.assertNotIn("batch_envs_used", summarize(rows, {})["windows"]["20"])
         self.assertEqual(summarize({3: rows[3]}, {})["windows"]["20"]["batch_retries"], 0)
 
+    def test_early_stop_keeps_actual_updates_and_exact_cutoff(self):
+        first = dict(ppo_steps=1, kl_stop=1, first_minibatch_kl=.002, last_minibatch_kl=.11,
+                     ppo_planned_steps=8, actor_lr=1.e-5, collect_s=8., update_s=2.,
+                     ppo_updates_per_s=.1, replay_fallbacks=1, peak_cuda_mib=7500, device_used_mib=12000,
+                     cuda_budget_mib=20480)
+        last = dict(first, ppo_steps=0, first_minibatch_kl=.07, last_minibatch_kl=.07,
+                    actor_lr=3.e-6, collect_s=5., update_s=0., ppo_updates_per_s=0.,
+                    replay_fallbacks=2, peak_cuda_mib=7400, device_used_mib=12500)
+        summary = summarize({1: first, 2: last, 3: dict(episodes=0)}, {})
+        self.assertEqual(summary["cutoff"], dict(episodes=0))
+        for a in summary["windows"].values():
+            self.assertEqual((a["ppo_steps"], a["ppo_planned_steps"], a["kl_stop"]), (.5, 8., 1.))
+            self.assertEqual((a["ppo_zero_rows"], a["ppo_step_rows"], a["replay_fallbacks"]), (1, 2, 3))
+            self.assertEqual((a["peak_cuda_mib"], a["device_used_mib"]), (7500, 12500))
+            self.assertAlmostEqual(a["first_minibatch_kl"], .036)
+            self.assertAlmostEqual(a["actor_lr"], 6.5e-6)
+            self.assertAlmostEqual(a["ppo_updates_per_s"], 1/15)
+            self.assertNotIn("cuda_budget_mib", a)
+        current = summarize({1: first, 2: last}, {})
+        self.assertEqual(current["windows"]["20"]["cuda_budget_mib"], 20480)
+        self.assertEqual(current["cutoff"], {k: v for k, v in last.items() if k not in ("collect_s", "update_s")})
+
+    def test_legacy_ppo_counts_unknown_plans_and_resume_boundaries(self):
+        rows = {10: dict(ppo_steps=1, kl_stop=1), 11: dict(ppo_steps=2, kl_stop=1),
+                12: dict(kl_stop=1)}
+        cfg = dict(epochs=4, minibatches=2, start=9)
+        a = summarize(rows, cfg)["windows"]["20"]
+        self.assertEqual((a["ppo_zero_rows"], a["ppo_step_rows"], a["ppo_steps"]), (0, 2, 1.5))
+        self.assertEqual(a["ppo_config_steps"], 8)
+        self.assertNotIn("ppo_planned_steps", a)
+        self.assertNotIn("ppo_config_steps", summarize(rows, dict(cfg, start=10))["windows"]["20"])
+        self.assertNotIn("ppo_config_steps", summarize(rows, {})["windows"]["20"])
+        rows[11]["ppo_planned_steps"] = 8
+        mixed = summarize(rows, cfg)["windows"]["20"]
+        self.assertNotIn("ppo_config_steps", mixed)
+        self.assertNotIn("ppo_planned_steps", mixed)
+        missing = summarize({1: dict(kl_stop=1, ppo_updates_per_s=.11)}, cfg)["windows"]["20"]
+        self.assertNotIn("ppo_zero_rows", missing)
+        self.assertEqual(missing["ppo_updates_per_s"], .11)
+
+    def test_benchmark_excludes_smoke_kl_stops_and_partial_records(self):
+        row = dict(ppo_steps=8, ppo_planned_steps=8, kl_stop=0, iteration_s=1.5, wall_iteration_s=2.,
+                   rollout_samples=65536, rollout_kv_mib=128)
+        rows = {1: dict(row, stage_policy_s=.2, stage_task_s=.1, stage_reset_s=.03),
+                2: dict(row, iteration_s=1., wall_iteration_s=2.4, stage_policy_s=.4, stage_task_s=.2),
+                3: dict(row, ppo_steps=8, kl_stop=1, wall_iteration_s=1.),
+                4: dict(row, ppo_steps=1, wall_iteration_s=1.),
+                5: dict(row, rollout_samples=2048), 6: dict(row, rollout_kv_mib=0)}
+        del rows[6]["kl_stop"]
+        view = summarize(rows, {})
+        a = view["windows"]["20"]
+        self.assertEqual((a["benchmark_rows"], a["benchmark_full_rows"], a["benchmark_met_rows"]), (4, 2, 1))
+        self.assertAlmostEqual(a["benchmark_full_s"], 2.2)
+        self.assertAlmostEqual(a["iteration_s"], 8.5/6)
+        self.assertAlmostEqual(a["wall_iteration_s"], 10.4/6)
+        self.assertAlmostEqual(view["seconds_per_step"], a["wall_iteration_s"])
+        self.assertEqual((a["stage_rows"], a["rollout_kv_mib"]), (2, 0))
+        self.assertAlmostEqual(a["stage_policy_s"], .3)
+        self.assertAlmostEqual(a["stage_reset_s"], .03)
+        self.assertEqual(view["cutoff"], rows[6])
+        self.assertNotIn("benchmark_rows", summarize({5: rows[5]}, {})["cutoff"])
+        light = dict(row, ppo_steps=2, ppo_planned_steps=2)
+        self.assertNotIn("benchmark_rows", summarize({1: light}, {})["cutoff"])
+        self.assertEqual(summarize({3: rows[3]}, {})["cutoff"]["benchmark_met_rows"], 0)
+
+    def test_high_speed_is_weighted_by_command_steps_and_zero_has_no_speed(self):
+        cfg = dict(level_floor=4, tf32=False, env=dict(waypoint_forward_cap=1., route_guard=True))
+        rows = {1: dict(fast_cmd_fraction=.1, fast_cmd_steps=10, fast_target_abs_vx=.6, fast_measured_abs_vx=.4),
+                2: dict(fast_cmd_fraction=.3, fast_cmd_steps=30, fast_target_abs_vx=1., fast_measured_abs_vx=.8),
+                3: dict(fast_cmd_fraction=0., fast_cmd_steps=0, fast_target_abs_vx=0., fast_measured_abs_vx=0.)}
+        view = summarize(rows, cfg)
+        self.assertEqual(view["setup"], dict(level_floor=4, tf32=False, waypoint_forward_cap=1., route_guard=True))
+        a = view["windows"]["20"]
+        self.assertAlmostEqual(a["fast_cmd_fraction"], .4/3)
+        self.assertEqual(a["fast_cmd_steps"], 40)
+        self.assertAlmostEqual(a["fast_target_abs_vx"], .9)
+        self.assertAlmostEqual(a["fast_measured_abs_vx"], .7)
+        self.assertEqual(view["cutoff"], dict(fast_cmd_steps=0, fast_cmd_fraction=0.))
+        self.assertEqual(summarize({1: rows[1]}, cfg)["cutoff"], rows[1])
+
     def test_setup_only_exposes_supported_scalar_options(self):
         config = dict(engine="mjx-warp", profile="paper", steps=64, epochs=3, minibatches=8,
                       lr=3e-5, target_kl=.015, seed=0, adaptive_speed=False, speed=None,

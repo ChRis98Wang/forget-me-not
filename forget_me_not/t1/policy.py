@@ -225,7 +225,7 @@ class T1Policy(nn.Module):
         return memory, next_odo, vision, increments, residual, token, ids
 
     @torch.no_grad()
-    def sample_inplace(self, proprio, command, depth, fresh, state, fresh_ids=None):
+    def sample_inplace(self, proprio, command, depth, fresh, state, fresh_ids=None, *, kv=None):
         """Sample a rollout tick in the caller's live state. Snapshot before collection.
 
         The caller resets finished rows. As in act(), fresh_ids, if supplied,
@@ -246,9 +246,10 @@ class T1Policy(nn.Module):
             tags.copy_(torch.where(fresh[:, None, None], tags, moved) if count else moved)
 
         choice = state.new_zeros((len(state), a.long_term_length), dtype=torch.bool)
-        for start in range(0, count, 128):
+        chunk = kv.chunk if kv is not None else 128
+        for start in range(0, count, chunk):
             # Bound peak memory even on synchronized first frames.
-            part = slice(start, start + 128)
+            part = slice(start, start + chunk)
             if full:
                 active = memory[part]
                 a._pose_step = step[part]
@@ -258,9 +259,11 @@ class T1Policy(nn.Module):
                 a._pose_step = step.index_select(0, rows)
             active[:, a.cache_state_dim + a.memory_dim] = a.frame_stride
             _, new, selected = a._backbone_step(
-                token[part], active[None], sequence_grad=True, return_choice=True)
+                token[part], active[None], sequence_grad=True, return_choice=True,
+                kv=kv.rows(a, part if full else rows) if kv is not None else None)
             if full:
-                memory[part].copy_(new[0])
+                if kv is None:
+                    memory[part].copy_(new[0])
                 choice[part].copy_(selected)
             else:
                 memory.index_copy_(0, rows, new[0])

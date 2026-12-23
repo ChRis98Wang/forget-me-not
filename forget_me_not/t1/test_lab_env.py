@@ -129,3 +129,16 @@ class LabRollout(unittest.TestCase):
             for row in map(json.loads, rows):
                 self.assertTrue(np.isfinite(row["loss"]))
                 self.assertEqual((row["camera_frames"], row["ppo_steps"], row["numeric_reset"]), (4, 1, 0))
+
+    def test_fmn_v3_fused_vision_and_ppo(self):
+        with TemporaryDirectory() as path:
+            runner.main(["server", "--fmn-toys", "--device", "cpu", "--engine", "isaaclab",
+                         "--no-tensorboard", "--num-envs", "4", "--steps", "16", "--profile", "small",
+                         "--iterations", "1", "--fresh", "--out", path])
+            row = json.loads((Path(path)/"metrics.jsonl").read_text())
+            self.assertEqual((row["level"], row["toy_count"], row["numeric_reset"]), (4, 16, 0))
+            self.assertGreater(row["ppo_steps"], 0)
+            self.assertEqual(row["ppo_planned_steps"], 8)
+            self.assertLessEqual(row["first_minibatch_kl"], 1.e-4)
+            for key in ("policy", "physics", "task", "observe"):
+                self.assertGreater(row["stage_" + key + "_s"], 0.)

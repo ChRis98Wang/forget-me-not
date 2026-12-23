@@ -1,6 +1,10 @@
 # T1 多卡训练操作指南
 
-## 玩具往返 FMN
+## Isaac Lab 3.1 玩具 FMN V3
+
+使用 `t1-toy-fmn` 分支的 [Lab 五点启动与验收](TOY_FMN.md)。已有训练只读核对，不自动停止或占用同一卡。已分配空闲卡后在独立检出里先运行 `./t1.sh lab smoke toys-fmn`。通过后用 `./t1.sh lab toys-fmn --fresh --iterations 40 --timing-every 5` 测正式负载。默认 20 GiB 软预算、1024 × 64、4 × 2、L4 下限、五维航点、前进上限 1.0 m/s。比较热身后 8/8 有效更新比例和含落盘 2 秒达标轮数，再在相同目录用 `./t1.sh lab toys-fmn --until 50000 --timing-every 20` 续训。普通 `lab toys` 仍为旧策略。MJX 存档只能跨引擎迁移权重，不能跨引擎续训。
+
+## 原 MJX 玩具往返 FMN
 
 当前分支为 `t1-toy-fmn`。新任务按 [TOY_FMN.md](TOY_FMN.md) 执行，入口 `./t1.sh toys-fmn`，五维 TGI 航点，新任务默认 512 步整段重放。先确认已分配设备和进程占用。保留运行中的基线，独立检出和输出。本次从零训练用 `./t1.sh toys-fmn --fresh --start-level 4 --toy-corridor --engine mjx-warp --out runs/t1_toys_fmn_v3_l4 --until 50000`，不传 `--init-from` 或 `--resume`。确认 `fmn_toys=true`、`critic_memory_tag=true_step`、`toy_objective=footprint_v3`，初始 L4 和首轮 `toy_count=16`。记录每轮样本量与峰值显存。L0 仍是 4 个玩具，请对齐等级做效果对比。仅同目录 v3 续训去掉 `--fresh`，保留已保存的课程进度。监控器从本分支启动，比较同样本量的无碰进入回程率、无碰进入后的成功率、摔倒和出界。以下旧分卡表只供定位历史实验。
 

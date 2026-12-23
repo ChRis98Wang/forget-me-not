@@ -157,7 +157,9 @@ class WarpEnv:
         if self.task.waypoint:
             state = dict(state, wp_command=obs["command"])
             if self.task.adaptive_speed:
-                state["wp_cruise"] = waypoint.cruise(jnp, obs["command"], self.task.speed, -obs["proprio"][:, 5])
+                state["wp_cruise"] = waypoint.cruise(
+                    jnp, obs["command"], self.task.speed, -obs["proprio"][:, 5],
+                    forward_cap=self.task.waypoint_forward_cap, previous=state["speed"])
         if self.task.stair_velocity:
             if self.task.adaptive_speed and params is not None:
                 obs["command"] = self.task.direct_command(state, -obs["proprio"][:, 5])
@@ -239,7 +241,8 @@ class WarpEnv:
             vx = spec.command(state["stage"])
         recovery = waypoint.recovery(jnp, state["wp_command"]) if spec.waypoint else False
         ctrl, phase, speed, stance, lift = mjx_task.targets(
-            state["phase"], state["speed"], vx, action, spec.frequency, spec.duty, recovery=recovery)
+            state["phase"], state["speed"], vx, action, spec.frequency, spec.duty, recovery=recovery,
+            fast=spec.waypoint_forward_cap is not None)
 
         def substep(i, carry):
             d, load, pit, overflow, flags, first, toy = carry

@@ -20,7 +20,7 @@ from isaaclab_newton.physics.mjwarp_solver import MJWarpSolver
 from isaaclab_newton.physics.mjwarp_solver_cfg import MJWarpSolverCfg
 from isaaclab_newton.physics.newton_backend import capture_graph
 
-from . import challenges, domain, gait, lab_task
+from . import domain, gait, lab_substeps, lab_task
 from .env import _PIT
 from .lab_faults import OverflowPolicy, epa_workspace
 
@@ -141,24 +141,33 @@ class Physics:
         self.loads = wp.zeros((count, 4), dtype=float)
         self.pit = wp.zeros(count, dtype=int)
         self.peaks = wp.zeros((count, k if self.toys else 1), dtype=float)
+        self.clock = torch.arange(SUBSTEPS, device=device, dtype=torch.int32)
+        self.guard = lab_substeps.Guard(self.qpos, self.qvel, self.qacc, self.rest,
+                                        self.q, self.qd, self.warmstart)
+        if self.toys:
+            self.peak_view = wp.to_torch(self.peaks)
+            self.history = torch.empty(SUBSTEPS, count, k, device=device, dtype=torch.float32)
 
     def reset(self, mask, ids, state, starts, velocity, params):
-        def upload(x):
-            return torch.as_tensor(x, device=self.device, dtype=torch.float32)
-
         def field(name):
             v = wp.to_torch(getattr(self.wm, name))
             if v.shape[0] != self.count:
                 raise RuntimeError(f"Newton did not expand {name} per world")
             return v
 
+        fields = {}
         if self.constants is not None:
             fields = domain.model_fields(np, self.base, {k: x[mask] for k, x in params.items()})
             derived = self.constants.reset(mask, params)
             fields.update({k: v[mask] for k, v in derived.items()})
-            for name, x in fields.items():
-                field(name)[ids] = upload(x)
-            wp.to_torch(self.model.body_com).view(self.count, -1, 3)[ids] = upload(fields["body_ipos"][:, 1:])
+        # One upload shared by the per-world model fields and reset state.
+        # The CPU already selected only the worlds whose episode ended.
+        values = lab_substeps.upload_fields(dict(fields, starts=starts, velocity=velocity), self.device)
+        q, qd = values.pop("starts"), values.pop("velocity")
+        for name, x in values.items():
+            field(name)[ids] = x
+        if self.constants is not None:
+            wp.to_torch(self.model.body_com).view(self.count, -1, 3)[ids] = values["body_ipos"][:, 1:]
 
         stones = state["stones"][ids]
         pos, half = lab_task.terrain_boxes(state["layout"][ids], stones, self.challenge)
@@ -172,9 +181,8 @@ class Physics:
         field("geom_aabb")[ij[0], ij[1], 1] = half
         field("geom_rbound")[ij] = half.norm(dim=-1)
         # The last Newton mask entry selects unreplicated global bodies.
-        worlds = torch.as_tensor(np.append(mask, False), device=self.device)
+        worlds = torch.from_numpy(np.append(mask, False)).to(self.device, non_blocking=True)
         self.solver.reset(self.state, wp.from_torch(worlds))
-        q, qd = upload(starts[mask]), upload(velocity[mask])
         self.qpos[ids], self.qvel[ids] = q, qd
         self.q[ids] = torch.cat((q[:, :3], q[:, 4:7], q[:, 3:4], q[:, 7:]), 1)
         self.qd[ids] = qd
@@ -207,21 +215,16 @@ class Physics:
         failed = torch.zeros(self.count, dtype=torch.bool, device=self.device)
         # Newton clears d.overflow on each 2 ms step, including graph replays.
         overflow = torch.empty((SUBSTEPS, self.count), dtype=torch.int32, device=self.device)
-        if self.toys:
-            state["peak"] = torch.zeros_like(state["peak"])
-            state["events"] = torch.zeros_like(state["events"])
+        self.guard.tick(overflow, failed)
         if params is None:
             self.target.copy_(command)
+        else:
+            issued, force = lab_substeps.controls(self.clock, params, state["steps"],
+                                                   state["last_ctrl"], command)
         for i in range(SUBSTEPS):
             if params is not None:
-                issued = torch.where((i < params["delay"])[:, None], state["last_ctrl"], command)
-                self.target.copy_(issued)
-                t = state["steps"] * SUBSTEPS + i - params["push_tick"]
-                active = (t >= 0) & (t % domain.PUSH_PERIOD < domain.PUSH_DURATION)
-                sign = torch.where((t // domain.PUSH_PERIOD) % 2 == 0, 1., -1.)
-                force = params["wrench"] * (sign * active)[:, None]
-                force[:, 2].abs_()
-                self.forces[:, 0].copy_(force)
+                self.target.copy_(issued[i])
+                self.forces[:, 0].copy_(force[i])
             if self.toys:
                 self.peaks.zero_()
             if not self.warm or not self.capture:
@@ -233,21 +236,13 @@ class Physics:
                     # solver inputs including DR are updated in place thereafter.
                     self.graph = capture_graph(str(self.device), self._solve)
                 wp.capture_launch(self.graph)
-            bits = wp.to_torch(self.d.overflow)
-            overflow[i].copy_(bits)
-            failed |= (bits & self.overflow.local) != 0
+            overflow[i].copy_(wp.to_torch(self.d.overflow))
+            self.guard.check(i, self.overflow.local)
             if self.toys:
-                forces = wp.to_torch(self.peaks)
-                active = forces > challenges.TOY_THRESHOLD
-                cooldown = state["cooldown"]
-                state["events"] += (active & (cooldown == 0)).sum(-1)
-                state["cooldown"] = torch.where(active, SUBSTEPS, (cooldown-1).clamp_min(0))
-                state["peak"] = torch.maximum(state["peak"], forces.amax(-1))
-            failed |= (~torch.isfinite(self.qpos).all(1) | ~torch.isfinite(self.qacc).all(1)
-                       | ~(self.qvel.abs() <= 1000.).all(1))
-            self.q.copy_(torch.where(failed[:, None], self.rest, self.q))
-            self.qd.masked_fill_(failed[:, None], 0.)
-            self.warmstart.masked_fill_(failed[:, None], 0.)
+                self.history[i].copy_(self.peak_view)
+        if self.toys:
+            state["cooldown"], state["events"], state["peak"] = lab_substeps.toy_contacts(
+                self.clock, self.history, state["cooldown"])
         state["last_ctrl"] = command
         loads = wp.to_torch(self.loads)
         failed |= ~torch.isfinite(loads).all(1)

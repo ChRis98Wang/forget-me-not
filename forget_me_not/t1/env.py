@@ -79,7 +79,7 @@ class T1Env:
                  difficulty=1.0, approach_m=.30, camera=None, mount=None, pitch_deg=None, stable=False,
                  dr_preset="off", vision_dr="off", command_mode="velocity", vision_steps=0,
                  stair_velocity=False, fixed_speed=False, adaptive_speed=False, forward_cap=.40, reverse_cap=.30,
-                 toy_corridor=False):
+                 toy_corridor=False, route_guard=False, waypoint_forward_cap=None):
         if command_mode not in ("velocity", "waypoint"):
             raise ValueError("Expected velocity or waypoint command_mode")
         if stair_velocity and (terrain not in challenges.TASKS or command_mode != "velocity"):
@@ -95,6 +95,12 @@ class T1Env:
             raise ValueError("Direct velocity caps must be in [0.10, 0.50] m/s")
         self.adaptive_speed = adaptive_speed and not fixed_speed
         self.toy_corridor = toy_corridor and terrain == "toys" and command_mode == "waypoint"
+        # Checkpoint evaluation can override the terrain.
+        self.route_guard = route_guard and self.toy_corridor
+        if waypoint_forward_cap is not None and not speed <= waypoint_forward_cap <= 1.:
+            raise ValueError("Waypoint forward cap must lie between nominal speed and 1.0 m/s")
+        self.waypoint_forward_cap = (waypoint_forward_cap if self.adaptive_speed and
+                                     terrain == "toys" and command_mode == "waypoint" else None)
         self.forward_cap, self.reverse_cap = forward_cap, reverse_cap
         self.stair_velocity, self.fixed_speed = stair_velocity, fixed_speed
         self.speed_rng = stair_speed.generator(seed) if stair_velocity else None
@@ -298,7 +304,9 @@ class T1Env:
         self._upright = -proprio[5]  # Use the same delivered IMU sample as the controller.
         if self.command_mode == "waypoint":
             cmd = self._waypoint_command(yaw)
-            self._cruise = waypoint.cruise(np, cmd, self.speed, self._upright) if self.adaptive_speed else self.speed
+            self._cruise = (waypoint.cruise(np, cmd, self.speed, self._upright,
+                                            forward_cap=self.waypoint_forward_cap, previous=self.state.speed)
+                            if self.adaptive_speed else self.speed)
         return dict(
             proprio=proprio,
             command=(self._stair_command() if self.stair_velocity else
@@ -379,7 +387,8 @@ class T1Env:
             vx, recovery = float(cmd[0]), False
         else:
             vx, recovery = self._gait_request()
-        self.state = gait.advance(self.state, vx, self.frequency, recovery=recovery)
+        self.state = gait.advance(self.state, vx, self.frequency, recovery=recovery,
+                                  fast=self.waypoint_forward_cap is not None)
         issued = gait.targets(self.state, a, self.frequency, self.duty)
         contacts, pit = self._physics(issued)
         self.steps += 1
@@ -426,7 +435,7 @@ class T1Env:
         if wp:
             motion, cross, heading, shaping = waypoint.tracking(
                 np, self.path, index, stage, before, d.qpos[:2], R, d.qvel, self._cruise,
-                challenge=bool(self.challenge), toy_corridor=self.toy_corridor)
+                challenge=bool(self.challenge), toy_corridor=self.toy_corridor, route_guard=self.route_guard)
         elif self.stair_velocity:
             cross, heading = y, R[0, 0]
             motion, shaping, tracking = stair_speed.tracking(

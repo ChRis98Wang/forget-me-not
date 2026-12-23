@@ -109,6 +109,22 @@ class LabToFTests(unittest.TestCase):
         self.assertEqual(a.steps.tolist(), [10, 0, 10, 0])
         self.assertEqual(a.capture(z[:0], ids[:0]).shape, (0, 42, 72))
 
+    def test_v25_large_depth_only_batch_preserves_noise_and_frame_order(self):
+        raw = 6 * torch.rand(7, 190, 288, generator=torch.Generator().manual_seed(19))
+        raw[:, :4, 5:9] = torch.nan
+        ids = torch.tensor([3, 2, 4, 5, 1, 0, 6])
+        a, b = (lab_tof.ActiveToF(7, 42, "cpu", enhanced=False) for _ in range(2))
+        for sensor in (a, b):
+            sensor.reset([1]*7, 30_000)
+        expected = lab_tof.reduce_depth(raw)
+        # Use a small limit to exercise a partially filled last chunk.
+        with patch.object(lab_tof, "_RAW_CHUNK", 2):
+            got = lab_tof.reduce_depth(raw)
+            images = a.capture(raw, ids)
+        torch.testing.assert_close(got, expected, atol=0., rtol=0.)
+        torch.testing.assert_close(images, b.capture(raw, ids), atol=0., rtol=0.)
+        torch.testing.assert_close(a.steps, b.steps)
+
     def test_heavy_envelope_low_signal_and_freeze(self):
         sampler = lab_tof.ActiveToF(12, 21, "cpu")
         sampler.reset([1]*12, 30_000)

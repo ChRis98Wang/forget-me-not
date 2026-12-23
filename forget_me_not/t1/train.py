@@ -158,7 +158,7 @@ class Stream:
 
     @classmethod
     def start(cls, model, count, env_cfg, seed, workers=0, course=None, engine="mujoco",
-              *, lab_tof_mode="v25", lab_graph=True):
+              *, lab_tof_mode="v25", lab_graph=True, lab_fused_tof=False):
         state = model.initial(count)
         if engine == "mjx-warp":
             if workers:
@@ -175,7 +175,8 @@ class Stream:
                 from .lab_env import LabEnv
             except ImportError as exc:
                 raise ValueError(f"Run ./t1.sh lab install before using Isaac Lab ({exc})") from exc
-            envs = LabEnv(count, env_cfg, seed, state.device, lab_tof_mode=lab_tof_mode, graph=lab_graph)
+            envs = LabEnv(count, env_cfg, seed, state.device, lab_tof_mode=lab_tof_mode,
+                          graph=lab_graph, fused_tof=lab_fused_tof)
         elif engine == "mujoco":
             envs = VectorEnv(count, dict(env_cfg), seed, workers)
         else:
@@ -191,7 +192,7 @@ class Stream:
 
 
 @torch.no_grad()
-def collect(model, stream, steps, *, compact=False):
+def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
     """In compact mode return depth_frames [frames, env, H, W] instead of dense depth."""
     initial = stream.state.detach()
     data, time_limits = [], []
@@ -213,37 +214,65 @@ def collect(model, stream, steps, *, compact=False):
         critic_initial = stream.critic_state.detach().clone()
     if compact:
         camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride)
+    actor_kv = critic_kv = None
+    stream.kv_mib = 0.
+    if model.fmn_toys and kv_budget is not None:
+        from .rollout_kv import RolloutKV
+        needed = sum(RolloutKV.nbytes(bank, len(initial), initial.dtype) for bank in (model.actor, model.critic))
+        # Budget room for the remaining rollout, temporaries and reset bursts.
+        if kv_budget.can_fit(needed + 2 * 2**30):
+            try:
+                actor_kv = RolloutKV(model.actor, stream.state)
+                critic_kv = RolloutKV(model.critic, stream.critic_state)
+                stream.kv_mib = needed / 2**20
+            except torch.cuda.OutOfMemoryError:
+                # No state was advanced during projection. Continue uncached.
+                actor_kv = critic_kv = None
+            if actor_kv is None:
+                torch.cuda.empty_cache()
     if stream.engine != "mujoco":
         stream.envs.faults = 0
+    if stream.engine == "isaaclab":
+        stream.envs.phase_timer = timer
     for tick in range(steps):
+        if timer:
+            timer.mark("other")
         obs = stream.obs
         target_step = _local_step(stream.prior_pose, obs["pose"])
         if model.fmn_toys:
             ids = torch.as_tensor(stream.fresh_ids, dtype=torch.long).to(device, non_blocking=True)
             mean, new_state, choice = model.sample_inplace(
-                obs["proprio"], obs["command"], obs["depth"], obs["fresh"], stream.state, ids)
+                obs["proprio"], obs["command"], obs["depth"], obs["fresh"], stream.state, ids, kv=actor_kv)
             v, stream.critic_state, critic_choice = online_value(
-                model, obs, stream.critic_state, target_step, ids)
+                model, obs, stream.critic_state, target_step, ids, kv=critic_kv)
         else:
             mean, new_state, choice = _sample_action(model, obs, stream.state, stream.fresh_ids)
         dist = _distribution(model, mean)
         raw = dist.sample()
         # Keep the pre-clipping Gaussian variable for likelihood ratios.
         action = raw.clamp(-1, 1)
+        if timer:
+            timer.mark("policy")
         if stream.engine != "mujoco":
             stream.envs.tick = tick
             # Preserve +/-inf through clipping so policy faults fail closed.
             rows, info, done, timeouts, fresh = stream.envs.step_torch(
                 torch.where(torch.isfinite(raw), action, raw), stream.tracker)
+            if timer:
+                timer.mark("other" if stream.engine == "isaaclab" else "env")
             mask = info["done"]
             if not deadline and timeouts.any():
                 ids = np.flatnonzero(timeouts)
                 time_limits.append((tick, ids, _value(model, rows)[ids]))
             if done.any():
                 rows = stream.envs.reset_done(done, stream.tracker.config)
+                if timer:
+                    timer.mark("reset")
             stream.obs = rows
         else:
             rows, rewards, terms, timeouts, infos = stream.envs.step(action.cpu().numpy())
+            if timer:
+                timer.mark("env")
             done = terms | timeouts
             stream.tracker.step(rewards, done, infos)
             if not deadline and timeouts.any():
@@ -276,6 +305,9 @@ def collect(model, stream, steps, *, compact=False):
                 reset_ids = torch.from_numpy(np.flatnonzero(done)).to(device, non_blocking=True)
                 new_state.index_fill_(0, reset_ids, 0.)
                 stream.critic_state.index_fill_(0, reset_ids, 0.)
+                if actor_kv is not None:
+                    actor_kv.reset(reset_ids)
+                    critic_kv.reset(reset_ids)
         if compact:
             data[-1].pop("depth")
             camera.record(stream.fresh_ids)
@@ -289,6 +321,9 @@ def collect(model, stream, steps, *, compact=False):
             stream.prior_pose = torch.where(mask[:, None], stream.obs["pose"], obs["pose"])
         else:
             stream.state, stream.prior_pose = new_state, obs["pose"]
+    if stream.engine == "isaaclab":
+        stream.envs.phase_timer = None
+    del actor_kv, critic_kv
     batch = {}
     for key, first in data[0].items():
         values = [row[key] for row in data]
@@ -461,7 +496,8 @@ def _backward_minibatch(model, initial, replay_data, start, size, width, order, 
         host = order[part] if order is not None else part
         rows = indices[part] if indices is not None else part
         frames = max(1, int(arrivals[host].max())) if arrivals is not None else None
-        cuts = (np.flatnonzero(done[:-1, host].any(axis=1)) + 1).tolist() if done is not None else None
+        boundaries = done[:-1, host] if done is not None else None
+        cuts = (np.flatnonzero(boundaries.any(axis=1)) + 1).tolist() if boundaries is not None else None
         if indices is None:
             state = initial[rows]
             data = {k: v[:, rows] for k, v in replay_data.items()}
@@ -475,6 +511,8 @@ def _backward_minibatch(model, initial, replay_data, start, size, width, order, 
                     if key == "depth_frames":
                         value = value[:frames]
                     data[key] = value[:, rows]
+        if model.fmn_toys and state.is_cuda:
+            data["_boundaries"] = boundaries
         loss, metrics = _loss(model, state, data, frames=frames, cuts=cuts)
         weight = (part.stop - part.start) / size
         (weight * loss).backward()
@@ -533,7 +571,9 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
             microbatches += math.ceil(size / width)
             totals = sums.clone() if totals is None else totals.add_(sums)
             kl = sums[keys.index("approx_kl")]
-            if target_kl and kl.item() > target_kl:
+            if applied == 0:
+                first_kl = kl
+            if target_kl and not kl.item() <= target_kl:
                 optimizer.zero_grad(set_to_none=True)
                 stopped = True
                 break
@@ -548,7 +588,9 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
     if model.fmn_toys:
         stats.update(batch_envs_used=kl.new_tensor(width), batch_retries=kl.new_tensor(retries),
                      ppo_microbatches=kl.new_tensor(microbatches))
-    if target_kl:
+        stats.update(first_minibatch_kl=first_kl, ppo_planned_steps=kl.new_tensor(epochs * minibatches),
+                     actor_lr=kl.new_tensor(optimizer.param_groups[0]["lr"]))
+    if target_kl or model.fmn_toys:
         stats.update(ppo_steps=kl.new_tensor(applied), kl_stop=kl.new_tensor(int(stopped)),
                      last_minibatch_kl=kl)
     for key in (*route.KEYS, "numeric_reset", "epa_reset"):
@@ -559,6 +601,12 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
                      mean_abs_measured_vx=batch["measured_vx_abs"].float().mean(),
                      peak_target_vx=batch["target_vx_abs"].max(),
                      gates_paid=(batch["gate_reward"] > 0).sum())
+        if model.fmn_toys:
+            fast = batch["target_vx_abs"] > .5
+            n = fast.sum()
+            stats.update(fast_cmd_fraction=fast.float().mean(), fast_cmd_steps=n,
+                         fast_target_abs_vx=(fast * batch["target_vx_abs"]).sum() / n.clamp_min(1),
+                         fast_measured_abs_vx=(fast * batch["measured_vx_abs"]).sum() / n.clamp_min(1))
     if "vx_mae" in batch:
         stats.update({k: batch[k].float().mean() for k in stair_speed.KEYS})
         for i, name in enumerate(("vx", "vy", "wz")):
@@ -598,12 +646,30 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
     return dict(zip(stats, torch.stack([v.float() for v in stats.values()]).cpu().tolist()))
 
 
-def make_optimizer(model, lr):
+def adapt_actor_lr(optimizer, metrics, target_kl, base_lr):
+    """Change only the next actor rate, leaving the critic and supervised GRU alone."""
+    group = optimizer.param_groups[0]
+    lr = group["lr"]
+    # A rejection before the first step is a rollout/replay disagreement.
+    # Decreasing the learning rate cannot repair that disagreement.
+    if metrics["ppo_steps"] > 0:
+        kl = max(metrics["approx_kl"], metrics["last_minibatch_kl"])
+        if metrics["kl_stop"]:
+            lr *= max(.35, min(.8, .8 * math.sqrt(target_kl / max(kl, 1.e-12))))
+        elif kl < .35 * target_kl:
+            lr *= 1.05
+        elif kl > .90 * target_kl:
+            lr *= .95
+        group["lr"] = max(.01 * base_lr, min(base_lr, lr))
+    return group["lr"]
+
+
+def make_optimizer(model, lr, *, fused=None):
     groups = {"actor": [], "critic": [], "odo": []}
     for name, param in model.named_parameters():
         key = "critic" if name.startswith("critic.") else "odo" if name.startswith("actor.odo_") else "actor"
         groups[key].append(param)
-    return torch.optim.Adam([{"params": params} for params in groups.values()], lr=lr)
+    return torch.optim.Adam([{"params": params} for params in groups.values()], lr=lr, fused=fused)
 
 
 if __name__ == "__main__":
