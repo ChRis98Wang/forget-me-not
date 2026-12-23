@@ -26,15 +26,16 @@ if [[ "$command" == lab ]]; then
             python="$root/.venv-t1-lab31/bin/python"
             if [[ ! -x "$python" ]]; then echo "Run ./t1.sh lab install first" >&2; exit 2; fi
             exec "$python" -I "$root/tools/t1_tof_bench.py" "$@" ;;
-        toys-distill|toys-distill-scale|toys-distill-play)
+        toys-distill|toys-distill-scale|toys-distill-play|toys-distill-plan)
             module=distill
             if [[ "$task" == toys-distill-scale ]]; then module=distill_scale; fi
             if [[ "$task" == toys-distill-play ]]; then module=distill_play; fi
+            if [[ "$task" == toys-distill-plan ]]; then module=distill_plan; fi
             if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
                 exec python3 -I "$root/forget_me_not/t1/$module.py" --help
             fi
             export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
-            if [[ "$module" != distill_play ]]; then
+            if [[ "$module" != distill_play && ! ( "$module" == distill_plan && " $* " == *" --prepare-only "* ) ]]; then
                 python3 -I "$root/tools/t1_lab31.py" probe
             elif [[ ! -x "$root/.venv-t1-lab31/bin/python" ]]; then
                 echo "Run ./t1.sh lab install first" >&2; exit 2
@@ -48,7 +49,7 @@ if [[ "$command" == lab ]]; then
         toys|bridge) course=(--challenge "$task" --waypoint) ;;
         stones) course=() ;;
         *)
-            echo "Usage: $0 lab {doctor|install [--experimental-580]|probe|bench|smoke [bridge|toys|toys-distill]|toys-distill|toys-distill-play|toys-distill-scale|stairs-velocity|toys-velocity|bridge|toys|stones} [options]"
+            echo "Usage: $0 lab {doctor|install [--experimental-580]|probe|bench|smoke [bridge|toys|toys-distill]|toys-distill|toys-distill-play|toys-distill-scale|toys-distill-plan|stairs-velocity|toys-velocity|bridge|toys|stones} [options]"
             echo "Direct joint student and teacher comparison: see TOY_DISTILL.md"
             case "$task" in help|-h|--help) exit 0 ;; *) exit 2 ;; esac ;;
     esac

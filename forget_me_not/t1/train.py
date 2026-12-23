@@ -398,9 +398,12 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
     return dict(zip(stats, torch.stack([v.float() for v in stats.values()]).cpu().tolist()))
 
 
-def make_optimizer(model, lr):
+def make_optimizer(model, lr, *, exclude=()):
+    excluded = set(exclude)
     groups = {"actor": [], "critic": [], "odo": []}
     for name, param in model.named_parameters():
+        if param in excluded:
+            continue
         key = "critic" if name.startswith("critic.") else "odo" if name.startswith("actor.odo_") else "actor"
         groups[key].append(param)
     return torch.optim.Adam([{"params": params} for params in groups.values()], lr=lr)

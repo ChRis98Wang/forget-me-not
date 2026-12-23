@@ -187,7 +187,12 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     out = dict(mean=a.module(head), height=a.aux_terrain_prediction,
                velocity=a.aux_odometry_prediction, stationary=a.aux_stationary_logit,
                step=increment, choice=batch["choice"])
-    if return_memory:
-        # Training-only tap after TXL. Neither actions nor cache writes use auxiliary predictions.
-        out["memory"] = a._memory_features(readout)
+    if return_memory or model.plan_action is not None:
+        memory_features = a._memory_features(readout)
+        if return_memory:
+            out["memory"] = memory_features
+        if model.plan_action is not None:
+            delta = model.plan_action(memory_features, p, features[..., 44:49])
+            out["mean"] = out["mean"] + delta / model.joint_scale
+            out["plan_residual_rad"] = delta.detach()
     return out

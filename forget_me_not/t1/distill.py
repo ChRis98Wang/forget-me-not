@@ -96,6 +96,8 @@ def options(argv=None):
     parser.add_argument("--adaptive-course", action="store_true",
                         help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
+    parser.add_argument("--ablate-plan", action="store_true",
+                        help="Evaluate a plan student with only its swing correction removed")
     parser.add_argument("--eval-full-dr", action="store_true",
                         help="Stress-test --eval-student using full deploy physics and heavy V25 on every lane")
     mode.add_argument("--eval-teacher", action="store_true", help="Score teachers on equal first-episode budgets")
@@ -156,6 +158,9 @@ def options(argv=None):
     parser.add_argument("--anneal-iters", type=int)
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    args.default_foothold = args.foothold_weight is None
+    if args.ablate_plan and not args.eval_student:
+        parser.error("--ablate-plan is only for --eval-student")
     _schedule(parser, args)
     args.contact_cone = _student_cone(args.preset == SYNC_PRESET)
     if args.lr is None:
@@ -482,9 +487,8 @@ def read_student(path):
         raise ValueError("Student preset and sync_read metadata disagree")
     if config.get("contact_cone", "pyramidal") != _student_cone(sync_read):
         raise ValueError("Student contact cone and sync_read metadata disagree")
-    model = JointStudent(ck["profile"], sync_read=sync_read)
-    model.load_state_dict(ck.pop("student"), strict=True)
-    model.validate_limits()
+    model = JointStudent.from_payload(ck)
+    del ck["student"]
     return model, ck
 
 
@@ -569,6 +573,10 @@ def evaluate(args):
             trained_shapes = teacher.toy_shapes
         else:
             model, ck = read_student(path)
+            if args.ablate_plan:
+                if model.plan_action is None:
+                    raise ValueError("--ablate-plan requires a plan-conditioned checkpoint")
+                model.plan_action = None
             args.sync_read = ck["config"].get("sync_read", False)
             _vision_geometry(args, ck["config"])
             args.contact_cone = _student_cone(args.sync_read)
@@ -625,6 +633,8 @@ def evaluate(args):
                    results=results)
     if not args.eval_teacher:
         summary["eval_full_dr"] = args.eval_full_dr
+        summary["plan_action"] = model.plan_action is not None
+        summary["ablate_plan"] = args.ablate_plan
         summary["vision_heavy_probability"] = heavy if args.vision_dr == "v25" else 0.
         summary["vision_seed_mode"] = vision_seed_mode
         summary["sync_read"] = args.sync_read
@@ -711,19 +721,54 @@ def _training_modules(model, args, teacher, checkpoint=None):
     from .distill_aux import MemoryHeads
     from .train import make_optimizer
 
-    optimizer = make_optimizer(model, args.lr)
+    # Preserve the original Adam order. The supervised XY predictor belongs
+    # to the existing auxiliary group, even when the policy also reads it.
+    plan = model.plan_action
+    if plan is not None and not args.foothold_weight:
+        raise ValueError("Plan-conditioned training requires foothold supervision")
+    optimizer = make_optimizer(model, args.lr, exclude=plan.parameters() if plan is not None else ())
     heads = None
     if args.terrain_weight or args.risk_weight or args.foothold_weight:
         # Keep rollout randomness identical when adding / removing supervision.
         with torch.random.fork_rng(devices=[]):
             heads = MemoryHeads(model.actor.memory_dim, args.terrain_weight, args.risk_weight,
                                 .25 * teacher.risk_mix, foothold_weight=args.foothold_weight).to(args.device)
+        if plan is not None:
+            heads.foothold = plan.predictor
         optimizer.add_param_group(dict(params=heads.parameters()))
         if checkpoint is not None:
             heads.load_state_dict(checkpoint.pop("auxiliary"), strict=True)
+    if plan is not None:
+        optimizer.add_param_group(dict(params=plan.mapper.parameters()))
     if checkpoint is not None:
         optimizer.load_state_dict(checkpoint.pop("optimizer"))
     return optimizer, heads
+
+
+def upgrade_plan_checkpoint(ck):
+    """Fork one trained Trot snapshot with unchanged outputs and Adam moments."""
+    from types import SimpleNamespace
+    import torch
+    from .distill_policy import JointStudent
+
+    cfg = ck["config"]
+    if (cfg.get("preset") not in ("trot-precision", SYNC_PRESET)
+            or cfg.get("gait") != "trot-precision" or cfg.get("plan_action")
+            or "ppo" in cfg or not cfg.get("foothold_weight", 0.) > 0.
+            or not all(key in ck for key in ("optimizer", "auxiliary", "course"))):
+        raise ValueError("Expected a baseline precision Trot run with a trained foothold head")
+    # Instantiate the old groups rather than editing serialized parameter IDs.
+    # The risk label mixing ratio is stateless and only used during training.
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(cfg["seed"])
+        model = JointStudent.from_payload(ck)
+        args = SimpleNamespace(device="cpu", lr=cfg["lr"], **{k: cfg[k] for k in DEFAULT_AUX})
+        opt, heads = _training_modules(model, args, SimpleNamespace(risk_mix=1.), dict(ck))
+        model.enable_plan_action(ck["frequency"])
+        model.plan_action.predictor = heads.foothold
+        opt.add_param_group(dict(params=model.plan_action.mapper.parameters()))
+    return dict(ck, config=dict(cfg, plan_action=True), student=model.state_dict(),
+                auxiliary=heads.state_dict(), optimizer=opt.state_dict())
 
 
 def _objectives(args, saved):
@@ -801,6 +846,10 @@ def train(args, root):
     if model is not None:
         args.profile = ck["profile"]
         model.critic.requires_grad_(ppo is not None)
+        if model.plan_action is not None:
+            objective["plan_action"] = True
+            if args.default_foothold:
+                args.foothold_weight = ck["config"]["foothold_weight"]
     vision_seed_mode = _vision_seed_mode(args, saved)
     auxiliary = _aux_config(args, saved)
     imitation = _imitation_config(args, saved)
@@ -992,7 +1041,7 @@ def train(args, root):
                           task=TASK, curriculum="progressive" if course else "fixed", **window,
                           student_phase="ppo" if ppo is not None else "distill",
                           delta_weight=args.delta_weight, adaptive_course=args.adaptive_course,
-                          precision_distill=args.precision_distill,
+                          precision_distill=args.precision_distill, plan_action=model.plan_action is not None,
                           progressive_dr=args.progressive_dr, dr_physics_full_target=full,
                           dr_vision_heavy_target=heavy if args.vision_dr == "v25" else 0.,
                           teacher_iteration=teacher.iteration, teacher_only_iters=args.teacher_only_iters,

@@ -48,7 +48,7 @@ class JointStudent(T1Policy):
 
     action_contract = FORMAT
 
-    def __init__(self, profile="small", lo=None, hi=None, *, sync_read=False):
+    def __init__(self, profile="small", lo=None, hi=None, *, sync_read=False, plan_frequency=None):
         if type(sync_read) is not bool:
             raise ValueError("Expected boolean sync_read")
         super().__init__(profile=profile, command_mode="waypoint", camera="tof_v25")
@@ -74,6 +74,36 @@ class JointStudent(T1Policy):
                 raise ValueError("Expected 12 leg limits in FL, FR, RL, RR order")
             self.register_buffer(name, bound.detach().reshape(12).clone())
         self.validate_limits()
+        if plan_frequency is not None:
+            self.enable_plan_action(plan_frequency)
+
+    def enable_plan_action(self, frequency):
+        from .distill_plan_head import PlanAction
+        if self.plan_action is not None:
+            raise ValueError("Student already uses the plan action head")
+        # Keep the subsequent rollout RNG identical to the ordinary Trot student.
+        with torch.random.fork_rng(devices=[]):
+            self.plan_action = PlanAction(self.actor.memory_dim, frequency).to(self.home)
+
+    @classmethod
+    def from_payload(cls, ck):
+        """Use the same strict architecture selection in play, robot and training."""
+        if ck.get("format") != FORMAT:
+            raise ValueError(f"Expected a distilled {FORMAT} checkpoint")
+        cfg = ck.get("config", {})
+        plan = cfg.get("plan_action", False)
+        if type(plan) is not bool or (plan and cfg.get("gait") != "trot-precision"):
+            raise ValueError("Plan-conditioned actions require a precision Trot student")
+        model = cls(ck["profile"], sync_read=cfg.get("sync_read", False),
+                    plan_frequency=ck["frequency"] if plan else None)
+        model.load_state_dict(ck["student"], strict=True)
+        if plan and "auxiliary" in ck:
+            for name, tensor in model.plan_action.predictor.state_dict().items():
+                other = ck["auxiliary"].get("foothold." + name)
+                if other is None or not torch.equal(tensor, other):
+                    raise ValueError("Student and auxiliary foothold weights disagree")
+        model.validate_limits()
+        return model
 
     def validate_limits(self):
         ok = (torch.isfinite(self.lo) & torch.isfinite(self.hi) &
@@ -136,11 +166,8 @@ class JointController(T1Controller):
     @classmethod
     def from_checkpoint(cls, path, *, device="cpu", **timing):
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
-        if ckpt.get("format") != FORMAT:
-            raise ValueError(f"Expected a distilled {FORMAT} checkpoint")
         config = ckpt.get("config", {})
-        policy = JointStudent(ckpt["profile"], sync_read=config.get("sync_read", False))
-        policy.load_state_dict(ckpt["student"], strict=True)
+        policy = JointStudent.from_payload(ckpt)
         if config.get("gait") == "cat-smooth" and config.get("teacher_speed", .2) > .5:
             timing.setdefault("initial_phase", .25)
         return cls(policy, frequency=ckpt["frequency"], device=device, **timing)

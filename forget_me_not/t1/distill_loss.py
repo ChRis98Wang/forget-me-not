@@ -73,6 +73,14 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
         mae = error.abs().mean(-1).sum()
         mse = error.square().mean(-1).sum()
         diagnostics = {}
+        if "plan_residual_rad" in out:
+            correction = torch.where(valid, out["plan_residual_rad"], 0.)
+            diagnostics["plan_residual_abs_rad"] = correction.abs().mean(-1).sum()
+            # Compare actual clamped commands with and without the branch on
+            # the same states. This measures immediate change, not task success.
+            base = model.decode(out["mean"] - correction / model.joint_scale)
+            base_error = (torch.where(valid, base, 0.) - target).abs().mean(-1)
+            diagnostics["plan_joint_mae_gain_rad"] = base_error.sum() - mae
         if "swing" in batch:
             angles = error.abs().unflatten(-1, (4, 3)).mean(-1)
             swing = batch["swing"]

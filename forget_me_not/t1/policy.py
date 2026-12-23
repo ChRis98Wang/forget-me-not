@@ -90,6 +90,7 @@ class T1Policy(nn.Module):
         nn.init.orthogonal_(a.module[-1].weight, gain=0.01)
         nn.init.zeros_(a.module[-1].bias)
         self.depth_dim = cfg.observation_encoders["camera_depth"][-1]
+        self.plan_action = None
         self.log_std = nn.Parameter(torch.full((12,), -2.6))
         self.critic = nn.Sequential(nn.Linear(44 + self.command_dim + 81 + 3, 256), nn.ELU(),
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
@@ -243,9 +244,14 @@ class T1Policy(nn.Module):
             # masks integrated odometry at the action head in both paths.
             head = a._combine_memory(a._memory_features(readout), residual)
             masked = head.new_zeros((len(head), a.odometer_width))
-            return a.module(torch.cat((head, masked), -1)), updated, {"choice": choice}
-        head = a._with_estimate(a._head_input(readout, residual), increments)
-        mean = a.module(head)
-        aux = dict(height=a.aux_terrain_prediction, velocity=a.aux_odometry_prediction,
-                   stationary=a.aux_stationary_logit, step=step, choice=choice)
+            mean = a.module(torch.cat((head, masked), -1))
+            aux = {"choice": choice}
+        else:
+            head = a._with_estimate(a._head_input(readout, residual), increments)
+            mean = a.module(head)
+            aux = dict(height=a.aux_terrain_prediction, velocity=a.aux_odometry_prediction,
+                       stationary=a.aux_stationary_logit, step=step, choice=choice)
+        if self.plan_action is not None:
+            delta = self.plan_action(a._memory_features(readout), p, features[..., 44:49])
+            mean = mean + delta / self.joint_scale
         return mean, updated, aux

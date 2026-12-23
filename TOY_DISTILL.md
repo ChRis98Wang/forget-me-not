@@ -104,6 +104,41 @@ python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["resume"], "--pr
 
 日志中的 `fk_xy_error_cm`、`fk_z_error_cm`、`fk_swing_xy_error_cm` 汇总所有有效样本。`precontact_steps`、`prehard_steps` 只计学生加权步，后者是前者的子集。无碰撞前样本时不填 `fk_pre_xy_error_cm` 和 `precontact_joint_mae_rad`。在相同布局、速度和随机域下，先比较停止追加接管后的纯学生轻碰达标率，再看峰力、碰撞次数和到达率。加权后不宜直接跨版本比较总损失。
 
+## 并行实验 B · 由学生预测的落足计划修正动作
+
+A 和 B 都训练四足落点预测。A 把这项任务用于监督视觉记忆。B 还让动作头在每个 50 Hz 控制步直接使用学生预测的四足水平位移。实验要回答的问题是，在相同到达率下，学生能否减少踩碰次数和冲击峰值。
+
+**已有 A 在跑时**，在更新过的 FMN 目录下，设置 `RUN` 指向原 Trot 学生训练目录，`TOY_ROOT` 指向配套 Toy C-DR，`GPU_B` 为另一张已分配的空卡。源目录必须有 `latest.pt`、`frozen_teacher.pt`，并且原来已有落足计划监督。支持 `trot-precision` 和 `trot-precision-sync`。若原训练用了机器人网格，命令会尝试从 `sizing.json` 找回路径，路径已变时传入 `--robot-mesh-dir` 指向相同资产。
+
+```bash
+: "${RUN:?原学生训练目录}" "${TOY_ROOT:?Toy 代码目录}" "${GPU_B:?另一张空卡}"
+B="${RUN%/}-plan"
+CUDA_VISIBLE_DEVICES="$GPU_B" ./t1.sh lab toys-distill-plan \
+  --toy-root "$TOY_ROOT" --from-run "$RUN" --out "$B" --until 10000
+```
+
+该入口只启动 B，要求新目录。`--until` 为累计轮数，须高于源存档轮数。原任务可以继续写入，B 固定读取一次完整存档，继承冻结教师、学生参数、Adam 动量、课程窗口和随机域设置。仿真环境及记忆按常规续训重新初始化。默认同时开 `--precision-distill` 和 `--plateau-assist`，若 A 未开对应选项，分别用 `--no-precision-distill`、`--no-plateau-assist` 对齐。两种模式均只用纯学生回合判定升档。
+
+**需要严格的同起点对照时**，改用下面的命令。两个输出目录都要是新目录。它只准备文件并打印两条命令，在两个终端分别设置 `CUDA_VISIBLE_DEVICES` 后执行对应命令。每组的 `plan_fork.json` 记录源存档 SHA256、起始轮次和续训命令。中断后使用其中的 `resume`，无需再次派生。
+
+```bash
+./t1.sh lab toys-distill-plan --toy-root "$TOY_ROOT" --from-run "$RUN" \
+  --control-out "${RUN%/}-control" --out "${RUN%/}-plan" --until 10000 --prepare-only
+```
+
+**动作和梯度**。B 共享原落足预测头，从 FMN 记忆和本体预测每条腿从离地到落地的 XY 位移。映射网络由本体、时钟和航点生成每条腿的 3×2 矩阵，将该腿的预测位移转为 3 个关节修正量。矩阵输出层从零开始，初始动作和 A 一致。修正按下一控制步的 Trot 摆动相位平滑开关，支撑相为零，每关节修正上限 0.08 rad，合成后仍执行原关节限幅。动作损失训练修正映射和原动作路径，经过预测 XY 的那条梯度停止，落足标签继续直接训练预测头和记忆。学生输入保持 ToF、关节反馈、IMU、历史指令、内部时钟和航点。教师计划、真实接触、真实地形都不作为学生输入。B 的 `student.pt` 需使用本次更新后的 `JointController`。
+
+**验收**。训练日志的 `plan_residual_abs_rad` 是有效样本所有关节的平均绝对修正量，`plan_joint_mae_gain_rad` 是同一状态下关掉修正后的关节 MAE 减去启用时的 MAE，正值代表当步模仿误差下降。两者均含示范，不能替代闭环验收。用相同教师、固定留出地图、相同速度和随机域，比较 A、B、B 关闭修正三组的纯学生轻碰率、到达率、每回合事件和峰力。下面给出 B 的两次独立评估。在同一轮数下把 `$B` 换成 A 目录，仅执行启用行所用的常规评估，即可得到 A 对照。若使用网格，在两条命令中都传入原 `--robot-mesh-dir`。
+
+```bash
+EVAL=(--toy-root "$TOY_ROOT" --toys 12 --seed 990001 --layouts 5 --num-envs 256
+      --progressive-timeout --eval-full-dr --eval-student "$B/student.pt")
+./t1.sh lab toys-distill "${EVAL[@]}" --out "$B/eval-12"
+./t1.sh lab toys-distill "${EVAL[@]}" --ablate-plan --out "$B/eval-12-off"
+```
+
+评估时使用固定的 `student.pt` 快照，核对两份 `evaluation.json` 内权重 SHA256 一致。`--ablate-plan` 只允许对 B 做独立评估，临时移除摆动修正，保留共同训练后的主网络，不修改权重。
+
 ## 高速 Trot 学生，网格深度与时间同步
 
 新实验 `trot-precision-sync` 和原 `trot-precision` 共用冻结教师、升档规则和采样预算。同步版还改变了相机、记忆读取、航点误差和摩擦锥。两组比较只能判断组合效果。要单独测自身遮挡，可在两个新目录分别带和不带 `--robot-mesh-dir`，固定其余参数。
