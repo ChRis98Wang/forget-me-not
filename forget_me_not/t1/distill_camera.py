@@ -153,6 +153,7 @@ class ToyCamera:
         self.fresh_ids = []
         self.fresh_device_ids = torch.empty(0, dtype=torch.long, device=self.device)
         self.image = torch.full((count, depth.HEIGHT, depth.WIDTH), depth.FAR, device=device)
+        self.raw_image = None
         self.poses = torch.empty((count, vision.max_latency("v25") + 1,
                                   12 if robot_mesh is None else 26), device=device)
         self._speeds = None
@@ -177,6 +178,20 @@ class ToyCamera:
             with wp.ScopedStream(stream) if stream is not None else nullcontext():
                 self.bvh = wp.Bvh(wp.array(lower, dtype=wp.vec3, device=str(device)),
                                   wp.array(upper, dtype=wp.vec3, device=str(device)))
+
+    def enable_preview(self):
+        """Keep the delivered pre-reduction optical Z in metres for single-lane play.
+
+        raw_image is updated in place. Clone it to retain an older exposure.
+        """
+        if len(self.ticks) != 1 or self.fused_tof:
+            raise ValueError("Preview requires one environment and fused_tof=False")
+        if self.ticks[0] >= 0:
+            raise RuntimeError("Enable preview before the first capture")
+        self.raw_image = self.image.new_full((1, depth.V25_HEIGHT, depth.V25_WIDTH), depth.FAR)
+        self.preview_stamp = -1
+        if self.visual is not None:
+            self.visual.raw_preview = self.raw_image
 
     def _stream(self):
         if self.device.type != "cuda":
@@ -294,6 +309,15 @@ class ToyCamera:
                         continue
                     image = self.visual.capture(z, ix, normals=normals, reflectance=rho, speed=motion)
                 else:
-                    image = lab_tof.reduce_depth(z)
+                    image = lab_tof.reduce_depth(z, preview=self.raw_image)
                 self.image.index_copy_(0, ix, image)
+        if self.raw_image is not None:
+            # Legacy cameras mark every scheduled tick fresh even if DR froze it.
+            # Track actual exposure for the viewer without touching policy flags.
+            self.preview_fresh = bool(self.fresh_ids) and (
+                self.visual is None or not self.visual.preview_held.item())
+            tick = int(self.ticks[0]) - 1
+            if self.preview_fresh:
+                self.preview_stamp = max(0, tick - int(delay))
+            self.preview_age_s = (tick - self.preview_stamp) * gait.DT
         return self.image, torch.from_numpy(fresh).to(self.device, non_blocking=True)

@@ -106,11 +106,13 @@ def _reduce(z):
     return torch.where((anchor < _FAR) & (count >= 2), result.clamp(_NEAR, _FAR), _FAR)
 
 
-def reduce_depth(z, enhanced=True):
+def reduce_depth(z, enhanced=True, *, preview=None):
     """Reduce a raw batch once. The legacy enhanced flag does not affect resizing."""
     z = _valid(z)
     if z.shape[1:] == _POLICY:
         return z
+    if preview is not None:
+        preview.copy_(z)
     if len(z) > _RAW_CHUNK:
         return torch.cat([_reduce(x) for x in z.split(_RAW_CHUNK)])
     return _reduce(z)
@@ -215,6 +217,7 @@ class ActiveToF:
         self.ids = torch.arange(count, device=device)
         self.steps = torch.zeros(count, dtype=torch.int32, device=device)
         self.previous = torch.full((count, *_POLICY), _FAR, device=device, dtype=torch.float32)
+        self.raw_preview = None  # Optional playback buffer, allocated by ToyCamera.
         self.params = {}
 
     def reset(self, mask, control_steps=0, *, packed=False):
@@ -298,12 +301,18 @@ class ActiveToF:
         noise = (-2 * (a + .5 / 65536.).log()).sqrt() * (2 * math.pi * b).cos()
         noisy = z * p["scale"] + noise * (p["sigma"] * (z / _FAR))
         image = torch.where(invalid | (lost < drop), _FAR, noisy.clamp(_NEAR, _FAR))
+        preview = image if raw and self.raw_preview is not None else None
         if raw:
             image = _reduce(image)
         if self.enhanced:
             hold = _frozen(frame, p["strength"], steps)
             image = torch.where(hold, self.previous[ids], image)
             self.previous.index_copy_(0, ids, image)
+            if preview is not None:
+                self.preview_held = hold
+                preview = torch.where(hold, self.raw_preview[ids], preview)
+        if preview is not None:
+            self.raw_preview.index_copy_(0, ids, preview)
         self.steps.index_copy_(0, ids, steps[:, 0, 0] + _TICKS)
         return image
 

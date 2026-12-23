@@ -25,6 +25,29 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 
 若旧版在 `wp.capture_begin` 报 `Warp error: unknown stream`，更新本蒸馏分支并用新进程重跑上面的短测。相机构建 BVH 和渲染深度图都复用物理仿真已绑定的 Warp 流。默认 GPU 短测在两张地图上分别验证物理图，当前 Toy 版本每张地图执行 60 个物理步，其中 5 步预热，`physics_replays_this_iter` 应为 55。请保持 `--lab-graph` 开启。
 
+## 回放学生并查看 ToF
+
+在 FMN 根目录执行，使用与蒸馏时相同的 Toy C-DR 检出。只加载学生权重，控制器输入为 ToF、关节、IMU、期望航点和内部时序信息。无需教师权重或高程图。
+
+```bash
+export TOY_ROOT=/path/to/toy-cat-lab
+STUDENT=/path/to/student.pt
+./t1.sh lab toys-distill-play --toy-root "$TOY_ROOT" --checkpoint "$STUDENT" --toys 4
+```
+
+窗口默认停在首帧。按空格播放或暂停，右方向键推进一个 20 ms 控制步，T 切换深度面板，V 切换视角，R 重新开始。可用 `--no-paused` 自动播放，`--no-tof` 仅隐藏面板，深度仍送入策略。用 `--speed 0.5` 半速观看，不改变物理步长与动作频率。
+
+左图是传感器实际交付的 288×190 光轴深度，保留当前视觉配置的噪声和丢点。右图是输入学生的 72×42 张量，按最近邻放大供查看。每格聚合 4 列和 4 或 5 行像素，在局部逆深度平面上校正斜率，保留有相邻支持的前景，再取均值。两图共用对数色标，暖黄表示近，蓝紫表示远，黑色表示无效读数。单位为米，6 m 是无效值。NEW 表示本步交付新图，HOLD 表示保持上一帧，Exposure age 表示从曝光到当前控制步的时间。相机标称 10 Hz，控制器 50 Hz，同一张图保持多个控制步是正常现象。
+
+默认从 `latest.pt` 读取学生当前课程档。轻量 `student.pt` 未保存当前档时使用配置的起始档，可加 `--toys 64 --seed 990001` 明确指定场景。存档若使用了身体遮挡，需加训练时相同的 `--robot-mesh-dir`。默认沿用保存的相机配置。用 `--vision-dr off` 可检查无视觉扰动的采样，物理随机域仍生效。
+
+```bash
+./t1.sh lab toys-distill-play --toy-root "$TOY_ROOT" --checkpoint "$STUDENT" \
+  --headless --steps 100 --dump-tof /tmp/student-tof.npz
+```
+
+导出只收集一回合，`--steps` 仅截短回放。文件每行对应执行动作前的一个控制步。含 `time_s`、`raw_m[N,190,288]`、`policy_m[N,42,72]`、曝光年龄 `age_s`、实际更新标记 `fresh` 和传入策略的标记 `policy_fresh`。旧版学生在相机冻结时可能仍收到计划采样标记，可用这两个字段核对。加 `--device cpu` 可在已装 Lab 的环境做无 CUDA 图短测。
+
 ## 24 GiB 卡上的 Trot 蒸馏扩容
 
 在更新后的 FMN 蒸馏分支根目录运行。沿用原来的 `TOY_ROOT`，将 `CUDA_VISIBLE_DEVICES` 指向已分配的空闲卡。示例按原存档目录在 `runs/` 下编写。仅当原任务用过 `--robot-mesh-dir` 时，才需补上同一资产目录。
