@@ -1,0 +1,175 @@
+"""Replay a precision-walk checkpoint with synchronized waypoint and ToF diagnostics.
+
+Each direction is an independent, paired trial of precision_eval.trial. No robot
+I/O. With a display, default to a live window. Pass --video for headless MP4 or
+--data alone for the original metric arrays without creating an OpenGL context.
+"""
+import argparse
+from collections import defaultdict
+from contextlib import ExitStack, contextmanager
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import numpy as np
+import torch
+
+from . import gait, precision_eval as ev
+
+
+@contextmanager
+def pipe(executable, args, fps):
+    """Stream packed RGB frames without buffering the entire rollout."""
+    cmd = [executable, "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
+           "-video_size", "1280x800", "-framerate", str(fps), "-i", "pipe:0", *args]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
+        def send(rgb):
+            try:
+                proc.stdin.write(rgb)
+            except BrokenPipeError:
+                if executable == "ffplay" and proc.wait() == 0:
+                    return False  # User closed the window. Keep other outputs going.
+                raise RuntimeError(f"{executable} stopped while receiving frames.") from None
+            return True
+
+        yield send
+        proc.stdin.close()
+        if proc.wait():
+            raise RuntimeError(f"{executable} failed. Check the display, codec and output path.")
+
+
+class WindowClosed(Exception):
+    """Stop a live-only trial as soon as its viewer closes."""
+
+
+class Recorder:
+    """Join sparse camera exposures to the control clock by integer index."""
+
+    def __init__(self, args, sinks):
+        self.args, self.sinks = args, sinks
+        self.rows = defaultdict(list)
+        self.canvas = None
+        self.index = -1
+        self.fresh = False
+
+    def exposure(self, raw, reduced, held):
+        self.frozen = held is not None and bool(held.item())
+        if not self.frozen:
+            self.raw = raw[0].numpy().copy()
+        self.depth = reduced[0].numpy().copy()
+        self.fresh = True
+
+    def tick(self, env, goal, heading, cmd, issued, stamp):
+        now = env.steps * gait.DT
+        d = env.data
+        base = d.qpos[:2].copy()
+        if self.fresh:
+            self.index += 1
+            if not self.frozen:
+                self.source_time = stamp
+            if self.args.data:
+                for name, value in dict(raw_m=self.raw, depth_m=self.depth, depth_time_s=stamp,
+                                        source_time_s=self.source_time, frozen=self.frozen).items():
+                    self.rows[name].append(value)
+        if self.args.data:
+            rotation = d.xmat[env._base].reshape(3, 3)
+            sample = dict(trial=self.trial, time_s=now, waypoint=cmd.copy(), frame_index=self.index,
+                          base_xy=base, base_yaw=math.atan2(rotation[1, 0], rotation[0, 0]),
+                          goal_xy=goal.copy(), goal_yaw=heading, target_rad=issued.copy(),
+                          toy_events=env.toy_count, peak_n=env.toy_peak)
+            for name, value in sample.items():
+                self.rows[name].append(value)
+        if self.sinks and env.steps % (50 // self.args.fps) == 0:
+            if self.canvas is None:
+                from .precision_view import Canvas
+                self.canvas = Canvas(env.model)
+            rgb = self.canvas.draw(env, self.args, self.trial, goal, heading, cmd, self.raw, self.depth,
+                                   now, stamp, self.source_time, self.fresh, self.frozen)
+            self.sinks = [send for send in self.sinks if send(rgb)]
+            if not self.sinks and not self.args.data:
+                raise WindowClosed
+        self.fresh = False
+
+    def run(self, controller, config):
+        args = self.args
+        results = []
+        for self.trial, direction in enumerate(args.directions):
+            try:
+                row = ev.trial(controller, args.seed, args.level, args.dr_preset, direction,
+                               args.distance, config.get("mount"), config.get("pitch_deg"), observer=self)
+                results.append(row)
+                print(json.dumps(row, allow_nan=False), flush=True)
+            except WindowClosed:
+                return
+            finally:
+                if self.canvas is not None:
+                    self.canvas.close()
+                    self.canvas = None
+        if args.data:
+            metadata = dict(level=args.level, seed=args.seed, dr_preset=args.dr_preset,
+                            checkpoint=args.checkpoint.name, iteration=args.iteration, trials=results,
+                            enhanced=controller.enhanced_tof, step_s=gait.DT)
+            with args.data.open("xb") as stream:
+                np.savez_compressed(stream, **self.rows, metadata=json.dumps(metadata, allow_nan=False))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("checkpoint", type=Path, nargs="?",
+                   default=Path("runs/t1_lab31_precision-walk-v2/latest.pt"))
+    p.add_argument("--seed", type=int, default=2027)
+    p.add_argument("--level", type=int, choices=ev.LEVELS)
+    p.add_argument("--directions", type=float, nargs="+", default=[0.],
+                   help="Independent bearings in degrees, positive left. Example: 0 90 180 -90")
+    p.add_argument("--distance", type=float, default=1.5, help="Goal distance in metres [0.2, 2.6]")
+    p.add_argument("--dr-preset", choices=ev.domain.PRESETS, default="deploy",
+                   help="Physics and localization DR. V25 camera DR remains active.")
+    p.add_argument("--fps", type=int, choices=(10, 25, 50), default=25, help="Display and recording rate only")
+    p.add_argument("--live", action="store_true", help="Show an ffplay window even when exporting")
+    p.add_argument("--video", type=Path, help="Write a new H.264 MP4 with the same overlays")
+    p.add_argument("--data", type=Path, help="Write synchronized numeric data to a new NPZ")
+    args = p.parse_args(argv)
+    if args.seed < 0 or not all(map(math.isfinite, args.directions)) or not .2 <= args.distance <= 2.6:
+        p.error("Expected a nonnegative seed, finite directions and distance in [0.2, 2.6] m")
+    if not (args.live or args.video or args.data):
+        if os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"):
+            args.live = True
+        else:
+            args.video = Path("play.mp4")
+            print("No display. Writing play.mp4")
+    for path, suffix in ((args.video, ".mp4"), (args.data, ".npz")):
+        if path and (path.suffix.lower() != suffix or path.exists()):
+            p.error(f"Choose a new {suffix} file: {path}")
+    if not args.checkpoint.is_file():
+        p.error(f"Missing precision-walk checkpoint: {args.checkpoint}")
+    for needed, tool in ((args.live, "ffplay"), (args.video, "ffmpeg")):
+        if needed and not shutil.which(tool):
+            p.error(f"{tool} is required for this output. --data alone needs neither ffmpeg nor ffplay.")
+    torch.set_num_threads(1)
+    ckpt = torch.load(args.checkpoint, weights_only=True, map_location="meta")
+    config = ckpt["env"]
+    args.iteration = ckpt.get("iteration")
+    args.level = args.level or (ckpt.get("curriculum") or {}).get("level")
+    if not config.get("precision_walk") or config.get("camera") != "tof_v25" or args.level not in ev.LEVELS:
+        p.error("Expected a V25 precision-walk checkpoint with level 4..9")
+    controller = ev.T1Controller.from_checkpoint(args.checkpoint)
+    for path in (args.video, args.data):
+        if path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        sinks = []
+        if args.video:
+            options = ["-n", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
+                       "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(args.video.resolve())]
+            sinks.append(stack.enter_context(pipe("ffmpeg", options, args.fps)))
+        if args.live:
+            options = ["-autoexit", "-window_title", "T1 | Waypoint + ToF"]
+            sinks.append(stack.enter_context(pipe("ffplay", options, args.fps)))
+        Recorder(args, sinks).run(controller, config)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,145 @@
+"""Read-only scene decorations and a metric depth dashboard for play-precision."""
+from functools import lru_cache
+import math
+
+import mujoco as mj
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from .depth import FAR, NEAR, V25_HFOV
+from .precision_walk import RADIUS
+
+
+INK, SUB, MINT, GOLD = "#ecf6fc", "#9db8c8", "#57e7ce", "#ffcc77"
+W, H = 896, 672
+OFFSET = 52
+
+
+@lru_cache(maxsize=None)
+def _font(size):
+    try:
+        return ImageFont.truetype("DejaVuSans.ttf", size)
+    except OSError:
+        return ImageFont.load_default(size=size)
+
+
+def _palette():
+    knots = [NEAR, .52, 1., 2., 3.6, FAR]
+    colors = np.array([[255, 205, 98], [240, 148, 67], [60, 194, 178],
+                       [30, 126, 156], [39, 74, 111], [12, 33, 55]])
+    z = np.arange(round(FAR * 1000) + 1) / 1000.
+    return np.column_stack([np.interp(z, knots, ch) for ch in colors.T]).astype(np.uint8)
+
+
+RGB = _palette()
+# Lift shadows in the third-person preview only. Depth uses the metric LUT above.
+SCENE_LUT = np.rint(255 * (np.arange(256) / 255.) ** .76).astype(np.uint8)
+
+
+def _depth(image, z, at, size):
+    mm = np.rint(z.clip(NEAR, FAR) * 1000).astype(int)
+    image.paste(Image.fromarray(RGB[mm]).resize(size, Image.Resampling.NEAREST), at)
+
+
+def _markers(scene, base, target, heading):
+    """Append visual-only geoms after updating the scene, never the physics model."""
+    def connect(a, b, width=.012, arrow=False):
+        kind = mj.mjtGeom.mjGEOM_ARROW if arrow else mj.mjtGeom.mjGEOM_CAPSULE
+        geom = scene.geoms[scene.ngeom]
+        color = [1., .88, .2, 1.] if arrow else [.07, 1., .76, 1.]
+        mj.mjv_initGeom(geom, kind, np.zeros(3), np.zeros(3), np.eye(3).ravel(),
+                        np.array(color, np.float32))
+        mj.mjv_connector(geom, kind, width, np.array(a), np.array(b))
+        geom.emission = .55
+        scene.ngeom += 1
+
+    angle = np.linspace(0, 2 * math.pi, 33)
+    rim = target + RADIUS * np.column_stack([np.cos(angle), np.sin(angle)])
+    for a, b in zip(rim, rim[1:]):
+        connect([*a, .085], [*b, .085], .009)
+    connect([*target, .085], [*target, .34], .009)
+    tip = target + .23 * np.array([math.cos(heading), math.sin(heading)])
+    connect([*target, .34], [*tip, .34], .018, arrow=True)
+    delta = target - base
+    distance = np.linalg.norm(delta)
+    for offset in np.arange(.29, distance - RADIUS - .06, .12):
+        a = base + delta * offset / distance
+        b = base + delta * (offset + .055) / distance
+        connect([*a, .084], [*b, .084], .006)
+
+
+class Canvas:
+    def __init__(self, model):
+        # Offscreen dimensions only. Clip planes, contacts and observations stay unchanged.
+        model.vis.global_.offwidth = max(model.vis.global_.offwidth, W)
+        model.vis.global_.offheight = max(model.vis.global_.offheight, H)
+        self.renderer = mj.Renderer(model, width=W, height=H, max_geom=model.ngeom + 256)
+        self.colors = {model.geom("floor").id: (.13, .19, .24),
+                       model.geom("chassis_box").id: (.72, .86, .90),
+                       model.geom("chassis_nose").id: (.72, .86, .90)}
+        self.camera = mj.MjvCamera()
+        mj.mjv_defaultFreeCamera(model, self.camera)
+        self.camera.elevation = -42
+
+    def close(self):
+        self.renderer.close()
+
+    def draw(self, env, args, trial, goal, heading, cmd, raw, policy, now, stamp, source, fresh, frozen):
+        base = env.data.qpos[:2]
+        error = np.linalg.norm(goal - base)
+        self.camera.azimuth = math.degrees(heading) + 55
+        self.camera.distance = 1.55 + 1.12 * error
+        self.camera.lookat[:] = [*(.57 * base + .43 * goal), .15]
+        self.renderer.update_scene(env.data, camera=self.camera)
+        scene = self.renderer.scene
+        # Apply contrast only to the render scene, never to the sensor or terrain.
+        if scene.nlight:
+            scene.lights[0].ambient[:] = .42
+            scene.lights[0].diffuse[:] = .84
+        for i in range(scene.ngeom):
+            geom = scene.geoms[i]
+            if geom.objid in self.colors:
+                geom.rgba[:3] = self.colors[geom.objid]
+        _markers(scene, base, goal, heading)
+        image = Image.new("RGB", (1280, 800), "#0c1c2a")
+        image.paste(Image.fromarray(SCENE_LUT[self.renderer.render()]), (0, OFFSET))
+        draw = ImageDraw.Draw(image)
+
+        def text(x, y, message, color=INK, size=17):
+            draw.text((x, y), message, fill=color, font=_font(size), anchor="lm")
+
+        text(21, 26, "T1   /   PRECISION WALK", MINT, 21)
+        version = "UNTRAINED TEST" if args.iteration == 0 else f"UPDATE {args.iteration or '-'}"
+        text(318, 26, version, GOLD, 17)
+        text(535, 26, f"L{args.level}     Seed {args.seed}     {args.dr_preset.upper()}", SUB)
+        text(912, 26, f"TRIAL {trial + 1:02d}    {args.directions[trial]:+.0f} deg     {now:05.2f} s")
+        text(914, 78, "01   ToF   /   288 x 190", MINT, 19)
+        tag = "FROZEN" if frozen else ("NEW" if fresh else "HELD")
+        text(1180, 78, tag, GOLD if frozen else INK, 15)
+        _depth(image, raw, (914, 100), (348, 230))
+        text(914, 350, f"Stamp {stamp:+.2f} s    |    Age {(now - source)*1000:.0f} ms", SUB, 16)
+        text(914, 392, "02   Actor input   /   72 x 42", MINT, 19)
+        _depth(image, policy, (914, 416), (348, 203))
+        valid = policy[policy < FAR]
+        near = f"{valid.min():.2f} m" if valid.size else "--"
+        text(914, 641, f"Min {near}    |    Valid {valid.size / policy.size:.1%}", SUB, 16)
+        _depth(image, np.linspace(NEAR, FAR, 348)[None, :], (914, 664), (348, 9))
+        text(914, 694, "0.25 m", INK, 15)
+        text(1123, 694, "6 m / no return", SUB, 15)
+
+        # Egocentric overview stays legible when the target is behind the camera.
+        cx, cy = 98, 151
+        draw.ellipse((cx-77, cy-77, cx+77, cy+77), fill="#102635", outline="#6c8696", width=2)
+        draw.pieslice((cx-69, cy-69, cx+69, cy+69), -90-V25_HFOV/2, -90+V25_HFOV/2, fill="#18515a")
+        draw.polygon([(cx, cy-14), (cx-9, cy+9), (cx, cy+5), (cx+9, cy+9)], fill=INK)
+        bearing = math.atan2(cmd[1], cmd[0])
+        tx, ty = cx - 54 * math.sin(bearing), cy - 54 * math.cos(bearing)
+        draw.ellipse((tx-7, ty-7, tx+7, ty+7), fill=MINT, outline=INK, width=2)
+        text(20, 747, f"WAYPOINT    {error:.2f} m    /    {math.degrees(bearing):+.1f} deg", MINT, 19)
+        text(421, 747, f"Goal radius {RADIUS:.2f} m", SUB)
+        text(643, 747, "Arrow = goal yaw", GOLD)
+        text(20, 779, f"x {cmd[0]:+.2f} m     y {cmd[1]:+.2f} m     sin {cmd[2]:+.2f}     "
+             f"cos {cmd[3]:+.2f}     remaining {cmd[4]:.2f} s")
+        text(914, 747, f"Toy events  {env.toy_count}    |    Peak  {env.toy_peak:.1f} N", GOLD)
+        text(914, 779, "Control 50 Hz    /    ToF 10 Hz", SUB)
+        return image.tobytes()

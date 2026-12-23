@@ -241,7 +241,7 @@ class ActiveToF:
             ticks = torch.minimum((ticks + jump).clamp_min(2), (3 + 3 * strength).int())
         return ticks.long()
 
-    def _expose(self, z, ids, normals, reflectance, speed):
+    def _expose(self, z, ids, normals, reflectance, speed, observe=None):
         z = _valid(z)
         raw = z.shape[1:] == _RAW
         y, x = _pixels(raw, z.device)
@@ -272,6 +272,9 @@ class ActiveToF:
         image = torch.where(invalid, _FAR, noisy.clamp(_NEAR, _FAR))
         # Release the raw image planes before the tile medians allocate scratch.
         del invalid, noisy, noise, z
+        # Only an explicit diagnostic observer retains the noisy sensor plane.
+        exposed = image if observe is not None else None
+        hold = None
         if raw:
             if self.fused:
                 from .lab_tiles import reduce
@@ -283,16 +286,20 @@ class ActiveToF:
             hold = (steps > 0) & (freeze < .04 * p["strength"])
             image = torch.where(hold, self.previous[ids], image)
             self.previous.index_copy_(0, ids, image)
+        if observe is not None:
+            observe(exposed, image, hold)
         self.steps.index_copy_(0, ids, steps[:, 0, 0] + _TICKS)
         return image
 
     @torch.no_grad()
-    def capture(self, z, ids=None, *, normals=None, reflectance=None, speed=None):
+    def capture(self, z, ids=None, *, normals=None, reflectance=None, speed=None, observe=None):
         """Consume only due rows in ids order. ids must be distinct.
 
         z [B,H,W], normals [B,3,H,W] in camera right/down/forward coordinates,
         reflectance [B,H,W] in [0,1], speed [B] in m/s. Returns [B,42,72].
         Use long indices instead of masks to avoid a GPU nonzero synchronization.
+        An optional read-only observer receives the exposed image before reduction,
+        delivered depth and freeze mask (None for standard V25) once per chunk.
         """
         ids = self._ids(ids)
         if z.ndim != 3 or z.shape[1:] not in (_RAW, _POLICY) or len(z) != len(ids):
@@ -312,6 +319,6 @@ class ActiveToF:
             for start in range(0, len(ids), chunk):
                 s = slice(start, start + chunk)
                 args = [v[s] if v is not None else None for v in (normals, reflectance, speed)]
-                out.append(self._expose(z[s], ids[s], *args))
+                out.append(self._expose(z[s], ids[s], *args, observe=observe))
             return torch.cat(out)
-        return self._expose(z, ids, normals, reflectance, speed)
+        return self._expose(z, ids, normals, reflectance, speed, observe=observe)

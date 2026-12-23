@@ -53,7 +53,7 @@ def _world(seed, level, preset):
     return env, torch.from_numpy(grid.reshape(1, -1, 5))
 
 
-def _camera(seed, enhanced, layout, mount, pitch):
+def _camera(seed, enhanced, layout, mount, pitch, observe=None):
     from . import lab_rays
     tof = lab_tof.ActiveToF(1, seed, "cpu", enhanced)
     p = tof.reset([True], vision_dr.V25_RAMP_STEPS)
@@ -73,19 +73,20 @@ def _camera(seed, enhanced, layout, mount, pitch):
                                          "toys", depth_only=not enhanced, precision_walk=True)
         if not torch.isfinite(z).all():
             raise FloatingPointError("Invalid periodic terrain render")
-        image = tof.capture(z, normals=normal, reflectance=rho,
+        image = tof.capture(z, normals=normal, reflectance=rho, observe=observe,
                             speed=torch.tensor([math.hypot(*env.data.qvel[:2])]))
         return dict(depth_m=image[0].numpy(), depth_time_s=(env.steps-lag)*gait.DT)
     return read
 
 
 @torch.no_grad()
-def trial(controller, seed, level, preset, direction, distance, mount=None, pitch=None):
+def trial(controller, seed, level, preset, direction, distance, mount=None, pitch=None, *, observer=None):
     if not .2 <= distance <= 2.6 or not math.isfinite(direction):
         raise ValueError("Expected distance in [0.2, 2.6] m and finite azimuth degrees")
     env, layout = _world(seed, level, preset)
     d = env.data
-    camera = _camera(seed, controller.enhanced_tof, layout, *depth.camera_pose("tof_v25", mount, pitch))
+    camera = _camera(seed, controller.enhanced_tof, layout, *depth.camera_pose("tof_v25", mount, pitch),
+                     observe=observer.exposure if observer is not None else None)
     controller.reset()
     rng = np.random.default_rng([seed, 0x5701])
     delay = int(rng.integers(3)) if env.dr else 0
@@ -113,6 +114,9 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
             sensor = noisy[0]
         issued = controller.step(time_s=i*gait.DT, command=cmd, omega=sensor[:3], gravity=sensor[3:6],
                                  q=sensor[6:18]+gait.HOME, qd=sensor[18:30], **camera(env, r))
+        if observer is not None:
+            # All overlays and logs describe the state that produced this action.
+            observer.tick(env, goal, heading, cmd, issued, controller.depth_time_s)
         env._physics(issued)
         env.steps += 1
         if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():

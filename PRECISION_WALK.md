@@ -86,6 +86,41 @@ FMN 的视觉、本体与指令融合进记忆，里程计 GRU 和带位姿偏�
 | L8 | 48 | 0.85 |
 | L9 | 64 | 1.00 |
 
+## Play 回放航点和 ToF
+
+在仓库根目录运行。默认读取 `runs/t1_lab31_precision-walk-v2/latest.pt` 和存档的课程等级。也可把检查点路径放在 `play-precision` 后。使用原生 MuJoCo 与 Warp CPU，和 `eval-precision` 共用同一条推理与仿真路径，不连接机器人。
+
+```bash
+./t1.sh lab play-precision
+./t1.sh lab play-precision --seed 42 --directions 0 90 180 -90 --distance 1.5 \
+  --video play.mp4 --data play.npz
+./t1.sh lab play-precision runs/t1_lab31_precision-walk-v2/latest.pt --data controls.npz
+```
+
+- 每个方向都从同一种子重置，单独测试一个航点，保持初始机头朝向。0° 向前，90° 向左，180° 向后。可用 `--distance` 指定 0.2–2.6 m，`--level` 指定 4–9。默认启用 deploy 扰动，`--dr-preset off` 关闭动力学与定位扰动，仍保留 V25 视觉扰动。
+- 默认有桌面时用 ffplay 显示，无桌面时写入 `play.mp4`。指定输出后，加 `--live` 可同时打开窗口。图像叠加需要 Pillow，MP4 需要带 libx264 的 ffmpeg。无桌面默认使用 EGL，也可以指定已安装的 `MUJOCO_GL=osmesa`。只传 `--data` 无需创建图形上下文或安装视频工具。输出文件须为新文件。
+- 左侧绿圈是 16 cm 到达区，虚线指向目标，黄箭头是目标朝向。标记只画在第三人称视图。左上角为机身视角的目标方位和标称水平视场，前方朝上、左侧为正。底部距离是仿真真值，方位和五维航点来自控制器收到的局部指令，可受定位误差影响。
+- 右上为模拟 V25 的 288 × 190 光轴深度，右下为同一帧送入策略的 72 × 42 深度。暖色近，深蓝为 6 m 或无回波。`NEW` 为新帧，`HELD` 为两次采样间的沿用帧，`FROZEN` 为相机模拟冻结。Stamp 为送达帧的曝光时间戳，Age 按实际图像内容的来源时间计算。`--fps 10|25|50` 只改变视频帧率，控制与相机仍按 50 Hz 和 10 Hz 运行。
+
+### 离线核对数据
+
+NPZ 每个控制拍记录物理步进前的状态和发出的 12 维关节目标角。各方向的 `trial` 从 0 编号，`time_s` 每次重置从 0 开始，`frame_index` 在文件内连续编号。用相机索引读取深度，避免把两个频率直接按行对齐。
+
+```python
+import json
+import numpy as np
+
+with np.load("play.npz", allow_pickle=False) as data:
+    i = 0
+    j = int(data["frame_index"][i])
+    print(json.loads(data["metadata"].item())["trials"])
+    print(data["time_s"][i], data["waypoint"][i], data["target_rad"][i])
+    print(data["raw_m"][j].shape, data["depth_m"][j].shape)
+    print(data["depth_time_s"][j], data["source_time_s"][j], data["frozen"][j])
+```
+
+控制记录还包括世界系 `base_xy`、`base_yaw`、`goal_xy`、`goal_yaw`、累计碰撞事件 `toy_events` 和峰值力 `peak_n`。长度、角度和时间单位为米、弧度和秒。相机 `raw_m` 与 `depth_m` 分别为 [帧, 190, 288] 与 [帧, 42, 72]。启动时复制初始位姿模拟曝光延迟，首帧时间戳可为负数。冻结时两张图都保留上一帧内容，`source_time_s` 保留其原始时间。
+
 ## 真机迁移前检查
 
 默认 deploy 动力学包括双侧接触摩擦、滚动摩擦、连杆质量和惯量、质心、载荷、关节增益与阻尼、执行器强度、位置偏差、8–20 ms 指令延迟、0/20 ms 本体反馈延迟、初态和外力。航点定位另加 XY 各 ±15 mm、偏航 ±0.015 rad 的回合偏置和 0/20/40 ms 延迟。这些范围是训练假设，需对照实机标定。

@@ -22,13 +22,19 @@ if [[ "$command" == lab ]]; then
     fi
     case "$task" in
         doctor|install|probe) exec python3 -I "$root/tools/t1_lab31.py" "$task" "$@" ;;
-        eval-precision|preview-precision)
+        eval-precision|preview-precision|play-precision)
             # CPU-only analysis. No GPU probe, allocation or robot connection.
             python="${T1_LAB31_VENV:-$root/.venv-t1-lab31}/bin/python"
             if [[ ! -x "$python" ]]; then echo "Run ./t1.sh lab install first" >&2; exit 2; fi
             export CUDA_VISIBLE_DEVICES="" PYTHONPATH="$root"
             if [[ "$task" == preview-precision ]]; then
                 exec "$python" -I "$root/tools/t1_precision_preview.py" "$@"
+            fi
+            if [[ "$task" == play-precision ]]; then
+                if [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+                    export MUJOCO_GL="${MUJOCO_GL:-egl}"
+                fi
+                exec "$python" -m forget_me_not.t1.precision_play "$@"
             fi
             exec "$python" -m forget_me_not.t1.precision_eval "$@" ;;
         bench)
@@ -43,7 +49,7 @@ if [[ "$command" == lab ]]; then
         toys|bridge) course=(--challenge "$task" --waypoint) ;;
         stones) course=() ;;
         *)
-            echo "Usage: $0 lab {doctor|install [--experimental-580]|probe|bench|preview-precision|eval-precision|smoke [bridge|toys|toys-fmn|precision-walk|precision-walk-v2]|toys-fmn|precision-walk|precision-walk-v2|stairs-velocity|toys-velocity|bridge|toys|stones} [options]"
+            echo "Usage: $0 lab {doctor|install [--experimental-580]|probe|bench|preview-precision|eval-precision|play-precision|smoke [bridge|toys|toys-fmn|precision-walk|precision-walk-v2]|toys-fmn|precision-walk|precision-walk-v2|stairs-velocity|toys-velocity|bridge|toys|stones} [options]"
             case "$task" in help|-h|--help) exit 0 ;; *) exit 2 ;; esac ;;
     esac
     export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
