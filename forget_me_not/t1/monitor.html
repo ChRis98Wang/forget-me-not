@@ -528,7 +528,9 @@ function gpu(r){
  return label.length>20?label.slice(0,10)+'…'+label.slice(-4):label;
 }
 const precision=r=>r.setup?.precision_walk===true;
-const walkVersion=s=>/^omni_footprint_v[123]$/.test(s.toy_objective)?' '+s.toy_objective.slice(-2):'';
+const spatialWalk=s=>s.spatial_toys===true||s.toy_objective==='omni_footprint_v4';
+const walkVersion=s=>spatialWalk(s)?' v4 · ToF 3×9':/^omni_footprint_v[123]$/.test(s.toy_objective)?' '+s.toy_objective.slice(-2):'';
+const legNote='全向航点逐段结算。前足避障练习段和保持朝向倒走的记忆段分别统计无碰通过率。';
 const resultUnit=r=>precision(r)?'路段':'回合';
 const successTitle=r=>precision(r)?'无碰撞段通过率':r.terrain==='toys'?'零碰撞成功率':'成功率';
 const terrain=r=>precision(r)?'全向精准落足'+walkVersion(r.setup):labels[r.terrain]||r.terrain||r.name.split('/').pop();
@@ -781,6 +783,7 @@ function analyze(r,brief=false){
  if(a.ppo_zero_rows>0)text.push(`记录了 PPO 步数的 ${fmt(a.ppo_step_rows)} 轮中，${fmt(a.ppo_zero_rows)} 轮未执行 PPO 更新。`);
  else if(a.kl_stop===1&&a.ppo_step_rows)text.push(`KL 早停率为 100%，仍平均每轮更新 ${fmt(a.ppo_steps,2)} 次。`);
  if(precision(r)){
+  if(!brief&&spatialWalk(r.setup))text.push(legNote);
   if(ok(a.front_unsafe_per_100))text.push(`每百次前足落地有 ${fmt(a.front_unsafe_per_100,2)} 次净空不足或碰撞。`);
   if(ok(a.rear_hits_per_10m))text.push(`后轮每有效推进 10 m 新碰撞 ${fmt(a.rear_hits_per_10m,2)} 次。`);
  }
@@ -814,6 +817,7 @@ function ppoMetrics(a,one=false){
   [one?'KL 早停':'KL 早停率',one&&ok(a.kl_stop)?(a.kl_stop?'是':'否'):pct(a.kl_stop)],
   ['首批 KL',fmt(a.first_minibatch_kl,6)],['末批 KL',fmt(a.last_minibatch_kl,6)],
   [one?'Actor 学习率':'Actor 轮均学习率',ok(a.actor_lr)?a.actor_lr.toExponential(3):'—'],
+  [one?'占用与净空头学习率':'占用与净空头轮均学习率',ok(a.aux_head_lr)?a.aux_head_lr.toExponential(3):'—'],
   ['K/V 缓存回退次数',fmt(a.replay_fallbacks)]
  ];
 }
@@ -866,12 +870,17 @@ function replayMetrics(a){
  return [['PPO 微批 / 轮',fmt(a.ppo_microbatches,1)],['每微批环境数（末轮）',fmt(a.batch_envs_used)],['显存不足重试（窗口）',fmt(a.batch_retries)]];
 }
 function precisionGroups(a){
+ const fraction=(wins,n)=>ok(wins)&&ok(n)?fmt(wins)+' / '+fmt(n):'—';
  return [
  ['精准落足',[
-  ['前足不安全落地 / 百次',fmt(a.front_unsafe_per_100,2)],['后轮碰撞 / 推进 10 m',fmt(a.rear_hits_per_10m,2)],
+  ['前足不安全落地 / 百次',fmt(a.front_unsafe_per_100,2)],['后轮碰撞 / 10 m',fmt(a.rear_hits_per_10m,2)],
   ['连续无碰推进距离均值',unit(a.clean_distance_m,' m',2)],
   ['前足落地',fmt(a.front_landings)],['前足不安全落地',fmt(a.front_unsafe)],['后轮碰撞',fmt(a.rear_hits)],
   ['有效推进距离',unit(a.distance_m,' m',2)],['环境重置',fmt(a.walk_resets)]
+ ]],
+ ['专项路段',[
+  ['前足练习段无碰通过率',pct(a.practice_rate)],['练习段成功 / 结算',fraction(a.practice_wins,a.practice_segments)],
+  ['记忆倒走段无碰通过率',pct(a.return_segment_rate)],['倒走段成功 / 结算',fraction(a.return_wins,a.return_segments)]
  ]],
  ['首碰（含未结算段，部位可重叠）',[
   ['首碰总次数',fmt(a.toy_first_hits)],['前足首碰',fmt(a.first_front)],
@@ -892,6 +901,10 @@ function precisionGroups(a){
   ['初始方向在水平视场内 · 无碰通过率',pct(a.in_fov_rate)],['视场内结算段数',fmt(a.in_fov_segments)],
   ['初始方向在水平视场外 · 无碰通过率',pct(a.out_of_fov_rate)],['视场外结算段数',fmt(a.out_of_fov_segments)]
  ]],
+ ['ToF 前方 3×9 高度格（到帧时）',[
+  ['检测正格',pct(a.tof_relief_active_rate)],['几何查准率',pct(a.tof_relief_precision)],
+  ['几何召回率',pct(a.tof_relief_recall)]
+ ]],
  ['占用正格占比（新帧）',[
   ['前方标签正格',pct(a.toy_occ_front_positive_rate)],['前方预测正格',pct(a.toy_occ_front_pred_rate)],
   ['近身标签正格',pct(a.toy_occ_near_positive_rate)],['近身预测正格',pct(a.toy_occ_near_pred_rate)]
@@ -901,6 +914,7 @@ function precisionGroups(a){
 function toyRewards(s,t){
  return [['近距离扣分',fmt(t.toy_near_cost,5)],['预判扣分',fmt(t.toy_lookahead_cost,5)],
   ['接触扣分',fmt(t.toy_contact_cost,5)],['无碰推进加分',fmt(t.toy_clean_progress,5)],
+  ['足轮净空改善加分',fmt(t.toy_adjustment,5)],['近障超速扣分',fmt(t.toy_rush_cost,5)],['碎步扣分',fmt(t.toy_shuffle_cost,5)],
   [s.toy_objective==='footprint_v3'?'本段无碰航点加分':'无碰撞航点加分',fmt(t.toy_clean_gate,5)]];
 }
 function details(r){
@@ -1216,6 +1230,7 @@ function reportHeader(r,width){
 }
 function reportBody(r,width){
  const a=r.windows[width],l=r.latest,s=r.setup||{},lines=reportHeader(r,width);
+ if(precision(r)&&spatialWalk(s))lines.push(legNote);
  const values=(label,pairs)=>{
   const content=pairs.filter(([,v])=>v!==null&&v!==undefined&&v!=='—'&&v!=='').map(([k,v])=>`${k} ${v}`);
   if(content.length)lines.push(label+'　'+content.join('　'));

@@ -8,7 +8,7 @@ HORIZON = .12
 ADJUST_TICKS = 10.  # 200 ms at 50 Hz
 
 
-def preview(s, soles, foot_z, v, rx, ry, stance, contacts, touch):
+def preview(s, soles, foot_z, v, rx, ry, stance, contacts, touch, *, reference=None):
     """Actual footprint and a two-interval, 120 ms sweep of each sole.
 
     Follow the observed motion of each foot/wheel rather than translating all
@@ -32,9 +32,15 @@ def preview(s, soles, foot_z, v, rx, ry, stance, contacts, touch):
     z = foot_z.masked_fill(stance | contacts | touch, -1.)
     drop = torch.where(moving[..., 0], velocity[..., 2].clamp_max(0.), 0.) * (.5 * HORIZON)
     floor = torch.cat((z, z + drop, z + 2. * drop), 1)
-    now, early, late = clearance(points, s["layout"], torch.cat((rx, sx, sx), 1),
-                                 torch.cat((ry, sy, sy), 1), swing_z=floor).chunk(3, 1)
-    return now, torch.minimum(early, late)
+    radii_x, radii_y = (rx, sx, sx), (ry, sy, sy)
+    if reference is not None:
+        # Reuse the same broadphase and one reduction. Nominal clearance
+        # always uses the planar footprint, never swing height relief.
+        points = torch.cat((points, reference), 1)
+        radii_x, radii_y = (*radii_x, rx), (*radii_y, ry)
+    now, early, late, *baseline = clearance(points, s["layout"], torch.cat(radii_x, 1),
+                                            torch.cat(radii_y, 1), swing_z=floor).split(4, 1)
+    return (now, torch.minimum(early, late), *baseline)
 
 
 def shape(s, *, target, ratio, novel, tracking, foot_reward, sep, ahead, collision, first,

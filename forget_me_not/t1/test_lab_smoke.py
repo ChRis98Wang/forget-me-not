@@ -43,7 +43,7 @@ class LabSmoke(unittest.TestCase):
         with patch.object(runner, "resolve_device", return_value="cuda:0"):
             start, end, cfg, course = runner.configure(a, {}, True)
         self.assertEqual((start, course.level, a.lab_tof, cfg["vision_dr"], cfg["dr_preset"]),
-                         (0, 4 if a.fmn_toys else 0, "v25" if a.fmn_toys and not a.precision_walk else "enhanced", "v25", "deploy"))
+                         (0, 4 if a.fmn_toys and not a.precision_walk_v3 else 0, "v25" if a.fmn_toys and not a.precision_walk else "enhanced", "v25", "deploy"))
         calls = (self.root / "host").read_text().splitlines()
         self.assertEqual(calls[2], "probe")
         if args[0] == "smoke":
@@ -124,6 +124,14 @@ class LabSmoke(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "V1 comparison"):
             self.launch("precision-walk-v2", "--no-walk-reward-v2")
 
+    def test_v4_smoke_and_training_share_objective(self):
+        args, cfg = self.launch("precision-walk-v4", "--fresh")
+        tiny, short = self.launch("smoke", "precision-walk-v4")
+        self.assertEqual(cfg, short)
+        self.assertTrue(args.spatial_toys and cfg["walk_reward_v4"] and tiny.spatial_toys)
+        self.assertEqual(args.out, Path("runs/t1_lab31_precision-walk-v4"))
+        self.assertEqual((tiny.cuda_budget_gib, args.cuda_budget_gib), (20, 20))
+
     def test_original_probe_and_graph_override(self):
         a, cfg = self.launch("smoke", "--no-lab-graph")
         self.assertFalse(a.lab_graph)
@@ -134,13 +142,18 @@ class LabSmoke(unittest.TestCase):
         self.assertEqual(a.out, Path("runs/custom"))
 
     def test_check_uses_training_config_and_both_metric_rows(self):
-        for task in ("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2"):
+        for task in ("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2",
+                     "precision-walk-v3", "precision-walk-v4"):
             a, cfg = self.launch("smoke", task)
             manifest = dict(vars(a), env=cfg, tof_sampling=depth.sampling_info(cfg["camera"]))
             if a.fmn_toys:
                 manifest.update(critic_memory_tag="true_step", toy_objective="footprint_v3")
             if a.precision_walk:
                 manifest.update(toy_objective="omni_footprint_v2")
+            if a.precision_walk_v3:
+                manifest.update(toy_objective="omni_footprint_v3", waypoint_dr=dict(rate_hz=10))
+            if a.spatial_toys:
+                manifest.update(toy_objective="omni_footprint_v4", spatial_grid=[3, 9], aux_head_lr=.001)
             (a.out / "config_0.json").write_text(json.dumps(manifest, default=str))
             rows = [dict(iteration=i, total_samples=i*64, loss=1., camera_frames=12,
                          numeric_reset=0, ppo_steps=1, waypoint_hits=0) for i in (1, 2)]
@@ -153,6 +166,13 @@ class LabSmoke(unittest.TestCase):
                         row.update(segments=0, goal_outside_fov_rate=.5, clearance_loss=.12,
                                    device_sample_max_mib=6144, effective_budget_mib=20480,
                                    device_peak_estimate_mib=7168)
+                    if a.precision_walk_v3:
+                        row.update(toy_count=2, uwb_age_ms=120., uwb_error_mm=30.,
+                                   toy_clean_progress=.2, toy_occ_contrast=.7)
+                    if a.spatial_toys:
+                        row.update(tof_relief_active_rate=.1, aux_head_lr=.001, toy_adjustment=.03,
+                                   toy_rush_cost=.01, toy_shuffle_cost=.02, practice_segments=0,
+                                   return_segments=0)
 
             def check():
                 (a.out / "metrics.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
@@ -164,6 +184,10 @@ class LabSmoke(unittest.TestCase):
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"PASS T1 Lab | {task} | waypoint", result.stdout)
+            if a.spatial_toys:
+                rows[1].pop("toy_adjustment")
+                self.assertNotEqual(check().returncode, 0)
+                rows[1]["toy_adjustment"] = .03
             if task == "precision-walk-v2":
                 for value in (0, 24):
                     bad = dict(manifest, cuda_budget_gib=value)

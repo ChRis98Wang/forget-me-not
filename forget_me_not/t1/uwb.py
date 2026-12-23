@@ -61,10 +61,10 @@ class SimUWB:
         return noise.clamp_(-3., 3.).mul_(_SIGMA), lag
 
     def reset(self, ids, xy):
-        """Replace only the specified rows. Pass [len(ids),2] initial positions in metres."""
+        """Reset selected rows and return the first available XY fixes in metres."""
         import torch
         if not self.randomized or not len(ids):
-            return
+            return xy
         n = len(ids)
         draw = torch.rand((n, 3), device=self._xy.device, generator=self._reset_rng) * 2. - 1.
         bias = _BIAS * draw[:, :2]
@@ -72,12 +72,14 @@ class SimUWB:
         self._heading_bias[ids] = _HEADING_BIAS * draw[:, 2]
         anchor = xy.detach().float() + bias
         prior = torch.randn((n, 2), device=self._xy.device, generator=self._reset_rng)
-        self._xy = self._xy.index_copy(0, ids, anchor + _SIGMA * prior.clamp_(-3., 3.))
+        fix = anchor + _SIGMA * prior.clamp_(-3., 3.)
+        self._xy = self._xy.index_copy(0, ids, fix)
         noise, lag = self._packet(n, self._reset_rng)
         self._pending[ids] = anchor + noise
         self._lag[ids] = lag
         self._elapsed[ids] = 0
         self._age[ids] = _PERIOD
+        return fix
 
     def observe(self, xy, yaw, reset=False):
         """Return measured XY and current heading for all lanes.

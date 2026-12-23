@@ -28,7 +28,7 @@ BUDGET_COUNTS = ("budget_exceeded", "budget_risk", "budget_downshift")
 REPLAY_METRICS = (*BUDGET_MAXIMA, *BUDGET_COUNTS, "effective_budget_mib",
                   "ppo_microbatches", "batch_envs_used", "batch_retries", "replay_fallbacks",
                   "ppo_steps", "ppo_planned_steps", "kl_stop", "first_minibatch_kl", "last_minibatch_kl",
-                  "actor_lr", "ppo_updates_per_s", "cuda_budget_mib", "peak_cuda_mib", "device_used_mib",
+                  "actor_lr", "aux_head_lr", "ppo_updates_per_s", "cuda_budget_mib", "peak_cuda_mib", "device_used_mib",
                   "rollout_kv_mib", "rollout_samples", "iteration_s", "wall_iteration_s")
 STAGES = tuple(f"stage_{key}_s" for key in ("policy", "env", "physics", "task", "observe", "reset", "other"))
 FAST_SPEEDS = ("fast_target_abs_vx", "fast_measured_abs_vx")
@@ -36,7 +36,7 @@ COURSE = ("level", "promotion_threshold", "promotion_streak", "last_window_rate"
           "last_window_level", "window_episodes", "window_wins", "stair_height_cm",
           "toy_count", "window_size")
 LATEST = ("total_samples", "peak_cuda_mib", "device_used_mib", "vision_ramp")
-WALK_OBJECTIVES = ("omni_footprint_v1", "omni_footprint_v2", "omni_footprint_v3")
+WALK_OBJECTIVES = ("omni_footprint_v1", "omni_footprint_v2", "omni_footprint_v3", "omni_footprint_v4")
 SETUP_CHOICES = {"engine": ("mujoco", "mjx-warp", "isaaclab"), "lab_tof": ("v25", "enhanced"),
                  "profile": ("paper", "small"), "toy_objective": ("footprint_v1", "footprint_v2", "footprint_v3",
                                                                       *WALK_OBJECTIVES),
@@ -128,9 +128,10 @@ def _precision_metrics(rows):
         hits = [r[key] for r in rows if r.get(key) is not None]
         if hits:
             result[key] = int(sum(hits))
-    # UWB and clean progress are control-step means. Preserve sample weighting
+    # UWB and the reward terms are control-step means. Preserve sample weighting
     # if the batch size changes on resume, with a fallback for older logs.
-    for key in ("uwb_age_ms", "uwb_error_mm", "toy_clean_progress"):
+    for key in ("uwb_age_ms", "uwb_error_mm", "toy_clean_progress",
+                "toy_adjustment", "toy_rush_cost", "toy_shuffle_cost"):
         measured = [r for r in rows if r.get(key) is not None]
         if measured:
             result[key] = (_weighted_mean(measured, key, "rollout_samples")
@@ -163,19 +164,24 @@ def _precision_metrics(rows):
             result[metric] = ratio(scale * result[hits], result[exposure])
     for key in ("clean_distance_m", "clearance_loss", "clearance_mae_mm",
                 "mean_target_speed_mps", "mean_measured_speed_mps", "goal_outside_fov_rate",
+                "tof_relief_active_rate", "tof_relief_precision", "tof_relief_recall",
                 "toy_occ_front_positive_rate", "toy_occ_front_pred_rate",
                 "toy_occ_near_positive_rate", "toy_occ_near_pred_rate",
                 "clearance_risk_precision", "clearance_risk_recall"):
         value = _mean(rows, key)
         if value is not None:
             result[key] = value
-    for sector in ("in_fov", "out_of_fov"):
+    # Only sum paired counters from the same updates. Legacy return_rate
+    # measures reaching a reversal, not completing a memory leg without contact.
+    for sector in ("in_fov", "out_of_fov", "practice", "return"):
         wins, ended = sector + "_wins", sector + "_segments"
-        paired = [r for r in rows if r.get(wins) is not None and r.get(ended) is not None]
+        paired = [r for r in rows if number(r.get(wins)) and number(r.get(ended))
+                  and 0 <= r[wins] <= r[ended]]
         if paired:
             result[wins] = int(sum(r[wins] for r in paired))
             result[ended] = int(sum(r[ended] for r in paired))
-            result[sector + "_rate"] = ratio(result[wins], result[ended])
+            key = "return_segment_rate" if sector == "return" else sector + "_rate"
+            result[key] = ratio(result[wins], result[ended])
     resets = [r["walk_resets"] for r in rows if r.get("walk_resets") is not None]
     if resets:
         result["walk_resets"] = int(sum(resets))
@@ -223,7 +229,7 @@ def _ppo_health(rows, config, first_step):
         rate = _mean(rows, "ppo_updates_per_s")
         if rate is not None:
             stats["ppo_updates_per_s"] = rate
-    for key in ("ppo_microbatches", "first_minibatch_kl", "actor_lr", "iteration_s", "wall_iteration_s",
+    for key in ("ppo_microbatches", "first_minibatch_kl", "actor_lr", "aux_head_lr", "iteration_s", "wall_iteration_s",
                 "fast_cmd_fraction", *STAGES):
         value = _mean(rows, key)
         if value is not None:
@@ -346,13 +352,13 @@ def _setup(config):
     result = {}
     for key in (*SETUP_CHOICES, "steps", "epochs", "minibatches", "seed", "target_kl",
                 "speed", "lr", "adaptive_speed", "fmn_toys", "toy_corridor", "level_floor",
-                "tf32", "waypoint_forward_cap", "route_guard", "precision_walk"):
+                "tf32", "waypoint_forward_cap", "route_guard", "precision_walk", "spatial_toys"):
         value = config.get(key)
         if value is None or key in ("waypoint_forward_cap", "route_guard"):
             value = env.get(key)
         if key in SETUP_CHOICES:
             valid = value in SETUP_CHOICES[key]
-        elif key in ("adaptive_speed", "fmn_toys", "toy_corridor", "tf32", "route_guard", "precision_walk"):
+        elif key in ("adaptive_speed", "fmn_toys", "toy_corridor", "tf32", "route_guard", "precision_walk", "spatial_toys"):
             valid = isinstance(value, bool)
         else:
             valid = type(value) in (int, float) and isfinite(value)
@@ -396,7 +402,7 @@ def summarize(rows, config, fallback_target=None):
     setup = _setup(config)
     # Some old or copied logs only carry the objective, course or walk counters.
     # Generic toy waypoints and the unrelated footprint_v3 remain round trips.
-    if (setup.get("precision_walk") or setup.get("toy_objective") in WALK_OBJECTIVES
+    if (setup.get("precision_walk") or setup.get("spatial_toys") or setup.get("toy_objective") in WALK_OBJECTIVES
             or course.get("precision_walk") is True
             or any("walk_resets" in rows[k] for k in steps[-10:])):
         setup["precision_walk"] = True

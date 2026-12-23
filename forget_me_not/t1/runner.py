@@ -19,7 +19,7 @@ from .doctor import resolve_device
 from .env import T1Env
 from .monitor_device import launch_metadata
 from .policy import T1Policy
-from .train import Stream, adapt_actor_lr, collect, make_optimizer, update
+from .train import SPATIAL_HEAD_LR, Stream, adapt_actor_lr, collect, make_optimizer, update
 from .budget import BudgetTuner, CudaBudget
 from .timing import PhaseTimer
 
@@ -59,6 +59,8 @@ def parser(server):
                    help="Precision walk with V2 rewards and a whole-device CUDA budget of at most 20 GiB")
     p.add_argument("--precision-walk-v3", action="store_true",
                    help="UWB waypoint training with V3 safe progress, preparation L0..3 and full L4..9")
+    p.add_argument("--precision-walk-v4", dest="spatial_toys", action="store_true",
+                   help="V4 safe landing reward, targeted practice, reverse goals, UWB and 3x9 ToF relief")
     p.add_argument("--fmn-toys", action="store_true",
                    help="Toy waypoint training with a single FMN actor, supervised readout and independent memory critic")
     p.add_argument("--toy-corridor", action=argparse.BooleanOptionalAction, default=None,
@@ -145,6 +147,18 @@ def parser(server):
 
 def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
+    spatial_source = ckpt.get("training", {}).get("spatial_toys", False)
+    if args.spatial_toys and (args.precision_walk_v3 or args.precision_walk_v2):
+        raise ValueError("Choose a single precision walk version")
+    if args.resume:
+        if ((args.spatial_toys and not spatial_source)
+                or (spatial_source and (args.precision_walk_v3 or args.precision_walk_v2))):
+            raise ValueError("Changing the spatial input requires --init-from in a new directory")
+        args.spatial_toys = spatial_source
+    elif spatial_source and not args.spatial_toys:
+        raise ValueError("Use --precision-walk-v4 to transfer a spatial checkpoint")
+    if args.spatial_toys:
+        args.precision_walk_v3 = True
     if args.precision_walk_v3 and (args.precision_walk_v2 or args.walk_reward_v2 is not None):
         raise ValueError("Choose one precision walk reward version")
     if args.precision_walk_v3:
@@ -164,14 +178,16 @@ def configure(args, ckpt, server):
             raise ValueError("Use --init-from in a new directory to switch to precision walk")
         args.precision_walk = saved_walk
     if args.precision_walk:
-        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE, V3_OBJECTIVE
+        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE, V3_OBJECTIVE, V4_OBJECTIVE
         if args.resume:
             objective = ckpt["training"].get("toy_objective")
-            if objective not in (LEGACY_OBJECTIVE, OBJECTIVE, V3_OBJECTIVE):
+            if objective not in (LEGACY_OBJECTIVE, OBJECTIVE, V3_OBJECTIVE, V4_OBJECTIVE):
                 raise ValueError("Unknown precision walk objective. Use --init-from in a new directory")
             v2 = objective == OBJECTIVE
-            v3 = objective == V3_OBJECTIVE
-            if (args.precision_walk_v3 and not v3 or v3 and args.walk_reward_v2 is not None or
+            v3 = objective in (V3_OBJECTIVE, V4_OBJECTIVE)
+            if ((objective == V4_OBJECTIVE) != args.spatial_toys or
+                    ckpt.get("env", {}).get("walk_reward_v4", False) != args.spatial_toys or
+                    args.precision_walk_v3 and not v3 or v3 and args.walk_reward_v2 is not None or
                     ckpt.get("env", {}).get("walk_reward_v3", False) != v3 or
                     ckpt.get("env", {}).get("walk_reward_v2", v2) != v2 or
                     args.walk_reward_v2 not in (None, v2)):
@@ -353,7 +369,7 @@ def configure(args, ckpt, server):
     if args.cuda_budget_gib is None:
         args.cuda_budget_gib = stored.get("cuda_budget_gib", 20. if new_lab_fmn else 0.) if cuda else 0.
     if args.precision_walk_v3 and cuda and not 1. < args.cuda_budget_gib <= 20.:
-        raise ValueError("Precision walk V3 requires 1 < --cuda-budget-gib <= 20")
+        raise ValueError("Precision walk V3/V4 requires 1 < --cuda-budget-gib <= 20")
     if args.cuda_budget_gib and (not args.device.startswith("cuda") or not 1. < args.cuda_budget_gib < float("inf")):
         raise ValueError("--cuda-budget-gib requires CUDA and a finite budget above 1 GiB")
     if args.rollout_kv is None:
@@ -533,6 +549,7 @@ def configure(args, ckpt, server):
     env.pop("precision_walk", None)
     env.pop("walk_reward_v2", None)
     env.pop("walk_reward_v3", None)
+    env.pop("walk_reward_v4", None)
     if args.precision_walk:
         if (not course or not course.precision_walk or not args.adaptive_speed
                 or course.walk_reward_v3 != args.precision_walk_v3):
@@ -542,7 +559,7 @@ def configure(args, ckpt, server):
         if args.precision_walk_v3:
             from .precision_terrain import V3_LEVELS
             if env["speed"] > V3_LEVELS[course.min_level][1]:
-                raise ValueError("Nominal speed exceeds the lowest selected V3 level cap")
+                raise ValueError("Nominal speed exceeds the lowest selected preparation level cap")
         env["wait_s"] = 0.
     T1Env(**env)  # Validate before spawning workers.
     if args.precision_walk:
@@ -550,6 +567,8 @@ def configure(args, ckpt, server):
         env["walk_reward_v2"] = args.walk_reward_v2
         if args.precision_walk_v3:
             env["walk_reward_v3"] = True
+        if args.spatial_toys:
+            env["walk_reward_v4"] = True
     return start, end, env, course
 
 
@@ -660,9 +679,9 @@ def run(args, server=False):
     start, end, env, course = configure(args, ckpt, server)
     toy_objective = TOY_CORRIDOR_OBJECTIVE if args.toy_corridor else TOY_OBJECTIVE
     if args.precision_walk:
-        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE, PERIOD, LEVELS, V3_LEVELS, V3_OBJECTIVE
-        toy_objective = V3_OBJECTIVE if args.precision_walk_v3 else (
-            OBJECTIVE if args.walk_reward_v2 else LEGACY_OBJECTIVE)
+        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE, PERIOD, LEVELS, V3_LEVELS, V3_OBJECTIVE, V4_OBJECTIVE
+        toy_objective = (V4_OBJECTIVE if args.spatial_toys else V3_OBJECTIVE if args.precision_walk_v3
+                         else OBJECTIVE if args.walk_reward_v2 else LEGACY_OBJECTIVE)
     if (args.resume and env["terrain"] == "toys"
             and ckpt.get("training", {}).get("toy_objective") != toy_objective):
         raise ValueError(f"Toy reward and map targets changed. Use --init-from {source} with a new --out directory")
@@ -683,6 +702,9 @@ def run(args, server=False):
         model.load_transfer(ckpt["model"], ckpt["env"].get("command_mode", "velocity"))
     if args.fmn_toys:
         model.enable_fmn_toys(precision_walk=args.precision_walk, walk_reward_v3=args.precision_walk_v3)
+    spatial_source = ckpt.get("training", {}).get("spatial_toys", False)
+    if args.spatial_toys and spatial_source:
+        model.enable_spatial_toys(env.get("mount"))
     if args.init_from and source_fmn:
         if not args.fmn_toys:
             raise ValueError("Use toys-fmn to transfer an FMN toys checkpoint")
@@ -690,7 +712,16 @@ def run(args, server=False):
         if args.precision_walk and not ckpt["training"].get("precision_walk"):
             # Only this new training-only decoder is absent in FMN V3.
             weights = {**weights, **{"toy_clearance."+k: v for k, v in model.toy_clearance.state_dict().items()}}
+        if args.spatial_toys and not spatial_source:
+            # Keep the locomotion policy and odometer. The old critic fits a
+            # different return distribution, and its auxiliary classifiers
+            # may already have converged to the class priors.
+            reset = ("critic.", "toy_occ.", "toy_clearance.")
+            weights = {k: v for k, v in weights.items() if not k.startswith(reset)}
+            weights.update({k: v for k, v in model.state_dict().items() if k.startswith(reset)})
         model.load_state_dict(weights, strict=True)
+    if args.spatial_toys and not spatial_source:
+        model.enable_spatial_toys(env.get("mount"), preserve=bool(args.init_from))
     model = model.to(args.device)
     # Use CUDA fused Adam on new budgeted runs. Loading a checkpoint restores
     # its optimizer and its step-tensor placement, including on legacy resumes.
@@ -698,8 +729,10 @@ def run(args, server=False):
     if args.resume:
         model.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
-        for group in optimizer.param_groups:
+        for group in optimizer.param_groups[:3]:
             group["lr"] = args.lr
+        if args.spatial_toys:
+            optimizer.param_groups[-1]["lr"] = SPATIAL_HEAD_LR
     if args.fmn_toys:
         optimizer.param_groups[0]["lr"] = args.actor_lr
     samples = ckpt.get("total_samples", 0) if args.resume else 0
@@ -731,6 +764,12 @@ def run(args, server=False):
             from .precision_terrain import PREPARATION
             training.update(walk_reward_v3=True, walk_schedule=V3_LEVELS, walk_preparation=PREPARATION,
                             uwb_profile=uwb.profile(), toy_occ_contrast_weight=.1)
+            if args.spatial_toys:
+                from .precision_memory_legs import RETURN_PROBABILITY
+                from .precision_reward_v4 import RECOVERY_M
+                training.update(walk_reward_v4=True, spatial_toys=True, spatial_grid=[3, 9], relief_scale_m=.04,
+                                spatial_version=1, aux_head_lr=SPATIAL_HEAD_LR, recovery_m=RECOVERY_M,
+                                return_probability=RETURN_PROBABILITY)
             waypoint_dr = uwb.profile()
         else:
             waypoint_dr = dict(xy_bias_m=.015, yaw_bias_rad=.015, pose_delay_ms=[0, 20, 40])
@@ -752,7 +791,8 @@ def run(args, server=False):
         mode = f"resume={args.resume}" if args.resume else (
             f"init={args.init_from}" if args.init_from else "fresh")
         limit = f"{budget.effective_bytes / 2**30:.2f} GiB" if budget is not None else "off"
-        print(f"T1 precision-walk | {toy_objective} | {mode} | out={args.out} | "
+        features = "V4 ToF 3x9 | " if args.spatial_toys else ""
+        print(f"T1 precision-walk | {features}{toy_objective} | {mode} | out={args.out} | "
               f"{args.num_envs} x {args.steps} | PPO {args.epochs} x {args.minibatches} | "
               f"CUDA budget={limit}", file=sys.stderr, flush=True)
         if args.resume and toy_objective == LEGACY_OBJECTIVE:
@@ -915,10 +955,11 @@ def main(argv=None):
         p.description = (f"Direct velocity training on {direct}. Defaults to paper, 1024 environments, "
                          "deploy and V25, 50000 updates.")
     args = p.parse_args(argv)
-    if args.precision_walk or args.precision_walk_v2 or args.precision_walk_v3:
+    if args.precision_walk or args.precision_walk_v2 or args.precision_walk_v3 or args.spatial_toys:
         args.fmn_toys = True
         if args.out == p.get_default("out"):
-            suffix = "-v3" if args.precision_walk_v3 else "-v2" if args.precision_walk_v2 else ""
+            suffix = ("-v4" if args.spatial_toys else "-v3" if args.precision_walk_v3
+                      else "-v2" if args.precision_walk_v2 else "")
             args.out = Path("runs/t1_lab31_precision-walk" + suffix)
     if args.fmn_toys:
         if shortcut:

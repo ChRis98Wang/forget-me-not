@@ -4,6 +4,55 @@
 
 ![L4 玩具场和组合几何](docs/t1_precision.svg)
 
+## V4 · 遇到玩具时调整落脚，回程保留记忆
+
+V4 单独使用 `omni_footprint_v4`，输出到 `runs/t1_lab31_precision-walk-v4`。首次建议从 L0 随机初始化。先确认选中的 GPU 空闲。以下沿用 256 环境便于比较，每轮 16,384 个样本。省略 `--num-envs` 时新任务默认为 512。训练、回放和导出均保留五维局部航点接口。
+
+```bash
+./t1.sh lab smoke precision-walk-v4
+./t1.sh lab precision-walk-v4 --fresh --num-envs 256 --iterations 40 --timing-every 5
+# 检查有效更新、显存和数值重置后，在同一目录继续到第 50000 轮。
+./t1.sh lab precision-walk-v4 --until 50000
+```
+
+- 预检应显示 `V4 ToF 3x9`、`omni_footprint_v4`、L0 和 2 个折算玩具。CUDA 默认整卡软预算 20 GiB。预算约束与测量局限见下文。正式规模用每秒样本数、实际 PPO 更新数、首微批 KL、OOM 重试和峰值估算一起验收。短测不能证明整卡峰值。
+- 迁移旧版 FMN 时，在独立目录用 `--init-from PATH/latest.pt --out runs/v4_transfer` 替代 `--fresh`。保留运动策略和里程计，新增输入列置零，重建 Critic、占用和足轮净空辅助头，重新开始课程与优化器。旧存档不能直接跨版本续训。V4 续训恢复四组 Adam 状态。
+- 训练统计单位是一个航点段。距离阈值 16 cm，超过 0.5 N 的接触或接触事件都会使本段失败。至少 2,048 段一窗，连续两窗严格无碰成功率均达到 65% 才晋级。整条路径的双程成绩另用 `--round-trip` 评测。
+
+### 感知与训练路径
+
+V25 原始 288×190 轴向深度在 10 Hz 压缩为 72×42。用同一帧拟合局部地面逆深度平面，将相对地面的凸起聚合到机身前方 0.40–1.30 m、左右各 0.54 m 的 3×9 网格。每格为 30×12 cm，最高值截断在 8 cm。无效、不可见、地面拟合不可靠时输出零。零值不能当作地面一定可踩。局部平地假设只适用于此玩具任务。
+
+- 每帧 27 个高度除以 4 cm，与 64 维 CNN 特征拼接，进入 FMN 记忆和当前动作分支。50 Hz 控制在两次曝光之间沿用上一帧。PPO 只缓存确定性的网格，CNN 与记忆仍参与反向传播。256 环境、64 步、每环境 13 帧时网格约占 0.34 MiB，提前重置可能多采帧。
+- 占用与足轮净空两个辅助头共用独立 Adam 参数组，学习率为 0.001，单独裁剪。共享网络仍受 PPO 自适应学习率和 KL 拒绝控制。所有更新组一起接受或拒绝。
+- Actor 依赖实测 ToF、本体和局部航点。接触、场景几何、真实位姿和辅助标签仅供仿真监督或计分。继承 V3 的 10 Hz UWB、每包 40–100 ms 延迟、偏置与测量噪声，机载接口使用传感器原始时间戳。部署还需按实际标定验证时延、外参和停车保护。
+
+### 场景和计分
+
+| 变化 | 何时有效 | 验证指标 |
+|---|---|---|
+| 前足改落点练习 | L0–L3 只在物理重置时，把一个完整低玩具移动到约 0.65–0.85 m 的前足轨迹旁。一次批量重置至多一半，找不到合适位置则保留随机场。L4–L9 原场景不变 | `practice_wins / practice_segments` |
+| 记忆回走 | L2、L3 的合格可见去程分别以 25%、40% 概率保持航向倒走。目的地取起始 UWB 定位或上一任务航点。不中断记忆、不连续折返 | `return_wins / return_segments` |
+| 安全调整 | 在相同机身位姿下比较标称步态与实际足轮净空。只有标称落点受威胁且实际落脚安全才追加奖励。前足落地每只最多 +0.75，后轮需支撑、扫掠安全且有新进度，每轮每拍最多 +0.15 | `toy_adjustment`、每百次不安全落足、每十米后轮碰撞 |
+| 接触和恢复 | 本段首碰额外 −2.5。污染段失去普通 +1.5 和无碰 +6。连续推进到新的最小距离累计 6 cm 后恢复局部无碰推进奖励。再次接触重新计距离 | `toy_contact_cost`、`toy_clean_progress`、首次接触部位 |
+| 抢速与碎步 | 近障时平面速度超过目标 0.03 m/s 的部分按平方扣分，最多 −0.55。目标速度高于 0.12 m/s 时，前足两次落地之间新进度不足 1.25 cm，每只扣 0.35 | `toy_rush_cost`、`toy_shuffle_cost` |
+
+### 复现与验收
+
+```bash
+RUN=runs/t1_lab31_precision-walk-v4
+./t1.sh lab probe-precision --profile small --steps 1200 --frames 256
+./t1.sh lab audit-precision "$RUN/latest.pt" --level 4 --seeds 4
+./t1.sh lab eval-precision "$RUN/latest.pt" --level 4 --round-trip --seeds 16 --directions 0 45 -45 --distance 1.5
+./t1.sh lab play-precision "$RUN/latest.pt" --level 4 --round-trip --video v4.mp4 --data v4.npz
+./t1.sh lab export-precision "$RUN/latest.pt" --out actor-v4.pt
+```
+
+1. `probe-precision` 固定随机 CNN、零本体与航点、空历史，比较旧学习率、仅调解码头、再加网格。每次用 256 张 L4 图训练，另用 256 张独立图计算 AP 和 0.5 阈值召回。这里只测单帧可学习性。动态延迟、遮挡记忆与闭环行走要另外评测。
+2. `audit-precision` 先读存档奖励版本、UWB 与空间输入配置。在同一条原策略轨迹上给影子策略全远距图，比较关节目标差异。影子不驱动机器人。选择训练存档可以同时输出前方占用 AP，纯 Actor 导出已剥离该头。
+3. `eval-precision --round-trip` 在同一场地上去程到点再保持航向返回，原地换目标，延续接触计数、UWB、相机和记忆。返程航点来自起始定位，最终误差按真实起点评分。分母包含去程失败，任意一程碰撞整趟失败。对照组固定等级、速度上限、种子、方向与距离。加 `--depth-mode far` 可测去掉视觉后闭环成功率的变化。离线环境使用原生 MuJoCo，与训练后端有差异。
+4. Play 可加 `--live`。NPZ 中 `returning` 标记控制拍所属方向，`frame_index` 对应 10 Hz 的 `raw_m`、`depth_m` 和 V4 的 `front_relief_m`。画面显示的网格取自 Actor 当拍缓存。监控器的 `tof_relief_*` 是几何前端指标，和学习得到的占用头指标分开看。
+
 ## V3 · 按实测定位包生成航点
 
 V3 对应 `omni_footprint_v3`，默认写入 `runs/t1_lab31_precision-walk-v3`。V2 的训练和归档入口保持独立。以下命令在仓库根目录执行，先分配一张空闲卡并完成 Lab 安装。已有训练无需停止。

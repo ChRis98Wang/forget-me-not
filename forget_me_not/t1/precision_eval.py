@@ -1,4 +1,4 @@
-"""Offline paired-sector test for a precision-walk checkpoint, one goal per reset.
+"""Offline paired-sector test for a precision-walk checkpoint, optionally out and back per reset.
 
 Native MuJoCo CPU dynamics, Warp CPU periodic terrain rays, full-ramp V25.
 The local command generator simulates external localization with training-style
@@ -90,9 +90,10 @@ def _camera(seed, enhanced, layout, mount, pitch, observe=None):
 
 @torch.no_grad()
 def trial(controller, seed, level, preset, direction, distance, mount=None, pitch=None, *,
-          observer=None, localization="legacy", depth_mode="normal"):
-    if not .2 <= distance <= 2.6 or not math.isfinite(direction):
-        raise ValueError("Expected distance in [0.2, 2.6] m and finite azimuth degrees")
+          observer=None, localization="legacy", depth_mode="normal", round_trip=False):
+    minimum = .5 if round_trip else .2
+    if not minimum <= distance <= 2.6 or not math.isfinite(direction):
+        raise ValueError(f"Expected distance in [{minimum}, 2.6] m and finite azimuth degrees")
     env, layout = _world(seed, level, preset)
     d = env.data
     camera = _camera(seed, controller.enhanced_tof, layout, *depth.camera_pose("tof_v25", mount, pitch),
@@ -119,9 +120,14 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
     bearing = heading + math.radians(direction)
     goal = start + distance*np.array([math.cos(bearing), math.sin(bearing)])
     deadline = 2. + distance/.20
-    best, path = distance, 0.
+    leg_ticks = math.ceil(deadline/gait.DT)
+    returning, outbound_clean, first_collision = False, False, None
+    turn_step = 0
+    leg_length = best = distance
+    progress = path = 0.
     result = "timeout"
-    for i in range(math.ceil(deadline/gait.DT)):
+    while env.steps - turn_step < leg_ticks:
+        i = env.steps
         r = d.xmat[env._base].reshape(3, 3)
         xy = d.qpos[:2].copy()
         yaw = math.atan2(r[1, 0], r[0, 0])
@@ -134,7 +140,11 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
         else:
             history.append(np.array([*xy, yaw]))
             pose = history[0] + bias
-        cmd = waypoint.encode(np, pose[:2], pose[2], goal, heading, deadline-i*gait.DT)
+        if round_trip and i == 0:
+            # The return target comes from the first delivered fix. Scoring
+            # always uses the true start, independent of localization drift.
+            home = pose[:2].copy()
+        cmd = waypoint.encode(np, pose[:2], pose[2], goal, heading, deadline-(i-turn_step)*gait.DT)
         sensor = gait.proprio(d.qvel[3:6], -r[2], d.qpos[domain.DOF+1], d.qvel[domain.DOF],
                               controller.prev, controller.state)
         if env.dr:
@@ -149,12 +159,17 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
         if observer is not None:
             # All overlays and logs describe the state that produced this action.
             extra = {"uwb_fix": (pose, ages[-1], errors[-1])} if locator is not None else {}
+            if round_trip:
+                extra["returning"] = returning
             observer.tick(env, goal, heading, cmd, issued, controller.depth_time_s, **extra)
         env._physics(issued)
         env.steps += 1
         if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
             raise FloatingPointError("Non-finite native simulation")
-        error = float(np.linalg.norm(d.qpos[:2]-goal))
+        # Attribute contacts before switching legs, even on the arrival tick.
+        if first_collision is None and (env.toy_count or env.toy_peak > challenges.TOY_THRESHOLD):
+            first_collision = "return" if returning else "outbound"
+        error = float(np.linalg.norm(d.qpos[:2] - (start if returning else goal)))
         path += float(np.linalg.norm(d.qpos[:2]-xy))
         best = min(best, error)
         if d.qpos[2] < .205 or d.xmat[env._base, 8] < .62:
@@ -165,12 +180,25 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
             result = "outside"
             break
         if error <= RADIUS:
+            if round_trip and not returning:
+                returning, outbound_clean = True, first_collision is None
+                turn_step = env.steps
+                progress = distance - best
+                leg_length = best = float(np.linalg.norm(d.qpos[:2]-start))
+                goal = home
+                # Only switch the waypoint and refresh the per-leg budget.
+                # Physics, pose history, ToF, UWB and policy all stay live.
+                continue
             result = "arrived"
             break
     summary = dict(seed=seed, direction_deg=direction, result=result, steps=env.steps,
-                clean_success=result == "arrived" and env.toy_count == 0 and env.toy_peak <= challenges.TOY_THRESHOLD,
-                distance_m=distance-best, path_m=path, final_error_m=error,
-                toy_events=env.toy_count, peak_n=env.toy_peak)
+                   clean_success=result == "arrived" and first_collision is None,
+                   distance_m=progress + (leg_length-best), path_m=path, final_error_m=error,
+                   toy_events=env.toy_count, peak_n=env.toy_peak)
+    if round_trip:
+        summary.update(round_trip=True, outbound_reached=returning, outbound_clean=outbound_clean,
+                       return_reached=result == "arrived", turn_step=turn_step or None,
+                       first_collision_leg=first_collision)
     if ages:
         summary.update(uwb_age_ms=float(np.mean(ages)*1000), uwb_error_mm=float(np.mean(errors)*1000))
     return summary
@@ -181,12 +209,19 @@ def summarize(rows):
         return sum(r["result"] == result for r in rows)
     n = len(rows)
     wins = sum(r["clean_success"] for r in rows)
-    return dict(direction_deg=rows[0]["direction_deg"], trials=n, arrivals=count("arrived"),
+    sector = dict(direction_deg=rows[0]["direction_deg"], trials=n, arrivals=count("arrived"),
                 arrival_rate=count("arrived")/n, clean_successes=wins, success_rate=wins/n,
                 falls=count("fall"), timeouts=count("timeout"), outside=count("outside"),
                 mean_distance_m=sum(r["distance_m"] for r in rows)/n,
                 mean_path_m=sum(r["path_m"] for r in rows)/n,
                 peak_n=max(r["peak_n"] for r in rows))
+    if rows[0].get("round_trip"):
+        sector["round_trip"] = True
+        for key in ("outbound_reached", "outbound_clean", "return_reached"):
+            sector[key] = sum(r[key] for r in rows)
+        for leg in ("outbound", "return"):
+            sector["first_collision_" + leg] = sum(r["first_collision_leg"] == leg for r in rows)
+    return sector
 
 
 def main(argv=None):
@@ -196,6 +231,8 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=2027)
     p.add_argument("--directions", nargs="+", type=float, default=[0, 90, 180, -90])
     p.add_argument("--distance", type=float, default=1.5)
+    p.add_argument("--round-trip", action="store_true",
+                   help="Return to the initial fix without resetting memory or heading. Score both legs together.")
     p.add_argument("--level", type=int, choices=V3_LEVELS)
     p.add_argument("--localization", choices=("auto", "uwb", "ideal"), default="auto")
     p.add_argument("--depth-mode", choices=("normal", "far"), default="normal",
@@ -204,15 +241,16 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.seeds <= 0 or args.seed < 0 or not all(map(math.isfinite, args.directions)):
         p.error("Expected positive seed count, nonnegative seed and finite directions")
-    if not .2 <= args.distance <= 2.6:
-        p.error("Distance must be in [0.2, 2.6] metres")
+    minimum = .5 if args.round_trip else .2
+    if not minimum <= args.distance <= 2.6:
+        p.error(f"Distance must be in [{minimum}, 2.6] metres")
     torch.set_num_threads(1)
     ckpt = torch.load(args.checkpoint, map_location="meta", weights_only=True)
     env = ckpt["env"]
     level = args.level if args.level is not None else (ckpt.get("curriculum") or {}).get("level")
     levels = V3_LEVELS if env.get("walk_reward_v3") else LEVELS
     if not env.get("precision_walk") or env.get("camera") != "tof_v25" or level not in levels:
-        p.error("Expected V25 precision walk with L4..9 or V3 with L0..9")
+        p.error("Expected V25 precision walk with L4..9 or V3/V4 with L0..9")
     mode = localization_mode(args.localization, env, args.dr_preset)
     controller = T1Controller.from_checkpoint(args.checkpoint)
     import warp as wp
@@ -228,12 +266,13 @@ def main(argv=None):
                         level=level, dr_preset=args.dr_preset, distance_m=args.distance,
                         speed_mps=.2, radius_m=RADIUS, physics="native_mujoco_cpu",
                         camera="warp_cpu_v25_full_ramp", enhanced=controller.enhanced_tof,
-                        localization=mode, depth_mode=args.depth_mode))
+                        localization=mode, depth_mode=args.depth_mode, round_trip=args.round_trip))
     for direction in args.directions:
         rows = []
         for seed in range(args.seed, args.seed+args.seeds):
             row = trial(controller, seed, level, args.dr_preset, direction, args.distance,
-                        env.get("mount"), env.get("pitch_deg"), localization=mode, depth_mode=args.depth_mode)
+                        env.get("mount"), env.get("pitch_deg"), localization=mode, depth_mode=args.depth_mode,
+                        round_trip=args.round_trip)
             rows.append(row)
             emit("trial", row)
         emit("sector", summarize(rows))

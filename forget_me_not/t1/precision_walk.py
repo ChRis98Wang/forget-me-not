@@ -59,7 +59,11 @@ def reset(task, s, ids, starts, level, randomized):
                        ("length", distance), ("remaining", seconds)):
         s[key][ids] = value
     if task.walk_reward_v3:
-        task.uwb.reset(ids, xy)
+        fix = task.uwb.reset(ids, xy)
+        if getattr(task, "walk_reward_v4", False):
+            # The route can refer back to a recorded UWB fix or mission
+            # waypoint, never a saved ground-truth pose at the switch.
+            s["leg_origin"][ids] = fix
         s["prev_soles"][ids] = 0
         s["adjust_ticks"][ids] = 0
     else:
@@ -184,9 +188,16 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
     # Neither a missed stance nor a loaded foot gets credit for lifting.
     # Actual landings retain their exact planar separation for the 1 cm gate.
     touch = s["toy_touch"]
+    spatial = getattr(task, "walk_reward_v4", False)
     if task.walk_reward_v3:
         from . import precision_reward_v3 as v3
-        sep, ahead = v3.preview(s, soles, foot_z, v, rx, ry, stance, contacts, touch)
+        ref = None
+        if spatial:
+            # Rotate the gait reference into the same horizontal frame as the feet.
+            rotation = torch.stack((c, sn, -sn, c), -1).view(-1, 2, 2)
+            ref = pos[:, None] + s["ik_xy"] @ rotation
+        sep, ahead, *baseline = v3.preview(s, soles, foot_z, v, rx, ry, stance, contacts, touch,
+                                           reference=ref)
     else:
         future = xy + .12*v[:, None, :2]
         swing_z = foot_z.masked_fill(stance | contacts | touch, -1.) if task.walk_reward_v2 else None
@@ -225,6 +236,17 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
                   + .5*unsafe.sum(-1) + .5*rear_hits)
     success = hit & ~dirty
     gate = (hit & ~collision if task.walk_reward_v3 else hit).float()*1.5
+    if spatial:
+        from .precision_reward_v4 import corrections
+        movement, tracking, clean_progress, correction, rush, shuffle, contact_extra = corrections(
+            s, sep=sep, ahead=ahead, nominal_gap=baseline[0], safe=safe, landed=landed, travel=travel,
+            contacts=contacts, novel=novel, target=target, actual_speed=v[:, :2].norm(dim=-1),
+            first=first, collision=collision, dirty=dirty, progress=progress,
+            movement=movement, tracking=tracking, clean=clean_progress)
+        impact = impact + contact_extra
+        foot_reward = foot_reward + correction - shuffle
+        movement = movement - rush
+        gate = success.float()*1.5
     clean_bonus = success.float()*6.
     reward = (movement + .95*tracking + .35*angular + .45*sync + foot_reward
               - 6.*height_error.mean(-1) - 2.5*(1.-r[:, 2, 2]) - 15.*(xyz[:, 2]-.37).square()
@@ -251,7 +273,19 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
         metrics.update(first_front=first & touch[:, :2].any(-1), first_rear=first & rear.any(-1),
                        first_body=first & s["toy_body_touch"], toy_clean_progress=clean_progress,
                        uwb_age_ms=s["uwb_age_ms"], uwb_error_mm=s["uwb_error_mm"])
-    next_goal, angle, length, seconds, blind = goals(task, pos, yaw, s["cap"], level)
+    sampled = goals(task, pos, yaw, s["cap"], level)
+    if spatial:
+        from .precision_memory_legs import choose
+        next_goal, angle, length, seconds, blind, returning = choose(
+            level, s, hit & ~done, pos, yaw, sampled, task.speed, task.return_rng)
+        metrics.update(toy_adjustment=correction, toy_rush_cost=rush, toy_shuffle_cost=shuffle,
+                       practice_segments=segment & s["practice_leg"], practice_wins=success & s["practice_leg"],
+                       return_segments=segment & s["return_leg"], return_wins=success & s["return_leg"])
+        s.update(leg_origin=torch.where(hit[:, None], goal, s["leg_origin"]),
+                 practice_leg=s["practice_leg"] & ~hit,
+                 return_leg=torch.where(hit, returning, s["return_leg"]))
+    else:
+        next_goal, angle, length, seconds, blind = sampled
     s.update(goal=torch.where(hit[:, None], next_goal, goal), twist=cmd,
              initial_blind=torch.where(hit, blind, s["initial_blind"]),
              goal_yaw=torch.where(hit, angle, s["goal_yaw"]), length=torch.where(hit, length, s["length"]),

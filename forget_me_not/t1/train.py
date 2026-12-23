@@ -75,12 +75,13 @@ def _device_obs(rows, device):
 class _DepthFrames:
     """One live image per robot, plus a time-major buffer of actual arrivals."""
 
-    def __init__(self, depth, steps, stride):
+    def __init__(self, depth, steps, stride, relief_dim=0):
         self.current = depth
         self.counts = np.zeros(len(depth), dtype=np.int64)
         self.frames = depth.new_zeros(((steps + stride - 1) // stride, *depth.shape))
+        self.relief = (depth.new_zeros((*self.frames.shape[:2], relief_dim)) if relief_dim else None)
 
-    def record(self, fresh_ids):
+    def record(self, fresh_ids, relief=None):
         if not fresh_ids:
             return
         ids = np.asarray(fresh_ids, dtype=np.int64)
@@ -90,11 +91,18 @@ class _DepthFrames:
             # Early resets can advance the camera ahead of its nominal stride.
             self.frames.resize_(last + max(2, last // 4), *self.current.shape)
             self.frames[last:].zero_()
+            if self.relief is not None:
+                self.relief.resize_(len(self.frames), *self.relief.shape[1:])
+                self.relief[last:].zero_()
         if len(ids) == len(self.current) and slots.min() == last:
             self.frames[last].copy_(self.current)
+            if self.relief is not None:
+                self.relief[last].copy_(relief)
         else:
             index = torch.from_numpy(np.stack((slots, ids))).to(self.frames.device, non_blocking=True)
             self.frames[index[0], index[1]] = self.current.index_select(0, index[1])
+            if self.relief is not None:
+                self.relief[index[0], index[1]] = relief.index_select(0, index[1])
         self.counts[ids] += 1
 
     def advance(self, images, ids):
@@ -214,7 +222,7 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
         initial = initial.clone()
         critic_initial = stream.critic_state.detach().clone()
     if compact:
-        camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride)
+        camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride, model.relief_dim)
     actor_kv = critic_kv = None
     stream.kv_mib = 0.
     if model.fmn_toys and kv_budget is not None:
@@ -258,6 +266,11 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
                 model, obs, stream.critic_state, target_step, ids, kv=critic_kv)
         else:
             mean, new_state, choice = _sample_action(model, obs, stream.state, stream.fresh_ids)
+        if compact:
+            # Snapshot measured relief before the live bank is reset. It is
+            # deterministic, never uses labels, and is shared by all PPO epochs.
+            grid = new_state[:, -model.relief_dim:] if model.spatial_toys else None
+            camera.record(stream.fresh_ids, grid)
         dist = _distribution(model, mean)
         raw = dist.sample()
         # Keep the pre-clipping Gaussian variable for likelihood ratios.
@@ -322,7 +335,6 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
                     critic_kv.reset(reset_ids)
         if compact:
             data[-1].pop("depth")
-            camera.record(stream.fresh_ids)
             if stream.engine != "mujoco":
                 camera.current = stream.obs["depth"]
             else:
@@ -346,6 +358,8 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
         stream.tracker.record_contacts(batch)
     if compact:
         batch["depth_frames"] = camera.result()
+        if camera.relief is not None:
+            batch["relief_frames"] = camera.relief[:len(batch["depth_frames"])]
     if model.fmn_toys:
         batch["critic_initial"] = critic_initial[None]
         # Do not write the next observation twice at a rollout boundary.
@@ -549,7 +563,7 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
 # Diagnostics stay in the rollout and are reduced once after PPO. toy_events
 # selects the toy map objective. It is not a policy input.
 _REPLAY_KEYS = ("fresh", "done", "proprio", "command", "height", "velocity", "pose",
-                "target_step", "depth_frames", "depth", "choice", "critic_choice",
+                "target_step", "depth_frames", "relief_frames", "depth", "choice", "critic_choice",
                 "critic_initial", "raw", "adv", "returns", "old_logp", "toy_events", "clearance")
 
 
@@ -573,7 +587,7 @@ def _backward_minibatch(model, initial, replay_data, start, size, width, order, 
                 if key == "critic_initial":
                     data[key] = value[0].index_select(0, rows)[None]
                 else:
-                    if key == "depth_frames":
+                    if key in ("depth_frames", "relief_frames"):
                         value = value[:frames]
                     data[key] = value[:, rows]
         if model.fmn_toys and state.is_cuda:
@@ -655,7 +669,8 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
             kl = sums[keys.index("approx_kl")]
             if applied == 0:
                 first_kl = kl
-            # Preserve independent gradient clips for actor, critic and odometer.
+            # Clip each optimizer group independently, including the optional
+            # spatial heads. A KL rejection still cancels the entire minibatch.
             if model.fmn_toys and kl.is_cuda and hasattr(torch.nn.utils, "clip_grads_with_norm_"):
                 accepted = _clip_if_accepted(optimizer.param_groups, kl, target_kl, 3.)
             else:
@@ -678,6 +693,8 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
                      ppo_microbatches=kl.new_tensor(microbatches))
         stats.update(first_minibatch_kl=first_kl, ppo_planned_steps=kl.new_tensor(epochs * minibatches),
                      actor_lr=kl.new_tensor(optimizer.param_groups[0]["lr"]))
+        if getattr(model, "spatial_toys", False):
+            stats["aux_head_lr"] = kl.new_tensor(optimizer.param_groups[-1]["lr"])
     if target_kl or model.fmn_toys:
         stats.update(ppo_steps=kl.new_tensor(applied), kl_stop=kl.new_tensor(int(stopped)),
                      last_minibatch_kl=kl)
@@ -705,6 +722,19 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
         stats.update(waypoint_hits=hits, waypoint_switches=batch["waypoint_switch"].sum(),
                      mean_waypoint_hit_error_m=(batch["waypoint_error_m"] * batch["waypoint_hit"]).sum()
                      / hits.clamp_min(1))
+    if "relief_frames" in batch:
+        # Sensor-only 20 mm detections vs delivery-time labels. Keep separate
+        # from the learned occupancy head, including during zero predictions.
+        live = batch["fresh"].bool()
+        slot = (live.long().cumsum(0)-1).clamp_min(0)
+        measured = batch["relief_frames"][slot, torch.arange(count, device=slot.device)] > .5
+        measured &= live[..., None]
+        labels = batch["height"][..., 54:] - (.4-batch["pose"][..., 2:3])
+        target = (labels > .0125) & live[..., None]
+        matched = (target & measured).sum()
+        stats.update(tof_relief_active_rate=measured.sum()/(27*live.sum()).clamp_min(1),
+                     tof_relief_precision=matched/measured.sum().clamp_min(1),
+                     tof_relief_recall=matched/target.sum().clamp_min(1))
     if model.fmn_toys:
         for zone in ("near", "front"):
             tp = stats.pop(f"occ_{zone}_tp")
@@ -750,6 +780,11 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
                 stats[key] = batch[key].sum()
             for key in ("uwb_age_ms", "uwb_error_mm", "toy_clean_progress"):
                 stats[key] = batch[key].mean()
+        if "toy_adjustment" in batch:
+            for key in ("toy_adjustment", "toy_rush_cost", "toy_shuffle_cost"):
+                stats[key] = batch[key].mean()
+            for key in ("practice_segments", "practice_wins", "return_segments", "return_wins"):
+                stats[key] = batch[key].sum()
         if "blind_segment" in batch:
             blind, wins = batch["blind_segment"].sum(), batch["blind_success"].sum()
             stats.update(out_of_fov_segments=blind, out_of_fov_wins=wins,
@@ -765,7 +800,7 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
 
 
 def adapt_actor_lr(optimizer, metrics, target_kl, base_lr):
-    """Change only the next actor rate, leaving the critic and supervised GRU alone."""
+    """Adapt only the actor. The critic, GRU and separate spatial heads keep their own rates."""
     group = optimizer.param_groups[0]
     lr = group["lr"]
     # A rejection before the first step is a rollout/replay disagreement.
@@ -782,12 +817,25 @@ def adapt_actor_lr(optimizer, metrics, target_kl, base_lr):
     return group["lr"]
 
 
+# The two small linear decoders never produce actions or values. Their LR
+# must not collapse with the KL-limited actor (often below 3e-6).
+SPATIAL_HEAD_LR = 1.e-3
+
+
 def make_optimizer(model, lr, *, fused=None):
     groups = {"actor": [], "critic": [], "odo": []}
+    # Preserve the historical group order and parameter order for existing
+    # checkpoints. The shared visual backbone stays under the PPO KL guard.
+    if getattr(model, "spatial_toys", False):
+        groups["spatial"] = []
     for name, param in model.named_parameters():
         key = "critic" if name.startswith("critic.") else "odo" if name.startswith("actor.odo_") else "actor"
+        if "spatial" in groups and name.startswith(("toy_occ.", "toy_clearance.")):
+            key = "spatial"
         groups[key].append(param)
-    return torch.optim.Adam([{"params": params} for params in groups.values()], lr=lr, fused=fused)
+    specs = [{"params": params, "lr": SPATIAL_HEAD_LR if name == "spatial" else lr}
+             for name, params in groups.items()]
+    return torch.optim.Adam(specs, lr=lr, fused=fused)
 
 
 if __name__ == "__main__":

@@ -85,7 +85,7 @@ class Canvas:
         self.renderer.close()
 
     def draw(self, env, args, trial, goal, heading, cmd, raw, policy, now, stamp, source, fresh, frozen,
-             uwb_fix=None):
+             uwb_fix=None, relief=None, returning=None):
         base = env.data.qpos[:2]
         error = np.linalg.norm(goal - base)
         self.camera.azimuth = math.degrees(heading) + 55
@@ -113,7 +113,9 @@ class Canvas:
         version = "UNTRAINED TEST" if args.iteration == 0 else f"UPDATE {args.iteration or '-'}"
         text(318, 26, version, GOLD, 17)
         text(535, 26, f"L{args.level}     Seed {args.seed}     {args.dr_preset.upper()}", SUB)
-        text(912, 26, f"TRIAL {trial + 1:02d}    {args.directions[trial]:+.0f} deg     {now:05.2f} s")
+        leg = f"TRIAL {trial + 1:02d}" if returning is None else ("RETURN" if returning else "OUTBOUND")
+        label = f"{args.directions[trial]:+.0f} deg" if returning is None else f"Trial {trial + 1:02d}"
+        text(912, 26, f"{leg}    {label}     {now:05.2f} s")
         text(914, 78, "01   ToF   /   288 x 190", MINT, 19)
         tag = "FROZEN" if frozen else ("NEW" if fresh else "HELD")
         text(1180, 78, tag, GOLD if frozen else INK, 15)
@@ -141,6 +143,16 @@ class Canvas:
             draw.rounded_rectangle((19, 239, 211, 298), radius=8, fill="#102635")
             text(30, 256, f"UWB age   {age*1000:.0f} ms", MINT, 16)
             text(30, 281, f"XY error    {error_m*1000:.0f} mm", INK, 16)
+        if relief is not None:
+            # Distant rows on top. Positive body Y points left on screen.
+            draw.rounded_rectangle((19, 310, 211, 440), radius=8, fill="#102635")
+            text(30, 328, "ToF relief    /    3 x 9", MINT, 15)
+            for row, values in enumerate(relief[::-1, ::-1]):
+                for col, h in enumerate(values):
+                    x, y = 30 + col*19, 345 + row*21
+                    color = "#274658" if h <= 0. else "#5e978b" if h < .02 else GOLD if h < .045 else "#ff885e"
+                    draw.rectangle((x, y, x+16, y+18), fill=color)
+            text(30, 422, f"Peak   {relief.max()*1000:.0f} mm", INK, 15)
         text(20, 747, f"WAYPOINT    {error:.2f} m    /    {math.degrees(bearing):+.1f} deg", MINT, 19)
         text(421, 747, f"Goal radius {RADIUS:.2f} m", SUB)
         text(643, 747, "Arrow = goal yaw", GOLD)

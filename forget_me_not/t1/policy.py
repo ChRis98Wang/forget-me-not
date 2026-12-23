@@ -95,6 +95,8 @@ class T1Policy(nn.Module):
         nn.init.orthogonal_(a.module[-1].weight, gain=0.01)
         nn.init.zeros_(a.module[-1].bias)
         self.depth_dim = cfg.observation_encoders["camera_depth"][-1]
+        self.spatial_toys = False
+        self.relief_dim = 0
         self.log_std = nn.Parameter(torch.full((12,), -2.6))
         self.critic = nn.Sequential(nn.Linear(44 + self.command_dim + 81 + 3, 256), nn.ELU(),
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
@@ -129,8 +131,44 @@ class T1Policy(nn.Module):
     def fmn_toys(self):
         return hasattr(self, "toy_occ")
 
+    @torch.no_grad()
+    def enable_spatial_toys(self, mount=None, *, preserve=False):
+        """Extend both actor paths with measured V25 relief, keeping the CNN intact.
+
+        Call after an optional old actor transfer and before creating the
+        optimizer. Zero new columns on migration to preserve the old actions.
+        """
+        from .depth import camera_pose
+        if self.spatial_toys or self.command_mode != "waypoint" or self.camera != "tof_v25":
+            raise ValueError("Spatial toys requires a V25 waypoint actor and one setup call")
+        self.relief_mount = camera_pose(self.camera, mount)[0][:2]
+        self.relief_dim = 27
+        self.depth_dim += self.relief_dim
+        for encoder in (self.actor.memory_encoder, self.actor.residual_encoder):
+            old = encoder[0]
+            wide = nn.Linear(old.in_features + self.relief_dim, old.out_features,
+                             device=old.weight.device, dtype=old.weight.dtype)
+            wide.weight[:, :old.in_features].copy_(old.weight)
+            wide.bias.copy_(old.bias)
+            if preserve:
+                wide.weight[:, old.in_features:].zero_()
+            encoder[0] = wide
+        self.spatial_toys = True
+
+    def visual_features(self, image, relief=None):
+        """Process only new frames. A cached grid is the same sensor transform used on rollout."""
+        cnn = self.actor.observation_encoders["actor_obs_camera_depth"](self.encode_depth(image))
+        if not self.spatial_toys:
+            return cnn
+        if relief is None:
+            from .spatial_tof import relief_grid
+            relief = relief_grid(image, mount_xy=self.relief_mount) / .04
+        return torch.cat((cnn, relief), dim=-1)
+
     def load_deployment(self, ckpt):
         """Never construct or run a privileged memory critic for evaluation."""
+        if ckpt.get("training", {}).get("spatial_toys"):
+            self.enable_spatial_toys(ckpt["env"].get("mount"))
         weights = ckpt["model"]
         if ckpt.get("training", {}).get("fmn_toys"):
             self.critic = None
@@ -221,7 +259,7 @@ class T1Policy(nn.Module):
             if not full:
                 ids = torch.as_tensor(ids, dtype=torch.long).to(p.device, non_blocking=True)
             image = (depth if full else depth.index_select(0, ids)).flatten(1)
-            latent = a.observation_encoders["actor_obs_camera_depth"](self.encode_depth(image))
+            latent = self.visual_features(image)
             if inplace:
                 if full:
                     vision.copy_(latent)

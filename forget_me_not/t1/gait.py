@@ -152,7 +152,7 @@ def walk_advance(state, cmd3, frequency=1.65):
     return GaitState(float(phase), speed, fast=True, twist=tuple(twist))
 
 
-def walk_ik(xp, phase, speed, cmd, frequency, duty, constants):
+def walk_ik(xp, phase, speed, cmd, frequency, duty, constants, *, with_planar=False):
     """Shared NumPy/Torch diagonal gait with roll compensation for offset hips."""
     offsets, mid, height, thigh, shank, bias, home, *_ = constants
     u = (phase[..., None] + offsets - .5*(duty-.5)) % 1.
@@ -185,7 +185,13 @@ def walk_ik(xp, phase, speed, cmd, frequency, duty, constants):
     pitch = xp.arctan2(-dx, sagittal) - xp.arctan2(shank*xp.sin(knee), thigh+shank*xp.cos(knee))
     q = xp.stack((roll, pitch, knee-bias), axis=-1).reshape((*cmd.shape[:-1], 12))
     stopped = speed[..., None] == 0.
-    return xp.where(stopped, home, q), stance | stopped, lift
+    result = xp.where(stopped, home, q), stance | stopped, lift
+    if with_planar:
+        # Nominal XY in the body frame before adding policy residuals.
+        # x0 already includes the mid-stance sagittal offset.
+        xy = xp.stack((x0 + dx - mid, y0 + (progress-.5)*stroke_y), axis=-1)
+        return (*result, xy)
+    return result
 
 
 def walk_reference(state, cmd3, frequency=1.65, duty=.60):

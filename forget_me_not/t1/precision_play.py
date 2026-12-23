@@ -62,12 +62,18 @@ class Recorder:
         self.depth = reduced[0].numpy().copy()
         self.fresh = True
 
-    def tick(self, env, goal, heading, cmd, issued, stamp, *, uwb_fix=None):
+    def tick(self, env, goal, heading, cmd, issued, stamp, *, uwb_fix=None, returning=None):
         now = env.steps * gait.DT
         d = env.data
         base = d.qpos[:2].copy()
         if self.fresh:
             self.index += 1
+            if self.controller.policy.spatial_toys:
+                # Read exactly what was held for this action, not a second
+                # reconstruction or the simulator's ground-truth heights.
+                self.relief = self.controller.memory[0, -27:].cpu().numpy().reshape(3, 9) * .04
+                if self.args.data:
+                    self.rows["front_relief_m"].append(self.relief)
             if not self.frozen:
                 self.source_time = stamp
             if self.args.data:
@@ -80,6 +86,8 @@ class Recorder:
                           base_xy=base, base_yaw=math.atan2(rotation[1, 0], rotation[0, 0]),
                           goal_xy=goal.copy(), goal_yaw=heading, target_rad=issued.copy(),
                           toy_events=env.toy_count, peak_n=env.toy_peak)
+            if returning is not None:
+                sample["returning"] = returning
             if uwb_fix is not None:
                 pose, age, error = uwb_fix
                 sample.update(uwb_xy=pose[:2].copy(), heading_estimate=pose[2], uwb_time_s=round((now-age)/gait.DT)*gait.DT,
@@ -91,20 +99,22 @@ class Recorder:
                 from .precision_view import Canvas
                 self.canvas = Canvas(env.model)
             rgb = self.canvas.draw(env, self.args, self.trial, goal, heading, cmd, self.raw, self.depth,
-                                   now, stamp, self.source_time, self.fresh, self.frozen, uwb_fix)
+                                   now, stamp, self.source_time, self.fresh, self.frozen, uwb_fix, self.relief,
+                                   returning)
             self.sinks = [send for send in self.sinks if send(rgb)]
             if not self.sinks and not self.args.data:
                 raise WindowClosed
         self.fresh = False
 
     def run(self, controller, config):
+        self.controller, self.relief = controller, None
         args = self.args
         results = []
         for self.trial, direction in enumerate(args.directions):
             try:
                 row = ev.trial(controller, args.seed, args.level, args.dr_preset, direction,
                                args.distance, config.get("mount"), config.get("pitch_deg"), observer=self,
-                               localization=args.localization)
+                               localization=args.localization, round_trip=args.round_trip)
                 results.append(row)
                 print(json.dumps(row, allow_nan=False), flush=True)
             except WindowClosed:
@@ -116,7 +126,11 @@ class Recorder:
         if args.data:
             metadata = dict(level=args.level, seed=args.seed, dr_preset=args.dr_preset,
                             checkpoint=args.checkpoint.name, iteration=args.iteration, trials=results,
-                            enhanced=controller.enhanced_tof, step_s=gait.DT, localization=args.localization)
+                            enhanced=controller.enhanced_tof, step_s=gait.DT, localization=args.localization,
+                            round_trip=args.round_trip)
+            if controller.policy.spatial_toys:
+                metadata["front_relief_m"] = dict(x_edges=[.4, .7, 1., 1.3], y_min=-.54, y_step=.12,
+                                                 source="held_tof", unavailable=0.)
             if args.localization == "uwb":
                 metadata["uwb"] = ev.uwb.profile()
             with args.data.open("xb") as stream:
@@ -133,6 +147,8 @@ def main(argv=None):
                    help="Default to checkpoint localization, with ideal pose for --dr-preset off")
     p.add_argument("--directions", type=float, nargs="+", default=[0.],
                    help="Independent bearings in degrees, positive left. Example: 0 90 180 -90")
+    p.add_argument("--round-trip", action="store_true",
+                   help="Return to the start in one continuous trial, minimum distance 0.5 m")
     p.add_argument("--distance", type=float, default=1.5, help="Goal distance in metres [0.2, 2.6]")
     p.add_argument("--dr-preset", choices=ev.domain.PRESETS, default="deploy",
                    help="Physics and localization DR. V25 camera DR remains active.")
@@ -143,6 +159,8 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.seed < 0 or not all(map(math.isfinite, args.directions)) or not .2 <= args.distance <= 2.6:
         p.error("Expected a nonnegative seed, finite directions and distance in [0.2, 2.6] m")
+    if args.round_trip and args.distance < .5:
+        p.error("Round-trip distance must be at least 0.5 m")
     if not (args.live or args.video or args.data):
         if os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"):
             args.live = True
@@ -165,7 +183,7 @@ def main(argv=None):
         args.level = (ckpt.get("curriculum") or {}).get("level")
     levels = ev.V3_LEVELS if config.get("walk_reward_v3") else ev.LEVELS
     if not config.get("precision_walk") or config.get("camera") != "tof_v25" or args.level not in levels:
-        p.error("Expected V25 precision walk with L4..9 or V3 with L0..9")
+        p.error("Expected V25 precision walk with L4..9 or V3/V4 with L0..9")
     args.localization = ev.localization_mode(args.localization, config, args.dr_preset)
     controller = ev.T1Controller.from_checkpoint(args.checkpoint)
     for path in (args.video, args.data):

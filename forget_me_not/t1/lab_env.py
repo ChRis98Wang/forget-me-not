@@ -85,6 +85,11 @@ class LabEnv:
                 from .uwb import SimUWB
                 self.task.uwb = SimUWB(count, device, seed, randomized=self.dr is not None)
                 allocate(torch.float32, prev_soles=(4, 3), adjust_ticks=())
+                if self.task.walk_reward_v4:
+                    allocate(torch.float32, leg_origin=(2,))
+                    allocate(torch.bool, return_leg=(), practice_leg=())
+                    self.task.practice_rng = torch.Generator(device=device).manual_seed(seed+0x5711)
+                    self.task.return_rng = torch.Generator(device=device).manual_seed(seed+0x5712)
             else:
                 allocate(torch.float32, cmd_hist=(3, 3), cmd_bias=(3,))
                 allocate(torch.long, cmd_delay=())
@@ -160,8 +165,14 @@ class LabEnv:
         if self.walk:
             level = challenges.toy_level(cfg["difficulty"])
             self.field.reset(ids, level)
+            initial = self.tensor(starts, torch.float32)
+            walk.reset(task, s, ids, initial, level, self.dr is not None)
+            if task.walk_reward_v4:
+                from .precision_practice import arrange
+                s["return_leg"][ids] = False
+                s["practice_leg"][ids] = arrange(self.field, ids, initial, s["goal"][ids],
+                                                  level, task.practice_rng)
             self.field.refresh(s, lanes, starts[:, :2], ids, reset=True)
-            walk.reset(task, s, ids, self.tensor(starts, torch.float32), level, self.dr is not None)
         elif task.waypoint:
             update(s, "path", self.paths)
             s["wp_index"] = s["wp_index"].index_fill(0, ids, 1)

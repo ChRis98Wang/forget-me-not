@@ -188,7 +188,10 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, schedule=Non
     else:
         image = batch["depth"][schedule.frame_t, schedule.rows]
     image = image.flatten(2)
-    latent = a.observation_encoders["actor_obs_camera_depth"](model.encode_depth(image))
+    relief = batch.get("relief_frames")
+    if relief is not None:
+        relief = relief[:frames].transpose(0, 1)
+    latent = model.visual_features(image, relief)
     features = torch.cat((p, model.encode_command(batch["command"]), schedule.hold(vision, latent)), -1)
     readout = _memory_readout(a, memory, features, schedule, batch["choice"], motion)
     hidden = a._head_input(readout, a.residual_encoder(features))

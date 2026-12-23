@@ -42,14 +42,18 @@ def export(checkpoint, out):
     for key, tensor in weights.items():
         if not torch.isfinite(tensor).all():
             raise ValueError(f"Non-finite deployment weights: {key}")
-    keep = ("precision_walk", "walk_reward_v2", "walk_reward_v3", "camera", "command_mode",
+    keep = ("precision_walk", "walk_reward_v2", "walk_reward_v3", "walk_reward_v4", "camera", "command_mode",
             "frequency", "duty", "speed", "adaptive_speed", "waypoint_forward_cap", "stable")
     config = {key: env[key] for key in keep if key in env}
     config.update(mount=mount, pitch_deg=pitch)
-    payload = dict(deployment="t1_precision_actor_v1", model=weights, profile=controller.policy.profile,
+    spatial = controller.policy.spatial_toys
+    payload = dict(deployment="t1_precision_spatial_v1" if spatial else "t1_precision_actor_v1",
+                   model=weights, profile=controller.policy.profile,
                    env=config, curriculum=dict(level=level), iteration=ckpt.get("iteration"),
-                   training=dict(fmn_toys=True, precision_walk=True,
+                   training=dict(fmn_toys=True, precision_walk=True, spatial_toys=spatial,
                                  lab_tof="enhanced" if controller.enhanced_tof else "v25"))
+    if "toy_objective" in training:
+        payload["training"]["toy_objective"] = training["toy_objective"]
     out.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=out.parent) as tmp:
         torch.save(payload, tmp)

@@ -127,6 +127,7 @@ class Task:
         self.precision_walk = cfg.pop("precision_walk", False)
         self.walk_reward_v2 = cfg.pop("walk_reward_v2", True)
         self.walk_reward_v3 = cfg.pop("walk_reward_v3", False)
+        self.walk_reward_v4 = cfg.pop("walk_reward_v4", False)
         spec = T1Env(**cfg)
         self.xp = _TorchOps(device)
         self.frequency, self.duty, self.speed = spec.frequency, spec.duty, spec.speed
@@ -176,7 +177,11 @@ class Task:
             cmd = state["walk_cmd"]
             speed = gait.walk_speed(xp, cmd)
             phase = (state["phase"] + gait.cadence(xp, speed, self.frequency)*gait.DT*(speed > 0.)) % 1.
-            angles, stance, lift = gait.walk_ik(self.xp, phase, speed, cmd, self.frequency, self.duty, const)
+            plan = gait.walk_ik(self.xp, phase, speed, cmd, self.frequency, self.duty, const,
+                                with_planar=self.walk_reward_v4)
+            angles, stance, lift = plan[:3]
+            if self.walk_reward_v4:
+                state["ik_xy"] = plan[3]
             scale, limits = const[-2:]
             ctrl = (angles + scale*action).clamp(limits[:, 0], limits[:, 1])
             return ctrl, phase, speed, stance, lift
