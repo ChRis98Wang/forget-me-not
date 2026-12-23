@@ -57,6 +57,8 @@ def parser(server):
                    help="Isaac Lab-only omnidirectional FMN toy field with continuous 5D waypoints")
     p.add_argument("--precision-walk-v2", action="store_true",
                    help="Precision walk with V2 rewards and a whole-device CUDA budget of at most 20 GiB")
+    p.add_argument("--precision-walk-v3", action="store_true",
+                   help="UWB waypoint training with V3 safe progress, preparation L0..3 and full L4..9")
     p.add_argument("--fmn-toys", action="store_true",
                    help="Toy waypoint training with a single FMN actor, supervised readout and independent memory critic")
     p.add_argument("--toy-corridor", action=argparse.BooleanOptionalAction, default=None,
@@ -143,6 +145,10 @@ def parser(server):
 
 def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
+    if args.precision_walk_v3 and (args.precision_walk_v2 or args.walk_reward_v2 is not None):
+        raise ValueError("Choose one precision walk reward version")
+    if args.precision_walk_v3:
+        args.precision_walk = True
     if args.precision_walk_v2:
         if args.walk_reward_v2 is False:
             raise ValueError("Use --precision-walk --no-walk-reward-v2 for a V1 comparison")
@@ -158,16 +164,24 @@ def configure(args, ckpt, server):
             raise ValueError("Use --init-from in a new directory to switch to precision walk")
         args.precision_walk = saved_walk
     if args.precision_walk:
-        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE
+        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE, V3_OBJECTIVE
         if args.resume:
             objective = ckpt["training"].get("toy_objective")
-            if objective not in (LEGACY_OBJECTIVE, OBJECTIVE):
+            if objective not in (LEGACY_OBJECTIVE, OBJECTIVE, V3_OBJECTIVE):
                 raise ValueError("Unknown precision walk objective. Use --init-from in a new directory")
             v2 = objective == OBJECTIVE
-            if (ckpt.get("env", {}).get("walk_reward_v2", v2) != v2 or
+            v3 = objective == V3_OBJECTIVE
+            if (args.precision_walk_v3 and not v3 or v3 and args.walk_reward_v2 is not None or
+                    ckpt.get("env", {}).get("walk_reward_v3", False) != v3 or
+                    ckpt.get("env", {}).get("walk_reward_v2", v2) != v2 or
                     args.walk_reward_v2 not in (None, v2)):
                 raise ValueError("Changing precision walk rewards requires --init-from and a new --out")
+            args.precision_walk_v3 = v3
             args.walk_reward_v2 = v2
+        elif args.precision_walk_v3:
+            args.walk_reward_v2 = False
+            if args.level_floor is None:
+                args.level_floor = 0
         elif args.walk_reward_v2 is None:
             args.walk_reward_v2 = True
         if args.engine not in (None, "isaaclab") or args.toy_corridor or args.route_guard:
@@ -338,6 +352,8 @@ def configure(args, ckpt, server):
     # Device availability and the memory budget are properties of this launch.
     if args.cuda_budget_gib is None:
         args.cuda_budget_gib = stored.get("cuda_budget_gib", 20. if new_lab_fmn else 0.) if cuda else 0.
+    if args.precision_walk_v3 and cuda and not 1. < args.cuda_budget_gib <= 20.:
+        raise ValueError("Precision walk V3 requires 1 < --cuda-budget-gib <= 20")
     if args.cuda_budget_gib and (not args.device.startswith("cuda") or not 1. < args.cuda_budget_gib < float("inf")):
         raise ValueError("--cuda-budget-gib requires CUDA and a finite budget above 1 GiB")
     if args.rollout_kv is None:
@@ -466,10 +482,13 @@ def configure(args, ckpt, server):
         else:
             # Negative levels preserve all historical L0..L10 comparisons.
             first = COUNTS.index(16) if args.fmn_toys else 0
+            if args.precision_walk_v3:
+                first = args.level_floor
             course = Curriculum(level=args.start_level if args.start_level is not None else first,
                                 window=args.window if args.window is not None else (2048 if args.stable else 64),
                                 stable=args.stable, challenge=args.challenge, toy_warmup=args.fmn_toys,
-                                level_floor=args.level_floor, precision_walk=args.precision_walk)
+                                level_floor=args.level_floor, precision_walk=args.precision_walk,
+                                walk_reward_v3=args.precision_walk_v3)
         course.apply(env)
     elif args.start_level is not None or args.window is not None:
         raise ValueError("--start-level and --window require a curriculum")
@@ -513,16 +532,24 @@ def configure(args, ckpt, server):
             env["waypoint_forward_cap"] = args.forward_cap
     env.pop("precision_walk", None)
     env.pop("walk_reward_v2", None)
+    env.pop("walk_reward_v3", None)
     if args.precision_walk:
-        if not course or not course.precision_walk or course.min_level < 4 or not args.adaptive_speed:
-            raise ValueError("Use precision walk curriculum L4..9 with a level floor of at least 4")
+        if (not course or not course.precision_walk or not args.adaptive_speed
+                or course.walk_reward_v3 != args.precision_walk_v3):
+            raise ValueError("Use the matching precision walk curriculum and adaptive waypoints")
         if not .10 <= env["speed"] <= .35:
             raise ValueError("Nominal walk speed must be between 0.10 and 0.35 m/s")
+        if args.precision_walk_v3:
+            from .precision_terrain import V3_LEVELS
+            if env["speed"] > V3_LEVELS[course.min_level][1]:
+                raise ValueError("Nominal speed exceeds the lowest selected V3 level cap")
         env["wait_s"] = 0.
     T1Env(**env)  # Validate before spawning workers.
     if args.precision_walk:
         env["precision_walk"] = True
         env["walk_reward_v2"] = args.walk_reward_v2
+        if args.precision_walk_v3:
+            env["walk_reward_v3"] = True
     return start, end, env, course
 
 
@@ -633,8 +660,9 @@ def run(args, server=False):
     start, end, env, course = configure(args, ckpt, server)
     toy_objective = TOY_CORRIDOR_OBJECTIVE if args.toy_corridor else TOY_OBJECTIVE
     if args.precision_walk:
-        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE, PERIOD, LEVELS
-        toy_objective = OBJECTIVE if args.walk_reward_v2 else LEGACY_OBJECTIVE
+        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE, PERIOD, LEVELS, V3_LEVELS, V3_OBJECTIVE
+        toy_objective = V3_OBJECTIVE if args.precision_walk_v3 else (
+            OBJECTIVE if args.walk_reward_v2 else LEGACY_OBJECTIVE)
     if (args.resume and env["terrain"] == "toys"
             and ckpt.get("training", {}).get("toy_objective") != toy_objective):
         raise ValueError(f"Toy reward and map targets changed. Use --init-from {source} with a new --out directory")
@@ -654,7 +682,7 @@ def run(args, server=False):
         # Verify the full legacy state strictly before replacing its value MLP.
         model.load_transfer(ckpt["model"], ckpt["env"].get("command_mode", "velocity"))
     if args.fmn_toys:
-        model.enable_fmn_toys(precision_walk=args.precision_walk)
+        model.enable_fmn_toys(precision_walk=args.precision_walk, walk_reward_v3=args.precision_walk_v3)
     if args.init_from and source_fmn:
         if not args.fmn_toys:
             raise ValueError("Use toys-fmn to transfer an FMN toys checkpoint")
@@ -692,14 +720,21 @@ def run(args, server=False):
                         cuda_budget_gib=args.cuda_budget_gib, rollout_kv=args.rollout_kv,
                         level_floor=args.level_floor, tf32=args.tf32, timing_every=args.timing_every,
                         critic_memory="copy_actor", critic_memory_tag="true_step",
-                        gae_lambda=.7, max_grad_norm=3., toy_occ_weight=.2)
+                        gae_lambda=model.gae_lambda, max_grad_norm=3., toy_occ_weight=.2)
     randomization = dict(domain_randomization=domain.describe(args.dr_preset),
                          vision_randomization=vision_dr.describe(args.vision_dr))
     if args.precision_walk:
         training.update(precision_walk=True, clearance_weight=.1, period_m=PERIOD,
                         density_reference_area_m2=2.6*1.1, walk_schedule=LEVELS, segment="planar_goal")
-        randomization["waypoint_dr"] = (dict(xy_bias_m=.015, yaw_bias_rad=.015, pose_delay_ms=[0, 20, 40])
-                                        if args.dr_preset != "off" else {})
+        if args.precision_walk_v3:
+            from . import uwb
+            from .precision_terrain import PREPARATION
+            training.update(walk_reward_v3=True, walk_schedule=V3_LEVELS, walk_preparation=PREPARATION,
+                            uwb_profile=uwb.profile(), toy_occ_contrast_weight=.1)
+            waypoint_dr = uwb.profile()
+        else:
+            waypoint_dr = dict(xy_bias_m=.015, yaw_bias_rad=.015, pose_delay_ms=[0, 20, 40])
+        randomization["waypoint_dr"] = waypoint_dr if args.dr_preset != "off" else {}
     options = {}
     if args.engine == "isaaclab":
         training.update(lab_tof=args.lab_tof, lab_graph=args.lab_graph, lab_fused_tof=args.lab_fused_tof)
@@ -720,7 +755,7 @@ def run(args, server=False):
         print(f"T1 precision-walk | {toy_objective} | {mode} | out={args.out} | "
               f"{args.num_envs} x {args.steps} | PPO {args.epochs} x {args.minibatches} | "
               f"CUDA budget={limit}", file=sys.stderr, flush=True)
-        if args.resume and not args.walk_reward_v2:
+        if args.resume and toy_objective == LEGACY_OBJECTIVE:
             print("Resuming V1 rewards. For a separate V2 run use ./t1.sh lab precision-walk-v2 "
                   "--fresh or --init-from <V1 checkpoint>.", file=sys.stderr, flush=True)
     print(json.dumps(cfg, default=str), file=sys.stderr, flush=True)
@@ -880,11 +915,11 @@ def main(argv=None):
         p.description = (f"Direct velocity training on {direct}. Defaults to paper, 1024 environments, "
                          "deploy and V25, 50000 updates.")
     args = p.parse_args(argv)
-    if args.precision_walk or args.precision_walk_v2:
+    if args.precision_walk or args.precision_walk_v2 or args.precision_walk_v3:
         args.fmn_toys = True
         if args.out == p.get_default("out"):
-            args.out = Path("runs/t1_lab31_precision-walk-v2" if args.precision_walk_v2
-                            else "runs/t1_lab31_precision-walk")
+            suffix = "-v3" if args.precision_walk_v3 else "-v2" if args.precision_walk_v2 else ""
+            args.out = Path("runs/t1_lab31_precision-walk" + suffix)
     if args.fmn_toys:
         if shortcut:
             p.error("Use ./t1.sh toys-fmn or server --fmn-toys")

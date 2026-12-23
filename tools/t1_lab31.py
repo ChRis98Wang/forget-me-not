@@ -169,7 +169,12 @@ def check_smoke(task, out):
     if (cfg["engine"], env["terrain"], env["command_mode"], env["camera"], env["vision_dr"]) != (
             "isaaclab", terrain, mode, "tof_v25", "v25"):
         raise ValueError(f"Unexpected environment for {task} in {out}")
-    walk = task in ("precision-walk", "precision-walk-v2")
+    walk = task in ("precision-walk", "precision-walk-v2", "precision-walk-v3")
+    v3 = task == "precision-walk-v3"
+    if v3:
+        if (not env.get("walk_reward_v3") or cfg.get("toy_objective") != "omni_footprint_v3"
+                or not 1 < cfg.get("cuda_budget_gib", 0) <= 20 or not cfg.get("waypoint_dr")):
+            raise ValueError(f"Expected V3 walk with UWB and a CUDA budget in {out}")
     if task == "precision-walk-v2":
         if not env.get("walk_reward_v2"):
             raise ValueError(f"V2 smoke loaded an older reward in {out}")
@@ -177,7 +182,8 @@ def check_smoke(task, out):
             raise ValueError(f"Missing or invalid precision walk V2 CUDA budget in {out}")
     if walk and not (
             cfg.get("fmn_toys") and env.get("precision_walk") and cfg.get("replay") == "packed"
-            and cfg.get("toy_objective") == ("omni_footprint_v2" if env.get("walk_reward_v2") else "omni_footprint_v1")
+            and cfg.get("toy_objective") == ("omni_footprint_v3" if v3 else
+                    "omni_footprint_v2" if env.get("walk_reward_v2") else "omni_footprint_v1")
             and env.get("adaptive_speed")
             and cfg.get("critic_memory_tag") == "true_step" and not env.get("toy_corridor")):
         raise ValueError(f"Expected omni precision walk in {out}")
@@ -206,7 +212,10 @@ def check_smoke(task, out):
                 or (mode == "waypoint" and "waypoint_hits" not in row)
                 or (walk and (not math.isfinite(row.get("clearance_loss", math.inf))
                     or "segments" not in row or "goal_outside_fov_rate" not in row))
-                or ((walk or task == "toys-fmn") and (row.get("toy_count") != 16
+                or (v3 and (not 0 < row.get("uwb_age_ms", 0) <= 181
+                    or not all(math.isfinite(row.get(key, math.inf)) for key in
+                               ("uwb_error_mm", "toy_clean_progress", "toy_occ_contrast"))))
+                or ((walk or task == "toys-fmn") and (row.get("toy_count") != (2 if v3 else 16)
                     or row.get("ppo_steps") != row.get("ppo_planned_steps")
                     or not math.isfinite(row.get("first_minibatch_kl", math.inf))))
                 or (terrain == "toys" and "toy_events" not in row)):
@@ -224,7 +233,7 @@ def main():
                            help="allow testing drivers 580.65.06 through versions below 595.58.03")
     commands.add_parser("probe", help="execute Torch and Warp on one selected GPU")
     check = commands.add_parser("check-smoke", help="validate an isolated T1 smoke run")
-    check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2", "stairs-velocity", "toys-velocity"))
+    check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2", "precision-walk-v3", "stairs-velocity", "toys-velocity"))
     check.add_argument("out", type=Path)
     args = parser.parse_args()
     if args.command == "check-smoke":

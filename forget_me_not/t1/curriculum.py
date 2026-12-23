@@ -30,11 +30,14 @@ class Curriculum:
     last_window_level: int | None = None
     level_floor: int | None = None
     precision_walk: bool = False
+    walk_reward_v3: bool = False
 
     @property
     def min_level(self):
         if self.level_floor is not None:
             return self.level_floor
+        if self.walk_reward_v3:
+            return 0
         return min(TOY_PREP) if self.toy_warmup else 0
 
     @property
@@ -44,8 +47,10 @@ class Curriculum:
         return MAX_STAIR_LEVEL if self.challenge in STAIRS else len(DIFFICULTIES) - 1
 
     def __post_init__(self):
-        if self.precision_walk and (self.challenge != "toys" or self.min_level < 4):
-            raise ValueError("Precision walking requires a toy floor of L4 or higher")
+        if self.walk_reward_v3 and not self.precision_walk:
+            raise ValueError("V3 preparation requires precision walking")
+        if self.precision_walk and (self.challenge != "toys" or self.min_level < (0 if self.walk_reward_v3 else 4)):
+            raise ValueError("Precision walking needs toy levels from L4 (L0 for V3)")
         if self.challenge == "toys" and self.level in TOY_PREP:
             self.toy_warmup = True
         if self.toy_warmup and self.challenge != "toys":
@@ -108,7 +113,10 @@ class Curriculum:
         self.wins = self.attempts = 0
 
     def state(self):
-        return asdict(self)
+        result = asdict(self)
+        if not self.walk_reward_v3:
+            result.pop("walk_reward_v3")
+        return result
 
 
 class EpisodeTracker:
@@ -175,8 +183,8 @@ class EpisodeTracker:
                 result.update(toy_count=toy_count(c.level), window_size=c.window,
                               window_arrivals=c.arrivals, window_gentle=c.gentle_arrivals)
                 if c.precision_walk:
-                    from .precision_terrain import LEVELS
-                    count, cap = LEVELS[c.level]
+                    from .precision_terrain import V3_LEVELS
+                    count, cap = V3_LEVELS[c.level]
                     result.update(toy_count=count, speed_cap_mps=min(cap, self.config["waypoint_forward_cap"]))
                     result.pop("return_rate", None)
                 if c.last_arrival_rate is not None:

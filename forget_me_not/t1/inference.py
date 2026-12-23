@@ -73,9 +73,12 @@ class T1Controller:
         precision = env.get("precision_walk", ckpt.get("training", {}).get("precision_walk", False))
         cap = env.get("waypoint_forward_cap")
         if precision and cap is not None:
-            from .precision_terrain import LEVELS
+            from .precision_terrain import LEVELS, V3_LEVELS
             level = (ckpt.get("curriculum") or {}).get("level", 4)
-            cap = min(cap, LEVELS[level][1])
+            levels = V3_LEVELS if env.get("walk_reward_v3") else LEVELS
+            if level not in levels:
+                raise ValueError("Unknown precision walking level in checkpoint")
+            cap = min(cap, levels[level][1])
         return cls(model, device=device, frequency=env["frequency"], duty=env["duty"],
                    stable=env.get("stable", False), speed=env.get("speed", .2),
                    stair_velocity=env.get("stair_velocity", False),
@@ -208,12 +211,17 @@ class T1Controller:
             torch.as_tensor(command[None], dtype=torch.float32, device=self.device),
             depth, torch.tensor([fresh], device=self.device), self.memory,
         )
-        action = gait.clipped_action(mean[0].cpu().numpy())
+        raw_action = mean[0].cpu().numpy()
+        if not np.isfinite(raw_action).all():
+            raise FloatingPointError("Non-finite policy action. Reset the controller before restarting")
+        action = gait.clipped_action(raw_action)
         if self.precision_walk:
             ref = gait.walk_reference(next_state, cmd3, self.frequency, self.duty)
             angles = np.clip(ref + gait.SCALE * action, gait.LIMITS[:, 0], gait.LIMITS[:, 1])
         else:
             angles = gait.targets(next_state, action, self.frequency, self.duty)
+        if not np.isfinite(angles).all():
+            raise FloatingPointError("Non-finite joint target. Reset the controller before restarting")
         self.prev, self.state, self.memory = action, next_state, memory
         self._depth, self.depth_time_s, self.time_s = depth, stamp, time_s
         return angles

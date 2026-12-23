@@ -9,7 +9,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from forget_me_not.t1.depth import V25_HFOV, camera_pose  # noqa: E402
-from forget_me_not.t1.precision_terrain import CELLS, LEVELS, PERIOD, SHAPES, sample_scene  # noqa: E402
+from forget_me_not.t1.precision_terrain import CELLS, V3_LEVELS, PERIOD, SHAPES, sample_scene  # noqa: E402
 
 INK, MUTED, TEAL, ORANGE = "#122b41", "#526e80", "#007d73", "#bd4a16"
 NAMES = {"elbow": "L 形", "tee": "T 形", "step": "双层台阶", "zigzag": "错位积木",
@@ -100,7 +100,7 @@ def detail(parts, name, x, y):
 
 
 def render(level=4, seed=42):
-    density, speed = LEVELS[level]
+    density, speed = V3_LEVELS[level]
     sampled = list(objects(*sample_scene(np.random.default_rng(seed), level)))
     pieces = np.concatenate(sampled)
     compound = sum(len(obj) > 1 for obj in sampled)
@@ -165,7 +165,7 @@ def render(level=4, seed=42):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--level", type=int, choices=tuple(LEVELS), default=4)
+    parser.add_argument("--level", type=int, choices=tuple(V3_LEVELS), default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path, default=Path("precision.svg"))
     args = parser.parse_args()

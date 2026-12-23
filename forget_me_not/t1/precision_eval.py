@@ -14,11 +14,20 @@ import mujoco
 import numpy as np
 import torch
 
-from . import challenges, depth, domain, gait, lab_tof, route, vision_dr, waypoint
+from . import challenges, depth, domain, gait, lab_tof, route, uwb, vision_dr, waypoint
 from .env import T1Env, _CAMERA_STEPS, _scene
 from .inference import T1Controller
-from .precision_terrain import LEVELS, PERIOD, sample_scene
+from .precision_terrain import LEVELS, V3_LEVELS, PERIOD, sample_scene
 from .precision_walk import RADIUS
+
+
+def localization_mode(mode, config, preset):
+    """Allow matched trials varying only localization, independent of physics."""
+    if mode != "auto":
+        return mode
+    if preset == "off":
+        return "ideal"
+    return "uwb" if config.get("walk_reward_v3") else "legacy"
 
 
 def _world(seed, level, preset):
@@ -80,7 +89,8 @@ def _camera(seed, enhanced, layout, mount, pitch, observe=None):
 
 
 @torch.no_grad()
-def trial(controller, seed, level, preset, direction, distance, mount=None, pitch=None, *, observer=None):
+def trial(controller, seed, level, preset, direction, distance, mount=None, pitch=None, *,
+          observer=None, localization="legacy", depth_mode="normal"):
     if not .2 <= distance <= 2.6 or not math.isfinite(direction):
         raise ValueError("Expected distance in [0.2, 2.6] m and finite azimuth degrees")
     env, layout = _world(seed, level, preset)
@@ -89,11 +99,21 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
                      observe=observer.exposure if observer is not None else None)
     controller.reset()
     rng = np.random.default_rng([seed, 0x5701])
-    delay = int(rng.integers(3)) if env.dr else 0
-    bias = rng.uniform(-.015, .015, 3) if env.dr else np.zeros(3)
+    legacy = localization == "legacy" and env.dr is not None
+    delay = int(rng.integers(3)) if legacy else 0
+    bias = rng.uniform(-.015, .015, 3) if legacy else np.zeros(3)
     history = deque(maxlen=delay+1)
     previous = None
     start = d.qpos[:2].copy()
+    locator = None
+    if localization == "uwb":
+        locator = uwb.SimUWB(1, "cpu", seed)
+        locator.reset(torch.tensor([0]), torch.tensor(start[None], dtype=torch.float32))
+    elif localization not in ("legacy", "ideal"):
+        raise ValueError("Unknown localization mode")
+    if depth_mode not in ("normal", "far") or (observer is not None and depth_mode != "normal"):
+        raise ValueError("Depth ablations are only available in evaluation")
+    ages, errors = [], []
     mat = d.xmat[env._base].reshape(3, 3)
     heading = math.atan2(mat[1, 0], mat[0, 0])
     bearing = heading + math.radians(direction)
@@ -104,19 +124,32 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
     for i in range(math.ceil(deadline/gait.DT)):
         r = d.xmat[env._base].reshape(3, 3)
         xy = d.qpos[:2].copy()
-        history.append(np.array([*xy, math.atan2(r[1, 0], r[0, 0])]))
-        pose = history[0] + bias
+        yaw = math.atan2(r[1, 0], r[0, 0])
+        if locator is not None:
+            fix, head = locator.observe(torch.as_tensor(xy[None], dtype=torch.float32),
+                                        torch.tensor([yaw]), reset=(i == 0))
+            pose = np.array([*fix[0].numpy(), head.item()])
+            ages.append(locator.age_s.item())
+            errors.append(float(np.linalg.norm(pose[:2] - xy)))
+        else:
+            history.append(np.array([*xy, yaw]))
+            pose = history[0] + bias
         cmd = waypoint.encode(np, pose[:2], pose[2], goal, heading, deadline-i*gait.DT)
         sensor = gait.proprio(d.qvel[3:6], -r[2], d.qpos[domain.DOF+1], d.qvel[domain.DOF],
                               controller.prev, controller.state)
         if env.dr:
             noisy, previous = domain.feedback(np, env.dr_state, np.array([i]), sensor[None], previous)
             sensor = noisy[0]
+        frame = camera(env, r)
+        if frame and depth_mode == "far":
+            # Preserve 10 Hz timestamps and policy updates, erase only the geometry.
+            frame["depth_m"] = np.full_like(frame["depth_m"], depth.FAR)
         issued = controller.step(time_s=i*gait.DT, command=cmd, omega=sensor[:3], gravity=sensor[3:6],
-                                 q=sensor[6:18]+gait.HOME, qd=sensor[18:30], **camera(env, r))
+                                 q=sensor[6:18]+gait.HOME, qd=sensor[18:30], **frame)
         if observer is not None:
             # All overlays and logs describe the state that produced this action.
-            observer.tick(env, goal, heading, cmd, issued, controller.depth_time_s)
+            extra = {"uwb_fix": (pose, ages[-1], errors[-1])} if locator is not None else {}
+            observer.tick(env, goal, heading, cmd, issued, controller.depth_time_s, **extra)
         env._physics(issued)
         env.steps += 1
         if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
@@ -134,10 +167,13 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
         if error <= RADIUS:
             result = "arrived"
             break
-    return dict(seed=seed, direction_deg=direction, result=result, steps=env.steps,
+    summary = dict(seed=seed, direction_deg=direction, result=result, steps=env.steps,
                 clean_success=result == "arrived" and env.toy_count == 0 and env.toy_peak <= challenges.TOY_THRESHOLD,
                 distance_m=distance-best, path_m=path, final_error_m=error,
                 toy_events=env.toy_count, peak_n=env.toy_peak)
+    if ages:
+        summary.update(uwb_age_ms=float(np.mean(ages)*1000), uwb_error_mm=float(np.mean(errors)*1000))
+    return summary
 
 
 def summarize(rows):
@@ -160,7 +196,10 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=2027)
     p.add_argument("--directions", nargs="+", type=float, default=[0, 90, 180, -90])
     p.add_argument("--distance", type=float, default=1.5)
-    p.add_argument("--level", type=int, choices=LEVELS)
+    p.add_argument("--level", type=int, choices=V3_LEVELS)
+    p.add_argument("--localization", choices=("auto", "uwb", "ideal"), default="auto")
+    p.add_argument("--depth-mode", choices=("normal", "far"), default="normal",
+                   help="far replaces every frame with no-return depth, preserving its timing")
     p.add_argument("--dr-preset", choices=domain.PRESETS, default="deploy", help="Physical and localization DR")
     args = p.parse_args(argv)
     if args.seeds <= 0 or args.seed < 0 or not all(map(math.isfinite, args.directions)):
@@ -170,9 +209,11 @@ def main(argv=None):
     torch.set_num_threads(1)
     ckpt = torch.load(args.checkpoint, map_location="meta", weights_only=True)
     env = ckpt["env"]
-    level = args.level or (ckpt.get("curriculum") or {}).get("level")
-    if not env.get("precision_walk") or env.get("camera") != "tof_v25" or level not in LEVELS:
-        p.error("Expected a V25 precision walk checkpoint with level 4..9")
+    level = args.level if args.level is not None else (ckpt.get("curriculum") or {}).get("level")
+    levels = V3_LEVELS if env.get("walk_reward_v3") else LEVELS
+    if not env.get("precision_walk") or env.get("camera") != "tof_v25" or level not in levels:
+        p.error("Expected V25 precision walk with L4..9 or V3 with L0..9")
+    mode = localization_mode(args.localization, env, args.dr_preset)
     controller = T1Controller.from_checkpoint(args.checkpoint)
     import warp as wp
     if hasattr(wp, "LOG_WARNING"):
@@ -186,12 +227,13 @@ def main(argv=None):
     emit("config", dict(checkpoint=str(args.checkpoint), iteration=ckpt.get("iteration"),
                         level=level, dr_preset=args.dr_preset, distance_m=args.distance,
                         speed_mps=.2, radius_m=RADIUS, physics="native_mujoco_cpu",
-                        camera="warp_cpu_v25_full_ramp", enhanced=controller.enhanced_tof))
+                        camera="warp_cpu_v25_full_ramp", enhanced=controller.enhanced_tof,
+                        localization=mode, depth_mode=args.depth_mode))
     for direction in args.directions:
         rows = []
         for seed in range(args.seed, args.seed+args.seeds):
             row = trial(controller, seed, level, args.dr_preset, direction, args.distance,
-                        env.get("mount"), env.get("pitch_deg"))
+                        env.get("mount"), env.get("pitch_deg"), localization=mode, depth_mode=args.depth_mode)
             rows.append(row)
             emit("trial", row)
         emit("sector", summarize(rows))

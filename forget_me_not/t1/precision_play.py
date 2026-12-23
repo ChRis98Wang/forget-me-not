@@ -62,7 +62,7 @@ class Recorder:
         self.depth = reduced[0].numpy().copy()
         self.fresh = True
 
-    def tick(self, env, goal, heading, cmd, issued, stamp):
+    def tick(self, env, goal, heading, cmd, issued, stamp, *, uwb_fix=None):
         now = env.steps * gait.DT
         d = env.data
         base = d.qpos[:2].copy()
@@ -80,6 +80,10 @@ class Recorder:
                           base_xy=base, base_yaw=math.atan2(rotation[1, 0], rotation[0, 0]),
                           goal_xy=goal.copy(), goal_yaw=heading, target_rad=issued.copy(),
                           toy_events=env.toy_count, peak_n=env.toy_peak)
+            if uwb_fix is not None:
+                pose, age, error = uwb_fix
+                sample.update(uwb_xy=pose[:2].copy(), heading_estimate=pose[2], uwb_time_s=round((now-age)/gait.DT)*gait.DT,
+                              uwb_age_ms=age*1000, uwb_error_mm=error*1000)
             for name, value in sample.items():
                 self.rows[name].append(value)
         if self.sinks and env.steps % (50 // self.args.fps) == 0:
@@ -87,7 +91,7 @@ class Recorder:
                 from .precision_view import Canvas
                 self.canvas = Canvas(env.model)
             rgb = self.canvas.draw(env, self.args, self.trial, goal, heading, cmd, self.raw, self.depth,
-                                   now, stamp, self.source_time, self.fresh, self.frozen)
+                                   now, stamp, self.source_time, self.fresh, self.frozen, uwb_fix)
             self.sinks = [send for send in self.sinks if send(rgb)]
             if not self.sinks and not self.args.data:
                 raise WindowClosed
@@ -99,7 +103,8 @@ class Recorder:
         for self.trial, direction in enumerate(args.directions):
             try:
                 row = ev.trial(controller, args.seed, args.level, args.dr_preset, direction,
-                               args.distance, config.get("mount"), config.get("pitch_deg"), observer=self)
+                               args.distance, config.get("mount"), config.get("pitch_deg"), observer=self,
+                               localization=args.localization)
                 results.append(row)
                 print(json.dumps(row, allow_nan=False), flush=True)
             except WindowClosed:
@@ -111,7 +116,9 @@ class Recorder:
         if args.data:
             metadata = dict(level=args.level, seed=args.seed, dr_preset=args.dr_preset,
                             checkpoint=args.checkpoint.name, iteration=args.iteration, trials=results,
-                            enhanced=controller.enhanced_tof, step_s=gait.DT)
+                            enhanced=controller.enhanced_tof, step_s=gait.DT, localization=args.localization)
+            if args.localization == "uwb":
+                metadata["uwb"] = ev.uwb.profile()
             with args.data.open("xb") as stream:
                 np.savez_compressed(stream, **self.rows, metadata=json.dumps(metadata, allow_nan=False))
 
@@ -121,7 +128,9 @@ def main(argv=None):
     p.add_argument("checkpoint", type=Path, nargs="?",
                    default=Path("runs/t1_lab31_precision-walk-v2/latest.pt"))
     p.add_argument("--seed", type=int, default=2027)
-    p.add_argument("--level", type=int, choices=ev.LEVELS)
+    p.add_argument("--level", type=int, choices=ev.V3_LEVELS)
+    p.add_argument("--localization", choices=("auto", "uwb", "ideal"), default="auto",
+                   help="Default to checkpoint localization, with ideal pose for --dr-preset off")
     p.add_argument("--directions", type=float, nargs="+", default=[0.],
                    help="Independent bearings in degrees, positive left. Example: 0 90 180 -90")
     p.add_argument("--distance", type=float, default=1.5, help="Goal distance in metres [0.2, 2.6]")
@@ -152,9 +161,12 @@ def main(argv=None):
     ckpt = torch.load(args.checkpoint, weights_only=True, map_location="meta")
     config = ckpt["env"]
     args.iteration = ckpt.get("iteration")
-    args.level = args.level or (ckpt.get("curriculum") or {}).get("level")
-    if not config.get("precision_walk") or config.get("camera") != "tof_v25" or args.level not in ev.LEVELS:
-        p.error("Expected a V25 precision-walk checkpoint with level 4..9")
+    if args.level is None:
+        args.level = (ckpt.get("curriculum") or {}).get("level")
+    levels = ev.V3_LEVELS if config.get("walk_reward_v3") else ev.LEVELS
+    if not config.get("precision_walk") or config.get("camera") != "tof_v25" or args.level not in levels:
+        p.error("Expected V25 precision walk with L4..9 or V3 with L0..9")
+    args.localization = ev.localization_mode(args.localization, config, args.dr_preset)
     controller = ev.T1Controller.from_checkpoint(args.checkpoint)
     for path in (args.video, args.data):
         if path:

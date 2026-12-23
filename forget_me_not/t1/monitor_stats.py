@@ -36,9 +36,10 @@ COURSE = ("level", "promotion_threshold", "promotion_streak", "last_window_rate"
           "last_window_level", "window_episodes", "window_wins", "stair_height_cm",
           "toy_count", "window_size")
 LATEST = ("total_samples", "peak_cuda_mib", "device_used_mib", "vision_ramp")
+WALK_OBJECTIVES = ("omni_footprint_v1", "omni_footprint_v2", "omni_footprint_v3")
 SETUP_CHOICES = {"engine": ("mujoco", "mjx-warp", "isaaclab"), "lab_tof": ("v25", "enhanced"),
                  "profile": ("paper", "small"), "toy_objective": ("footprint_v1", "footprint_v2", "footprint_v3",
-                                                                      "omni_footprint_v1", "omni_footprint_v2"),
+                                                                      *WALK_OBJECTIVES),
                  "dr_preset": ("off", "deploy", "wbc"), "vision_dr": ("off", "deploy", "strong", "v25")}
 
 
@@ -121,6 +122,20 @@ def _toy_trips(rows):
 def _precision_metrics(rows):
     """Pool contact exposures, including rollouts with no finished segment."""
     result = {}
+    # First contact is assigned on the actual tick, not at segment completion.
+    # More than one body group can be involved in that same tick.
+    for key in ("first_front", "first_rear", "first_body"):
+        hits = [r[key] for r in rows if r.get(key) is not None]
+        if hits:
+            result[key] = int(sum(hits))
+    # UWB and clean progress are control-step means. Preserve sample weighting
+    # if the batch size changes on resume, with a fallback for older logs.
+    for key in ("uwb_age_ms", "uwb_error_mm", "toy_clean_progress"):
+        measured = [r for r in rows if r.get(key) is not None]
+        if measured:
+            result[key] = (_weighted_mean(measured, key, "rollout_samples")
+                           if all((r.get("rollout_samples") or 0) > 0 for r in measured)
+                           else _mean(measured, key))
     # Score only the default 512 x 64 workload with the full 20 GiB budget.
     # Charge failed rounds and KL rejections to wall time without crediting
     # them as completed 8-step PPO updates. Never compare them to 65k runs.
@@ -148,6 +163,8 @@ def _precision_metrics(rows):
             result[metric] = ratio(scale * result[hits], result[exposure])
     for key in ("clean_distance_m", "clearance_loss", "clearance_mae_mm",
                 "mean_target_speed_mps", "mean_measured_speed_mps", "goal_outside_fov_rate",
+                "toy_occ_front_positive_rate", "toy_occ_front_pred_rate",
+                "toy_occ_near_positive_rate", "toy_occ_near_pred_rate",
                 "clearance_risk_precision", "clearance_risk_recall"):
         value = _mean(rows, key)
         if value is not None:
@@ -377,6 +394,13 @@ def summarize(rows, config, fallback_target=None):
     terrain, mode = _task(config)
     course = config.get("course") or {}
     setup = _setup(config)
+    # Some old or copied logs only carry the objective, course or walk counters.
+    # Generic toy waypoints and the unrelated footprint_v3 remain round trips.
+    if (setup.get("precision_walk") or setup.get("toy_objective") in WALK_OBJECTIVES
+            or course.get("precision_walk") is True
+            or any("walk_resets" in rows[k] for k in steps[-10:])):
+        setup["precision_walk"] = True
+        terrain, mode = "toys", "waypoint"
     windows = {}
     for w in WINDOWS:
         lo = bisect_right(steps, step-w)
@@ -414,6 +438,8 @@ def summarize(rows, config, fallback_target=None):
     cutoff.update(_benchmark([row]))
     if setup.get("precision_walk"):
         cutoff.update(_precision_metrics([row]))
+        if "toy_first_hits" in row:
+            cutoff["toy_first_hits"] = row["toy_first_hits"]
     cutoff.update(_toy_trips([row]))
     event = _event(row, "successes", "success_rate")
     if event:

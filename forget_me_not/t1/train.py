@@ -365,7 +365,7 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
         from .lab_gae import lab_advantages
         estimate = lab_advantages
     gae = estimate(batch["reward"], batch["value"], bootstrap, batch["done"],
-                   lam=.7 if model.fmn_toys else .95)
+                   lam=model.gae_lambda if model.fmn_toys else .95)
     batch["returns"] = gae + batch["value"]
     batch["adv"] = (gae - gae.mean()) / gae.std(unbiased=False).clamp_min(1e-6)
     return initial, batch
@@ -441,7 +441,7 @@ def toy_map_loss(pred, target, pose, fresh):
                       map_valid=fresh.float().mean())
 
 
-def occupancy_loss(logits, height, pose, fresh):
+def occupancy_loss(logits, height, pose, fresh, *, contrast=False):
     """Classify toy cells from h_k. Simulation labels are training targets only."""
     valid = fresh[..., None]
     occupied = (height - (.4 - pose[..., 2:3])) > .0125
@@ -451,11 +451,26 @@ def occupancy_loss(logits, height, pose, fresh):
     loss = (err * (1. + 3.*occupied)).mean(-1)
     loss = ((loss*fresh).sum(0) / fresh.sum(0).clamp_min(1)).mean()
     stats = {"toy_occ_loss": loss}
+    spatial = []
     for zone, cells in (("near", slice(0, 54)), ("front", slice(54, 81))):
         pred = (logits[..., cells].detach() > 0) & valid
         target = occupied[..., cells] & valid
         for label, mask in (("tp", pred & target), ("pred", pred), ("target", target)):
             stats[f"occ_{zone}_{label}"] = mask.float().mean()
+        if contrast:
+            # A frame-wide bias or a constant per-zone prediction cannot
+            # improve this term. Compare occupied vs free cells only in
+            # mixed, fresh frames. Keep the original calibrated BCE above.
+            x = logits[..., cells]
+            x = x - x.mean(-1, keepdim=True)
+            free = ~target & valid
+            positives, negatives = target.sum(-1), free.sum(-1)
+            mixed = (positives > 0) & (negatives > 0)
+            score = .5 * ((F.softplus(-x)*target).sum(-1)/positives.clamp_min(1)
+                          + (F.softplus(x)*free).sum(-1)/negatives.clamp_min(1))
+            spatial.append(((score*mixed).sum(0)/mixed.sum(0).clamp_min(1)).mean())
+    if contrast:
+        stats["toy_occ_contrast"] = torch.stack(spatial).mean()
     return loss, stats
 
 
@@ -518,8 +533,11 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
         loss = loss + 6.*aux
         stats.update(metrics, loss=loss)
     if model.fmn_toys:
-        occ, metrics = occupancy_loss(out["toy_logits"], batch["height"], batch["pose"], batch["fresh"])
+        occ, metrics = occupancy_loss(out["toy_logits"], batch["height"], batch["pose"], batch["fresh"],
+                                      contrast=model.walk_reward_v3)
         loss = loss + .2*occ
+        if model.walk_reward_v3:
+            loss = loss + .1*metrics["toy_occ_contrast"]
         stats.update(metrics, loss=loss)
         if model.precision_walk:
             clearance, metrics = clearance_loss(out["clearance_frames"], batch["clearance"], schedule)
@@ -693,6 +711,9 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
             for key, metric in (("pred", "precision"), ("target", "recall")):
                 denom = stats.pop(f"occ_{zone}_{key}")
                 stats[f"toy_occ_{zone}_{metric}"] = tp / denom.clamp_min(1.e-9)
+                if "map_valid" in stats:
+                    name = "pred" if key == "pred" else "positive"
+                    stats[f"toy_occ_{zone}_{name}_rate"] = denom / stats["map_valid"].clamp_min(1.e-9)
     if "toy_events" in batch:
         tp, actual = stats.pop("map_tp"), stats.pop("map_true")
         stats.update(toy_map_precision=tp/stats.pop("map_found").clamp_min(1.e-9),
@@ -724,6 +745,11 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
                      clean_distance_m=batch["clean_distance_m"].mean())
         for key in ("front_landings", "front_unsafe", "rear_hits", "distance_m"):
             stats[key] = batch[key].sum()
+        if model.walk_reward_v3:
+            for key in ("first_front", "first_rear", "first_body"):
+                stats[key] = batch[key].sum()
+            for key in ("uwb_age_ms", "uwb_error_mm", "toy_clean_progress"):
+                stats[key] = batch[key].mean()
         if "blind_segment" in batch:
             blind, wins = batch["blind_segment"].sum(), batch["blind_success"].sum()
             stats.update(out_of_fov_segments=blind, out_of_fov_wins=wins,

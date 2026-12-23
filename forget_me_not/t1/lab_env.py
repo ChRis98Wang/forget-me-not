@@ -78,10 +78,16 @@ class LabEnv:
             walk.init(self.task, device, seed)
             allocate(torch.float32, layout=(terrain.SLOTS, 5), goal=(2,), goal_yaw=(), twist=(3,),
                      length=(), best=(), remaining=(),
-                     cap=(), cmd_hist=(3, 3), cmd_bias=(3,), since_landing=(2,), clean_distance=())
+                     cap=(), since_landing=(2,), clean_distance=())
             allocate(torch.bool, initial_blind=(), dirty=(), touched=(2,), rear_active=(2,))
             allocate(torch.int32, toy_object=(terrain.SLOTS,), air=(2,), walk_level=())
-            allocate(torch.long, cmd_delay=())
+            if self.task.walk_reward_v3:
+                from .uwb import SimUWB
+                self.task.uwb = SimUWB(count, device, seed, randomized=self.dr is not None)
+                allocate(torch.float32, prev_soles=(4, 3), adjust_ticks=())
+            else:
+                allocate(torch.float32, cmd_hist=(3, 3), cmd_bias=(3,))
+                allocate(torch.long, cmd_delay=())
         elif self.task.waypoint:
             self.wp_rng = [waypoint.generator(seed+i) for i in range(count)]
             self.paths = np.zeros((count, waypoint.COUNT+1, 2), np.float32)

@@ -100,11 +100,15 @@ class T1Policy(nn.Module):
                                     nn.Linear(256, 128), nn.ELU(), nn.Linear(128, 1))
         self.register_buffer("scale", torch.tensor([.25] * 3 + [1.] * 15 + [.05] * 12 + [1.] * 14))
 
-    def enable_fmn_toys(self, *, precision_walk=False):
+    def enable_fmn_toys(self, *, precision_walk=False, walk_reward_v3=False):
         """Attach training modules only. The deployable actor and its state stay identical."""
         from .fmn_value import build_critic
         if self.command_mode != "waypoint":
             raise ValueError("FMN toys requires a 5D waypoint")
+        if walk_reward_v3 and not precision_walk:
+            raise ValueError("V3 requires precision walking")
+        self.walk_reward_v3 = walk_reward_v3
+        self.gae_lambda = .90 if walk_reward_v3 else .70
         self.critic = build_critic(actor_config(self.profile), self.command_dim)
         self.toy_occ = nn.Linear(self.actor.memory_dim, 81)
         # Start near the observed sparse L0 prior. Keep a gradient to h_k at step one.

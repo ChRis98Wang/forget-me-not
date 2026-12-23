@@ -7,7 +7,7 @@ import math
 import torch
 
 from . import challenges, gait, waypoint
-from .precision_terrain import LEVELS
+from .precision_terrain import PREPARATION, V3_LEVELS
 
 RADIUS = .16
 NEAR_RANGE = .022
@@ -25,14 +25,20 @@ def init(task, device, seed):
     task.half_y = torch.tensor([.022, .022, .015, .015], device=device)
 
 
-def goals(task, xy, yaw, cap):
-    """Draw arbitrary targets in the entire plane, independent of camera visibility."""
+def goals(task, xy, yaw, cap, level=4):
+    """Start with short, forward goals. L4+ samples the original full plane."""
     r = torch.rand((6, len(xy)), device=xy.device, generator=task.goal_rng)
     # Include long straight legs alongside arbitrary azimuth changes. Heading can
     # stay fixed, converge to travel direction or be independent of travel.
-    az = yaw + torch.where(r[0] < .25, .45, math.pi)*(2*r[1]-1.)
-    angle = torch.where(r[2] < .40, yaw, torch.where(r[2] < .65, az, yaw + (2*r[3]-1.)*math.pi))
-    distance = 1. + 3.6*r[4]
+    if level in PREPARATION:
+        lo, hi, degrees = PREPARATION[level]
+        az = yaw + math.radians(degrees)*(2*r[1]-1.)
+        angle = yaw if level < 2 else torch.where(r[2] < .5, yaw, az)
+        distance = lo + (hi-lo)*r[4]
+    else:
+        az = yaw + torch.where(r[0] < .25, .45, math.pi)*(2*r[1]-1.)
+        angle = torch.where(r[2] < .40, yaw, torch.where(r[2] < .65, az, yaw + (2*r[3]-1.)*math.pi))
+        distance = 1. + 3.6*r[4]
     target = xy + distance[:, None]*torch.stack((az.cos(), az.sin()), -1)
     pace = task.speed + (cap-task.speed)*r[5]
     blind = (az-yaw).cos() < math.cos(math.radians(56.))
@@ -42,29 +48,43 @@ def goals(task, xy, yaw, cap):
 def reset(task, s, ids, starts, level, randomized):
     n = len(ids)
     device = ids.device
-    cap = min(LEVELS[level][1], task.waypoint_forward_cap)
+    cap = min(V3_LEVELS[level][1], task.waypoint_forward_cap)
     s["cap"][ids] = cap
     s["walk_level"][ids] = level
     xy = starts[:, :2]
     yaw = 2.*torch.atan2(starts[:, 6], starts[:, 3])
-    goal, angle, distance, seconds, blind = goals(task, xy, yaw, cap)
+    goal, angle, distance, seconds, blind = goals(task, xy, yaw, cap, level)
     s["initial_blind"][ids] = blind
     for key, value in (("goal", goal), ("goal_yaw", angle), ("best", distance),
                        ("length", distance), ("remaining", seconds)):
         s[key][ids] = value
-    # Model imperfect local waypoint estimation in addition to the regular
-    # sensor DR. Keep a single bias for this environment, never the reward.
-    noise = torch.rand((n, 4), device=device, generator=task.goal_rng) if randomized else torch.full(
-        (n, 4), .5, device=device)
-    s["cmd_bias"][ids] = (2*noise[:, :3]-1)*.015
-    s["cmd_delay"][ids] = (noise[:, 3]*3.).long() if randomized else 0
-    s["cmd_hist"][ids] = torch.cat((xy, yaw[:, None]), -1)[:, None]
+    if task.walk_reward_v3:
+        task.uwb.reset(ids, xy)
+        s["prev_soles"][ids] = 0
+        s["adjust_ticks"][ids] = 0
+    else:
+        noise = torch.rand((n, 4), device=device, generator=task.goal_rng) if randomized else torch.full(
+            (n, 4), .5, device=device)
+        s["cmd_bias"][ids] = (2*noise[:, :3]-1)*.015
+        s["cmd_delay"][ids] = (noise[:, 3]*3.).long() if randomized else 0
+        s["cmd_hist"][ids] = torch.cat((xy, yaw[:, None]), -1)[:, None]
     for key in ("twist", "air", "touched", "rear_active", "clean_distance", "since_landing",
                 "dirty", "total", "worst"):
         s[key][ids] = 0
 
 
 def command(task, s, xyz, yaw, reset=False):
+    if task.walk_reward_v3:
+        xy, heading = task.uwb.observe(xyz[:, :2], yaw, reset=reset)
+        # Debug outputs are attached to the metrics, never the observation.
+        s["uwb_age_ms"] = task.uwb.age_s * 1000.
+        s["uwb_error_mm"] = (xy - xyz[:, :2]).norm(dim=-1) * 1000.
+        # Match T1Controller's handling of a target that has drifted past 5 m.
+        remaining = s["remaining"]
+        distance = (s["goal"]-xy).norm(dim=-1).clamp_min(waypoint.MAX_DISTANCE)
+        remaining = torch.where(remaining > 2., 2. + (remaining-2.)*(waypoint.MAX_DISTANCE/distance),
+                                remaining)
+        return waypoint.encode(task.xp, xy, heading, s["goal"], s["goal_yaw"], remaining)
     current = torch.cat((xyz[:, :2], yaw[:, None]), -1)
     if not reset:
         s["cmd_hist"] = torch.cat((current[:, None], s["cmd_hist"][:, :2]), 1)
@@ -142,8 +162,9 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
     angular = torch.exp(-((v[:, 5]-cmd[:, 2])/.65).square())
     ratio = (old-dist)/(gait.DT*target.clamp_min(.12))
     novel = (progress/(gait.DT*target.clamp_min(.12))).clamp_max(1.)
-    stall = .70*(1.-ratio/.30).clamp(0., 1.)
-    if task.walk_reward_v2:
+    if not task.walk_reward_v3:
+        stall = .70*(1.-ratio/.30).clamp(0., 1.)
+    if task.walk_reward_v2 and not task.walk_reward_v3:
         # Preserve the signed recovery signal. Standing still or revisiting
         # the same ground cannot earn translation credit. Ease this in during
         # the gait ramp so a direction reversal can pass through zero speed.
@@ -152,7 +173,6 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
         tracking = tracking * (1. - moving*lack)
         # At rest, offset even perfect heading (.35) and support (.45).
         stall = torch.lerp(stall, .85*lack, moving)
-    movement = .95*novel + .55*ratio.clamp(-1., 1.) - stall
     sync = (contacts == stance).float().mean(-1)
     soles = data.site_xpos[:, task.sites]
     foot_z = soles[..., 2]-task.radii
@@ -161,13 +181,17 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
     # Short-horizon body travel, including lateral motion. Measure touchdown
     # against the actual footprint. The preview never enters the actor.
     xy = soles[..., :2]
-    future = xy + .12*v[:, None, :2]
     # Neither a missed stance nor a loaded foot gets credit for lifting.
     # Actual landings retain their exact planar separation for the 1 cm gate.
     touch = s["toy_touch"]
-    swing_z = foot_z.masked_fill(stance | contacts | touch, -1.) if task.walk_reward_v2 else None
-    sep, ahead = clearance(torch.cat((xy, future), 1), s["layout"],
-                           rx.repeat(1, 2), ry.repeat(1, 2), swing_z=swing_z).chunk(2, 1)
+    if task.walk_reward_v3:
+        from . import precision_reward_v3 as v3
+        sep, ahead = v3.preview(s, soles, foot_z, v, rx, ry, stance, contacts, touch)
+    else:
+        future = xy + .12*v[:, None, :2]
+        swing_z = foot_z.masked_fill(stance | contacts | touch, -1.) if task.walk_reward_v2 else None
+        sep, ahead = clearance(torch.cat((xy, future), 1), s["layout"],
+                               rx.repeat(1, 2), ry.repeat(1, 2), swing_z=swing_z).chunk(2, 1)
     events, peak = s["events"], s["peak"]
     collision = (peak > challenges.TOY_THRESHOLD) | (events > 0)
     first = collision & ~s["dirty"]
@@ -190,11 +214,17 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
     rear_hits = (rear & ~s["rear_active"]).sum(-1)
     s["rear_active"] = rear.clone()
     near = .28*((NEAR_RANGE-sep)/NEAR_WIDTH).clamp(0., 1.).sum(-1)
-    look = .18*(((.024-ahead)/.05).clamp(0., 1.)*(~stance | contacts)).sum(-1)
-    impact = (1.8*events + 1.5*first + .25*collision + .55*(peak/100.).clamp(0., 2.)
-              + .5*unsafe.sum(-1) + .5*rear_hits)
+    if task.walk_reward_v3:
+        movement, tracking, foot_reward, look, impact, clean_progress = v3.shape(
+            s, target=target, ratio=ratio, novel=novel, tracking=tracking, foot_reward=foot_reward,
+            sep=sep, ahead=ahead, collision=collision, first=first, unsafe=unsafe, rear_hits=rear_hits)
+    else:
+        movement = .95*novel + .55*ratio.clamp(-1., 1.) - stall
+        look = .18*(((.024-ahead)/.05).clamp(0., 1.)*(~stance | contacts)).sum(-1)
+        impact = (1.8*events + 1.5*first + .25*collision + .55*(peak/100.).clamp(0., 2.)
+                  + .5*unsafe.sum(-1) + .5*rear_hits)
     success = hit & ~dirty
-    gate = hit.float()*1.5
+    gate = (hit & ~collision if task.walk_reward_v3 else hit).float()*1.5
     clean_bonus = success.float()*6.
     reward = (movement + .95*tracking + .35*angular + .45*sync + foot_reward
               - 6.*height_error.mean(-1) - 2.5*(1.-r[:, 2, 2]) - 15.*(xyz[:, 2]-.37).square()
@@ -217,7 +247,11 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
                    toy_events=events, toy_back_events=torch.zeros_like(events), toy_peak_n=peak,
                    toy_first_hit=first, toy_near_cost=near, toy_lookahead_cost=look,
                    toy_contact_cost=impact, toy_clean_gate=clean_bonus)
-    next_goal, angle, length, seconds, blind = goals(task, pos, yaw, s["cap"])
+    if task.walk_reward_v3:
+        metrics.update(first_front=first & touch[:, :2].any(-1), first_rear=first & rear.any(-1),
+                       first_body=first & s["toy_body_touch"], toy_clean_progress=clean_progress,
+                       uwb_age_ms=s["uwb_age_ms"], uwb_error_mm=s["uwb_error_mm"])
+    next_goal, angle, length, seconds, blind = goals(task, pos, yaw, s["cap"], level)
     s.update(goal=torch.where(hit[:, None], next_goal, goal), twist=cmd,
              initial_blind=torch.where(hit, blind, s["initial_blind"]),
              goal_yaw=torch.where(hit, angle, s["goal_yaw"]), length=torch.where(hit, length, s["length"]),

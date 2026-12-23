@@ -12,6 +12,12 @@ LEVELS = {4: (16, .35), 5: (16, .50), 6: (24, .60), 7: (32, .75),
           8: (48, .85), 9: (64, 1.)}
 LEGACY_OBJECTIVE = "omni_footprint_v1"
 OBJECTIVE = "omni_footprint_v2"
+V3_OBJECTIVE = "omni_footprint_v3"
+# V3 uses the original L4-L9 fields unmodified. Keep LEVELS as the legacy
+# contract so existing runs cannot silently enter the new preparation stages.
+V3_LEVELS = {0: (2, .20), 1: (4, .22), 2: (8, .25), 3: (12, .30), **LEVELS}
+# Minimum distance, maximum distance (m), maximum unsigned target bearing (deg).
+PREPARATION = {0: (.8, 1.2, 0), 1: (1., 1.5, 30), 2: (1., 2., 60), 3: (1., 2.5, 90)}
 
 # Non-overlapping prisms, each (left, right, bottom, top, relative height).
 # Compound shapes share an owner id for contact accounting, including at seams.
@@ -31,7 +37,7 @@ SHAPES = {
 
 def sample_scene(rng, level):
     """One randomized periodic map. Limit every cell to 10 toys / 20 parts."""
-    density, _ = LEVELS[level]
+    density, _ = V3_LEVELS[level]
     n = CELLS**2
     count = round(density * PERIOD**2 / (2.6 * 1.1))
     counts = np.full(n, count // n)

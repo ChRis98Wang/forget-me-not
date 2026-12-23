@@ -15,18 +15,21 @@ if [[ "$command" == lab ]]; then
         task=toys-velocity  # Preserve the original no-argument probe.
         if [[ $# -gt 0 && "$1" != -* ]]; then
             case "$1" in
-                bridge|toys|toys-fmn|precision-walk|precision-walk-v2|toys-velocity|stairs-velocity) task="$1"; shift ;;
-                *) echo "Expected smoke bridge, toys, toys-fmn, precision-walk, precision-walk-v2, stairs-velocity or toys-velocity" >&2; exit 2 ;;
+                bridge|toys|toys-fmn|precision-walk|precision-walk-v2|precision-walk-v3|toys-velocity|stairs-velocity) task="$1"; shift ;;
+                *) echo "Expected smoke bridge, toys, toys-fmn, precision-walk, precision-walk-v2, precision-walk-v3, stairs-velocity or toys-velocity" >&2; exit 2 ;;
             esac
         fi
     fi
     case "$task" in
         doctor|install|probe) exec python3 -I "$root/tools/t1_lab31.py" "$task" "$@" ;;
-        eval-precision|preview-precision|play-precision)
+        eval-precision|preview-precision|play-precision|export-precision)
             # CPU-only analysis. No GPU probe, allocation or robot connection.
             python="${T1_LAB31_VENV:-$root/.venv-t1-lab31}/bin/python"
             if [[ ! -x "$python" ]]; then echo "Run ./t1.sh lab install first" >&2; exit 2; fi
             export CUDA_VISIBLE_DEVICES="" PYTHONPATH="$root"
+            if [[ "$task" == export-precision ]]; then
+                exec "$python" -m forget_me_not.t1.precision_export "$@"
+            fi
             if [[ "$task" == preview-precision ]]; then
                 exec "$python" -I "$root/tools/t1_precision_preview.py" "$@"
             fi
@@ -41,6 +44,7 @@ if [[ "$command" == lab ]]; then
             python="${T1_LAB31_VENV:-$root/.venv-t1-lab31}/bin/python"
             if [[ ! -x "$python" ]]; then echo "Run ./t1.sh lab install first" >&2; exit 2; fi
             exec "$python" -I "$root/tools/t1_tof_bench.py" "$@" ;;
+        precision-walk-v3) course=(--fmn-toys --precision-walk-v3) ;;
         precision-walk-v2) course=(--fmn-toys --precision-walk-v2) ;;
         precision-walk) course=(--fmn-toys --precision-walk) ;;
         toys-fmn) course=(--fmn-toys) ;;
@@ -49,7 +53,7 @@ if [[ "$command" == lab ]]; then
         toys|bridge) course=(--challenge "$task" --waypoint) ;;
         stones) course=() ;;
         *)
-            echo "Usage: $0 lab {doctor|install [--experimental-580]|probe|bench|preview-precision|eval-precision|play-precision|smoke [bridge|toys|toys-fmn|precision-walk|precision-walk-v2]|toys-fmn|precision-walk|precision-walk-v2|stairs-velocity|toys-velocity|bridge|toys|stones} [options]"
+            echo "Usage: $0 lab {doctor|install [--experimental-580]|probe|bench|preview-precision|eval-precision|play-precision|export-precision|smoke [bridge|toys|toys-fmn|precision-walk|precision-walk-v2|precision-walk-v3]|toys-fmn|precision-walk|precision-walk-v2|precision-walk-v3|stairs-velocity|toys-velocity|bridge|toys|stones} [options]"
             case "$task" in help|-h|--help) exit 0 ;; *) exit 2 ;; esac ;;
     esac
     export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
@@ -60,7 +64,7 @@ if [[ "$command" == lab ]]; then
         echo "T1 Lab smoke | $task | $out" >&2
         preset=(--fresh --no-tensorboard --num-envs 4 --steps 16
                 --epochs 1 --minibatches 1 --batch-envs 4 --lab-tof enhanced)
-        if [[ "$task" == toys-fmn || "$task" == precision-walk || "$task" == precision-walk-v2 ]]; then
+        if [[ "$task" == toys-fmn || "$task" == precision-walk || "$task" == precision-walk-v2 || "$task" == precision-walk-v3 ]]; then
             preset=(--fresh --no-tensorboard --num-envs 4 --steps 16 --epochs 1 --minibatches 1)
         fi
         # Keep a copied training command from extending the test or reusing a run.
@@ -70,7 +74,7 @@ if [[ "$command" == lab ]]; then
         preset=(--num-envs 1024 --steps 64 --epochs 3 --minibatches 8 --batch-envs 32)
         # Keep the checkpoint's trajectory length, optimizer and tuning on resume.
         # New Lab FMN runs use the defaults in runner.configure.
-        if [[ "$task" == toys-fmn || "$task" == precision-walk || "$task" == precision-walk-v2 ]]; then preset=(); fi
+        if [[ "$task" == toys-fmn || "$task" == precision-walk || "$task" == precision-walk-v2 || "$task" == precision-walk-v3 ]]; then preset=(); fi
         set -- --out "$out" "$@"
     fi
     command=server

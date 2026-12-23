@@ -84,7 +84,8 @@ class Canvas:
     def close(self):
         self.renderer.close()
 
-    def draw(self, env, args, trial, goal, heading, cmd, raw, policy, now, stamp, source, fresh, frozen):
+    def draw(self, env, args, trial, goal, heading, cmd, raw, policy, now, stamp, source, fresh, frozen,
+             uwb_fix=None):
         base = env.data.qpos[:2]
         error = np.linalg.norm(goal - base)
         self.camera.azimuth = math.degrees(heading) + 55
@@ -135,6 +136,11 @@ class Canvas:
         bearing = math.atan2(cmd[1], cmd[0])
         tx, ty = cx - 54 * math.sin(bearing), cy - 54 * math.cos(bearing)
         draw.ellipse((tx-7, ty-7, tx+7, ty+7), fill=MINT, outline=INK, width=2)
+        if uwb_fix is not None:
+            _, age, error_m = uwb_fix
+            draw.rounded_rectangle((19, 239, 211, 298), radius=8, fill="#102635")
+            text(30, 256, f"UWB age   {age*1000:.0f} ms", MINT, 16)
+            text(30, 281, f"XY error    {error_m*1000:.0f} mm", INK, 16)
         text(20, 747, f"WAYPOINT    {error:.2f} m    /    {math.degrees(bearing):+.1f} deg", MINT, 19)
         text(421, 747, f"Goal radius {RADIUS:.2f} m", SUB)
         text(643, 747, "Arrow = goal yaw", GOLD)
