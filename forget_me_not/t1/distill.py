@@ -14,6 +14,7 @@ import time
 
 
 TASK = "toys-distill"
+SYNC_PRESET = "trot-precision-sync"
 DEFAULT_AUX = dict(terrain_weight=.02, risk_weight=.05, foothold_weight=0.)
 VISION_SEED_MODES = ("legacy", "layout")
 TOY_SHAPES = ("classic", "rich")
@@ -21,16 +22,21 @@ TOY_SHAPES = ("classic", "rich")
 TB_STATES = dict(task=(TASK,), curriculum=("fixed", "progressive"),
                  course_decision=("collect", "hold", "pass", "promote", "complete"),
                  profile=("small", "paper"), vision_dr=("off", "v25"), vision_seed_mode=VISION_SEED_MODES,
-                 toy_shapes=TOY_SHAPES, gait=("cat-smooth", "trot-precision"))
+                 toy_shapes=TOY_SHAPES, gait=("cat-smooth", "trot-precision"),
+                 contact_cone=("pyramidal", "elliptic"))
+
+
+def _student_cone(sync_read):
+    return "elliptic" if sync_read else "pyramidal"
 
 
 def _schedule(parser, args):
     """Preserve the old CLI outside the opt-in long Trot rollout."""
     if args.preset:
         if args.init_student or args.ppo_from or args.eval_student or args.eval_teacher or args.select_teacher:
-            parser.error("--preset trot-precision is for a new student or its own --resume")
+            parser.error(f"--preset {args.preset} is for a new student or its own --resume")
         if args.toys is not None or args.course_max_toys not in (None, 80):
-            parser.error("--preset trot-precision requires the 4 to 80 toy curriculum")
+            parser.error(f"--preset {args.preset} requires the 4 to 80 toy curriculum")
         if args.steps is None:
             args.steps = 128
         if args.steps not in (32, 64, 128):
@@ -66,8 +72,9 @@ def _schedule(parser, args):
 def options(argv=None):
     parser = argparse.ArgumentParser(prog="./t1.sh lab toys-distill", description=__doc__)
     parser.add_argument("--toy-root", required=True, type=Path, help="Toy C-DR Lab checkout with assets/t1.xml")
-    parser.add_argument("--preset", choices=("trot-precision",),
-                        help="Train a new Trot student from 4 to 80 toys with adaptive gates and staged DR")
+    parser.add_argument("--preset", choices=("trot-precision", SYNC_PRESET),
+                        help="Trot students with adaptive gates and staged DR, 4 to 80 toys. "
+                             "The sync variant uses exposure timing, 50 Hz memory reads and elliptic contacts.")
     parser.add_argument("--teacher", action="append", type=Path, default=[],
                         help="Frozen Waypoint Cat or precision Trot. Repeat with --eval-teacher or --select-teacher.")
     mode = parser.add_mutually_exclusive_group()
@@ -89,6 +96,8 @@ def options(argv=None):
     parser.add_argument("--adaptive-course", action="store_true",
                         help="Calibrate from four toys and bound teacher-relative gates by level")
     mode.add_argument("--eval-student", type=Path, help="Evaluate a student without the teacher")
+    parser.add_argument("--eval-full-dr", action="store_true",
+                        help="Stress-test --eval-student using full deploy physics and heavy V25 on every lane")
     mode.add_argument("--eval-teacher", action="store_true", help="Score teachers on equal first-episode budgets")
     mode.add_argument("--smoke", action="store_true", help="Two short updates in an isolated directory")
     mode.add_argument("--select-teacher", action="store_true",
@@ -116,6 +125,8 @@ def options(argv=None):
     parser.add_argument("--calibrate-course", action="store_true",
                         help="On first reaching each 24+ level, evaluate this frozen teacher on separate deploy layouts")
     parser.add_argument("--layouts", type=int, default=3, help="Holdout layouts per evaluation")
+    parser.add_argument("--robot-mesh-dir", type=Path,
+                        help="T1-V2 link STLs for exposure-aligned self-occlusion in the sync student camera")
     parser.add_argument("--layout-iters", type=int, help="Training updates per map")
     parser.add_argument("--num-envs", type=int)
     parser.add_argument("--until", type=int, help="Total student iterations")
@@ -132,6 +143,7 @@ def options(argv=None):
     parser.add_argument("--tensorboard", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
     _schedule(parser, args)
+    args.contact_cone = _student_cone(args.preset == SYNC_PRESET)
     if args.lr is None:
         args.lr = 1e-5 if args.ppo_from else 1e-4
         args.default_lr = True
@@ -148,6 +160,13 @@ def options(argv=None):
             parser.error("--select-teacher requires multiple --teacher files, >=2 layouts and no --toys")
         args.eval_teacher = True
     args.eval = args.eval_teacher or args.eval_student is not None
+    if args.robot_mesh_dir is not None and (args.eval_teacher or not (
+            args.preset == SYNC_PRESET or args.eval_student or args.ppo_from or args.init_student or args.resume)):
+        parser.error("--robot-mesh-dir requires a sync student")
+    if args.eval_full_dr:
+        if not args.eval_student or args.vision_dr != "v25":
+            parser.error("--eval-full-dr requires --eval-student and V25 vision")
+        args.full_share = 1.
     if args.eval_teacher and args.vision_seed_mode is not None:
         parser.error("--vision-seed-mode only applies to students")
     args.expected_sha = None
@@ -233,6 +252,8 @@ def options(argv=None):
         if args.resume.name != "latest.pt" or (args.out and args.out.resolve() != args.resume.parent):
             parser.error("Resume from the original training directory's latest.pt")
         args.out = args.resume.parent
+    if args.out is None and args.preset == SYNC_PRESET:
+        args.out = Path("runs/t1_lab31_toys_distill_sync")
     if args.out is None:
         args.out = Path("runs") / ("t1_lab31_toys_eval_" + time.strftime("%Y%m%d_%H%M%S") if args.eval
                                    else "t1_lab31_toys_distill")
@@ -257,13 +278,32 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def _vision_geometry(args, parent=None):
+    """Bind simulated mesh assets to a run, without storing machine-local paths."""
+    path = getattr(args, "robot_mesh_dir", None)
+    if not args.sync_read and path is not None:
+        raise ValueError("Only sync students support T1 link meshes")
+    geometry = dict(renderer="warp_toy_mesh" if args.sync_read else "warp_toy_bvh")
+    if path is not None:
+        filenames = [f"{leg}_{link}_Link.STL" for leg in ("FL", "FR", "RL", "RR")
+                     for link in ("HIP_ROLL", "HIP_PITCH", "KNEE", "FOOT")]
+        signature = hashlib.sha256()
+        for name in filenames:
+            signature.update(name.encode() + b"\0" + digest(path / name).encode())
+        geometry.update(robot_mesh_sha256=signature.hexdigest())
+    if parent is not None and geometry != parent.get("vision_geometry", {"renderer": "warp_toy_bvh"}):
+        raise ValueError("Camera geometry changed. Supply the original --robot-mesh-dir for this student")
+    args.vision_geometry = geometry
+    return geometry
+
+
 def _check_teacher(args, teacher):
     if args.expected_sha is not None and teacher.sha256 != args.expected_sha:
         raise ValueError("Selected teacher file changed after evaluation")
     if args.teacher_toys is not None and args.teacher_toys != teacher.toys:
         raise ValueError(f"Expected {args.teacher_toys}-toy teacher, checkpoint reports {teacher.toys}")
     if args.preset:
-        if teacher.settings["gait"] != args.preset:
+        if teacher.settings["gait"] != "trot-precision":
             raise ValueError("The precision Trot preset requires a trot-precision teacher")
         for key in ("fan_fov_deg", "finish_lead_m", "toy_shapes"):
             field = getattr(teacher, key)
@@ -310,6 +350,8 @@ def _course(args, teacher_toys, checkpoint):
         if not args.curriculum:
             raise ValueError("Resume a curriculum without --toys")
         course = Course(**checkpoint["course"])
+        if course.contact_cone != args.contact_cone:
+            raise ValueError("Saved course and student contact cones disagree")
         if saved["curriculum"] == "student_v1":
             if course.levels != LEGACY_LEVELS:
                 raise ValueError("Legacy student course has inconsistent levels")
@@ -322,7 +364,8 @@ def _course(args, teacher_toys, checkpoint):
         return Course.start(args.course_max_toys or (80 if teacher_toys == 80 else 96),
                             adaptive=args.adaptive_course, progressive_dr=args.progressive_dr,
                             progressive_timeout=args.progressive_timeout, finish_lead_m=args.finish_lead_m,
-                            fan_fov_deg=args.fan_fov_deg, toy_shapes=args.toy_shapes or "classic")
+                            fan_fov_deg=args.fan_fov_deg, toy_shapes=args.toy_shapes or "classic",
+                            contact_cone=args.contact_cone)
     return None
 
 
@@ -344,6 +387,7 @@ def _calibrate(args, course, teacher, layouts):
     trial.finish_lead_m = course.finish_lead_m
     trial.fan_fov_deg = course.fan_fov_deg
     trial.toy_shapes = course.toy_shapes
+    trial.contact_cone = course.contact_cone
     trial.toys, trial.layouts, trial.seed = course.toys, layouts, args.seed + 1_000_000
     trial.num_envs = min(256, args.num_envs)
     trial.out = args.out / "calibration" / f"toys-{trial.toys}"
@@ -392,16 +436,22 @@ def read_student(path):
         source.seek(0)
         ck = torch.load(source, map_location="cpu", weights_only=True)
     ck["sha256"] = fingerprint
-    speed = ck.get("config", {}).get("teacher_speed", .2)
-    if ck.get("config", {}).get("toy_shapes", "classic") not in TOY_SHAPES:
+    config = ck.get("config", {})
+    speed = config.get("teacher_speed", .2)
+    if config.get("toy_shapes", "classic") not in TOY_SHAPES:
         raise ValueError("Unknown student toy shapes")
-    if type(ck.get("config", {}).get("adaptive_speed", False)) is not bool:
+    if type(config.get("adaptive_speed", False)) is not bool:
         raise ValueError("Invalid student adaptive speed metadata")
-    gait = gait_name(speed, ck.get("config", {}).get("gait"))
-    if (ck.get("format") != FORMAT or ck.get("config", {}).get("gait", gait) != gait
+    gait = gait_name(speed, config.get("gait"))
+    if (ck.get("format") != FORMAT or config.get("gait", gait) != gait
             or ck["frequency"] != gait_settings(gait, teacher_speed=speed)["frequency"]):
         raise ValueError("Expected matching gait and clock in the joint student checkpoint")
-    model = JointStudent(ck["profile"])
+    sync_read = config.get("sync_read", False)
+    if config.get("preset") and sync_read != (config["preset"] == SYNC_PRESET):
+        raise ValueError("Student preset and sync_read metadata disagree")
+    if config.get("contact_cone", "pyramidal") != _student_cone(sync_read):
+        raise ValueError("Student contact cone and sync_read metadata disagree")
+    model = JointStudent(ck["profile"], sync_read=sync_read)
     model.load_state_dict(ck.pop("student"), strict=True)
     model.validate_limits()
     return model, ck
@@ -448,6 +498,23 @@ def _verify_graph(env, enabled, *, smoke_steps=None):
         raise RuntimeError(f"Toy smoke did not exercise the full physics graph: {sim.ticks} ticks, {sim.replays} replays")
 
 
+def _evaluate_full_dr(stream, env, count):
+    """Validate each first traversal's live DR tensors before reporting a stress test."""
+    strength = env.legs.dynamics.intensity
+    if strength.shape != (count,) or not strength.eq(1.).all():
+        raise RuntimeError("Expected full deploy physics in every lane before the first tick")
+
+    def check_camera(camera):
+        # ActiveToF samples its episode parameters only at the first exposure.
+        visual = camera.visual
+        strength = visual.params.get("strength") if visual is not None else None
+        if (strength is None or strength.shape != (count,) or not visual.enhanced or
+                not (strength.eq(1.) & visual.steps.gt(0)).all()):
+            raise RuntimeError("Expected full-strength enhanced V25 on every lane at first exposure")
+
+    return stream.evaluate(check_camera=check_camera)
+
+
 def evaluate(args):
     import torch
     from .distill_env import scene
@@ -459,6 +526,9 @@ def evaluate(args):
     vision_seed_mode = None
     requested_shapes = args.toy_shapes
     args = argparse.Namespace(**vars(args))
+    full, heavy = domain_mix(args.toys, getattr(args, "progressive_dr", False))
+    if args.eval_full_dr:
+        full = heavy = 1.
     for path in args.teacher or [args.eval_student]:
         model, teacher = None, None
         if args.eval_teacher:
@@ -468,6 +538,9 @@ def evaluate(args):
             trained_shapes = teacher.toy_shapes
         else:
             model, ck = read_student(path)
+            args.sync_read = ck["config"].get("sync_read", False)
+            _vision_geometry(args, ck["config"])
+            args.contact_cone = _student_cone(args.sync_read)
             args.teacher_speed = ck["config"].get("teacher_speed", .2)
             args.student_gait = gait_name(args.teacher_speed, ck["config"].get("gait"))
             args.adaptive_speed = ck["config"].get("adaptive_speed", False)
@@ -487,14 +560,17 @@ def evaluate(args):
                 env.begin_rollout(i + 1)
                 if model is not None:
                     _model_limits(model, env.legs)
-                totals = Stream(env, teacher, model, seed, args.vision_dr,
-                                vision_seed_mode=vision_seed_mode).evaluate().cpu()
+                stream = Stream(env, teacher, model, seed, args.vision_dr, vision_seed_mode=vision_seed_mode,
+                                heavy_probability=heavy if model is not None else None)
+                totals = (_evaluate_full_dr(stream, env, args.num_envs) if args.eval_full_dr
+                          else stream.evaluate()).cpu()
                 _verify_graph(env, args.lab_graph)
                 total = totals if total is None else total + totals
                 row = dict(seed=seed, **report(totals), **env.fault_stats())
                 rows.append(row)
                 print(json.dumps(dict(iteration=iteration, **row)), flush=True)
             finally:
+                stream = None
                 _close(env)
         results.append(dict(checkpoint=str(path), sha256=sha, iteration=iteration,
                             trained_toy_shapes=trained_shapes,
@@ -514,10 +590,18 @@ def evaluate(args):
                    toys=args.toys, toy_shapes=args.toy_shapes, num_envs=args.num_envs, dr="deploy", vision_dr=args.vision_dr,
                    episode_seconds=episode_seconds(args.toys, args.progressive_timeout),
                    finish_lead_m=args.finish_lead_m, fan_fov_deg=args.fan_fov_deg,
-                   physics_full_probability=domain_mix(args.toys, getattr(args, "progressive_dr", False))[0],
+                   physics_full_probability=full, contact_cone=args.contact_cone,
                    results=results)
     if not args.eval_teacher:
+        summary["eval_full_dr"] = args.eval_full_dr
+        summary["vision_heavy_probability"] = heavy if args.vision_dr == "v25" else 0.
         summary["vision_seed_mode"] = vision_seed_mode
+        summary["sync_read"] = args.sync_read
+        summary["vision_geometry"] = args.vision_geometry
+        if args.sync_read:
+            from .distill_navigation import describe
+            summary["student_navigation_dr"] = describe()
+        summary["preset"] = ck["config"].get("preset")
     tmp = args.out / "evaluation.json.tmp"
     tmp.write_text(json.dumps(summary, indent=2, allow_nan=False))
     tmp.replace(args.out / "evaluation.json")
@@ -670,6 +754,11 @@ def train(args, root):
 
     parent = args.init_student or args.ppo_from
     model, ck = read_student(args.resume or parent) if args.resume or parent else (None, {})
+    # PPO and --init-student inherit the architecture but start an independent schedule.
+    sync_read = model.sync_read if model is not None else args.preset == SYNC_PRESET
+    args.sync_read = sync_read
+    _vision_geometry(args, ck.get("config"))
+    args.contact_cone = _student_cone(sync_read)
     saved = ck.get("config", {}) if args.resume else {}
     objective, ppo = _objectives(args, saved)
     if model is not None:
@@ -698,6 +787,11 @@ def train(args, root):
                                             "lr", "teacher_only_iters", "anneal_iters", "vision_dr")}
     config.update(auxiliary, **imitation, **objective, task=TASK, dr_profile="deploy", teacher_sha256=teacher.sha256,
                   teacher_iteration=teacher.iteration, robot_sha256=digest(root / "assets/t1.xml"))
+    if sync_read:
+        from .distill_navigation import describe
+        config.update(sync_read=True, student_navigation_dr=describe(), vision_geometry=args.vision_geometry)
+    if not args.resume or "contact_cone" in saved:
+        config["contact_cone"] = args.contact_cone
     if not args.resume or "vision_seed_mode" in saved:
         config["vision_seed_mode"] = vision_seed_mode
     optimizer = heads = writer = env = stream = None
@@ -773,7 +867,7 @@ def train(args, root):
                 torch.manual_seed(seed)
                 env = scene(args, seed, toys, teacher)
                 if model is None:
-                    model = JointStudent(args.profile, env.legs.lo, env.legs.hi).to(args.device)
+                    model = JointStudent(args.profile, env.legs.lo, env.legs.hi, sync_read=sync_read).to(args.device)
                     optimizer, heads = _training_modules(model, args, teacher)
                 _model_limits(model, env.legs)
                 stream = Stream(env, teacher, model, seed, args.vision_dr,
@@ -835,7 +929,9 @@ def train(args, root):
                           anneal_iters=args.anneal_iters, teacher_demo_lanes=stream.demo_count,
                           demo_fraction=args.demo_fraction, swing_weight=args.swing_weight, teacher_only=demos,
                           profile=args.profile, vision_dr=args.vision_dr, vision_seed_mode=vision_seed_mode,
-                          dr_profile="deploy",
+                          dr_profile="deploy", preset=args.preset, sync_read=sync_read, contact_cone=args.contact_cone,
+                          depth_renderer=args.vision_geometry["renderer"],
+                          robot_occlusion="robot_mesh_sha256" in args.vision_geometry,
                           terrain_weight=args.terrain_weight, risk_weight=args.risk_weight,
                           foothold_weight=args.foothold_weight,
                           num_envs=args.num_envs, rollout=args.steps, elapsed_s=round(t2 - t0, 5),

@@ -1,7 +1,7 @@
 """FMN V25 camera on the frozen Toy teacher's actual static scene.
 
 All lanes share the seed's geometry. One Warp BVH serves the whole batch.
-Only depth and a per-lane frame flag leave this sensor.
+Only depth, a per-lane frame flag and optional exposure timing leave this sensor.
 """
 from contextlib import nullcontext
 
@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import warp as wp
 
-from . import depth, lab_rays, lab_tof, vision_dr as vision
+from . import depth, gait, lab_rays, lab_tof, vision_dr as vision
 from .lab_rays import _FAR, _NEAR, _RAW_H, _RAW_W, _X, _Y
 
 
@@ -133,7 +133,7 @@ def _trace(origin: wp.array[wp.vec3], optical: wp.array[wp.mat33], lanes: wp.arr
 
 
 class ToyCamera:
-    def __init__(self, toys, count, device, seed, vision_dr="v25"):
+    def __init__(self, toys, count, device, seed, vision_dr="v25", *, mesh=False, robot_mesh=None):
         if vision_dr not in ("v25", "off"):
             raise ValueError("Expected v25 or off for camera randomization")
         wp.init()
@@ -141,15 +141,30 @@ class ToyCamera:
         self._external_streams = {}
         self.visual = lab_tof.ActiveToF(count, seed, device, enhanced=True) if vision_dr == "v25" else None
         self.ticks = np.full(count, -1, np.int64)
+        self.track_exposure = mesh
+        self.scene_mesh = None
+        self.robot_mesh = robot_mesh
+        if robot_mesh is not None and not mesh:
+            raise ValueError("Self-occlusion requires the scene mesh renderer")
+        self._stamp = np.full(count, -1, np.int64)
+        self.depth_age_s = torch.zeros(count, device=self.device, dtype=torch.float32)
         self.fresh_ids = []
         self.image = torch.full((count, depth.HEIGHT, depth.WIDTH), depth.FAR, device=device)
-        self.poses = torch.empty((count, vision.max_latency("v25") + 1, 12), device=device)
+        self.poses = torch.empty((count, vision.max_latency("v25") + 1,
+                                  12 if robot_mesh is None else 26), device=device)
+        self._speeds = None
         self.mount, self.pitch = depth.camera_pose("tof_v25")
         # Each Toy geom is centered at (x,y,h/2), with base z=0.
         kinds = {"box": 0, "cylinder": 1, "sphere": 2, "capsule_x": 3, "capsule_y": 4, "capsule_z": 5}
         rows = [[t.x, t.y, t.a, t.b, t.h, kinds[t.kind]] for t in toys]
-        self.layout = torch.tensor(rows or [[0.] * 6], dtype=torch.float32, device=device)[None]
         self.bvh = None
+        if mesh:
+            from .distill_mesh import SceneMesh
+            stream = self._stream()
+            with wp.ScopedStream(stream) if stream is not None else nullcontext():
+                self.scene_mesh = SceneMesh(np.asarray(rows, dtype=np.float32).reshape(-1, 6), self.device)
+            return
+        self.layout = torch.tensor(rows or [[0.] * 6], dtype=torch.float32, device=device)[None]
         if rows:
             bounds = np.array(rows, dtype=np.float32)
             x, y, a, b, h, _ = bounds.T
@@ -177,6 +192,8 @@ class ToyCamera:
         return self._external_streams[current]
 
     def _render(self, origin, optical, ids):
+        if self.scene_mesh is not None:
+            return self.scene_mesh.render(origin, optical, ids, self._stream(), keep_near=self.robot_mesh is not None)
         z = origin.new_empty((len(ids), depth.V25_HEIGHT, depth.V25_WIDTH))
         normals = origin.new_empty((len(ids), 3, *z.shape[1:]))
         rho = torch.empty_like(z)
@@ -187,8 +204,29 @@ class ToyCamera:
                   outputs=[wp.from_torch(t) for t in (z, normals, rho)])
         return z, normals, rho
 
+    def _delivery(self, fresh, reset):
+        """Accept strictly newer exposures. Preserve both frame and stamp on holds."""
+        self._stamp[reset] = -1
+        due = np.flatnonzero(fresh)
+        if self.visual is not None and len(due):
+            delay, frozen = self.visual.schedule(due, self.ticks[due])
+            # The initial pose primes the delay line. A second frame from
+            # that same exposure must not create a second memory token.
+            stamp = np.maximum(self.ticks[due] - delay, 0)
+            dropped = due[frozen | (stamp <= self._stamp[due])]
+            if len(dropped):
+                fresh[dropped] = False
+                self.visual.skip(torch.from_numpy(dropped).to(self.device, non_blocking=True))
+            self._stamp[due] = np.where(fresh[due], stamp, self._stamp[due])
+        else:
+            self._stamp[due] = self.ticks[due]
+        # Allocate a new snapshot each tick. Old ones belong to rollout rows.
+        age = torch.from_numpy(self.ticks - self._stamp).to(self.device, non_blocking=True)
+        self.depth_age_s = age.float() * gait.DT
+        return age
+
     @torch.no_grad()
-    def capture(self, p, R, v, reset, control_steps):
+    def capture(self, p, R, v, reset, control_steps, *, joints=None):
         """Observe a BASELINK pose before acting. Each reset lane starts a new clock."""
         if isinstance(reset, torch.Tensor):
             reset = reset.detach().cpu().numpy()
@@ -197,11 +235,26 @@ class ToyCamera:
             raise ValueError("Expected one reset flag per environment")
         reset = reset | (self.ticks < 0)
         current = torch.cat((p, R.flatten(1)), 1)
+        if self.robot_mesh is not None:
+            if joints is None or joints.shape != (len(p), 14):
+                raise ValueError("T1 mesh occlusion needs 14 simulator joint angles")
+            # Renderer-only history. Occluders move with the same exposure as the terrain.
+            current = torch.cat((current, joints), 1)
         self.poses = torch.cat((current[:, None], self.poses[:, :-1]), 1)
+        if self.track_exposure and self.visual is not None:
+            # Motion-dependent edge mixing is a sensor effect. Use speed at
+            # the optical exposure, never the robot's future velocity.
+            speed = v[:, :2].norm(dim=-1, keepdim=True)
+            if self._speeds is None:
+                self._speeds = speed.expand(self.poses.shape[:2]).clone()
+            else:
+                self._speeds = torch.cat((speed, self._speeds[:, :-1]), 1)
         if reset.any():
             self.ticks[reset] = 0
             ids = torch.as_tensor(np.flatnonzero(reset), device=self.device)
             self.poses[ids] = current[ids, None]
+            if self.track_exposure and self.visual is not None:
+                self._speeds[ids] = speed[ids]
             dr = self.visual.reset(reset, control_steps) if self.visual else None
             optical = depth.rotation(np, dr["roll"] if dr else 0.,
                                      self.pitch + (dr["pitch"] if dr else 0.), dr["yaw"] if dr else 0.)
@@ -209,6 +262,8 @@ class ToyCamera:
             self.offset = torch.as_tensor(mount, dtype=p.dtype, device=self.device).expand(len(p), 3)
             self.optical = torch.as_tensor(optical, dtype=p.dtype, device=self.device).expand(len(p), 3, 3)
         fresh = self.ticks % lab_tof._TICKS == 0
+        if self.track_exposure:
+            age = self._delivery(fresh, reset)
         self.fresh_ids = np.flatnonzero(fresh).tolist()
         self.ticks += 1
         if self.fresh_ids:
@@ -216,13 +271,18 @@ class ToyCamera:
             self.image = self.image.clone()
             due = torch.as_tensor(self.fresh_ids, device=self.device)
             for ix in due.split(lab_tof._RAW_CHUNK):
-                delay = self.visual.latency(ix) if self.visual else 0
+                delay = age[ix] if self.track_exposure else (self.visual.latency(ix) if self.visual else 0)
                 pose = self.poses[ix, delay]
-                rotation = pose[:, 3:].view(-1, 3, 3)
+                rotation = pose[:, 3:12].view(-1, 3, 3)
                 origin = pose[:, :3] + (rotation @ self.offset[ix, :, None]).squeeze(-1)
                 z, normals, rho = self._render(origin, rotation @ self.optical[ix], ix)
-                image = (self.visual.capture(z, ix, normals=normals, reflectance=rho,
-                                             speed=v[ix, :2].norm(dim=-1))
-                         if self.visual else lab_tof.reduce_depth(z))
+                if self.robot_mesh is not None:
+                    self.robot_mesh.render(pose[:, 12:].contiguous(), self.offset[ix], self.optical[ix],
+                                           z, normals, rho, self._stream())
+                if self.visual:
+                    motion = self._speeds[ix, delay] if self.track_exposure else v[ix, :2].norm(dim=-1)
+                    image = self.visual.capture(z, ix, normals=normals, reflectance=rho, speed=motion)
+                else:
+                    image = lab_tof.reduce_depth(z)
                 self.image.index_copy_(0, ix, image)
         return self.image, torch.as_tensor(fresh, device=self.device)

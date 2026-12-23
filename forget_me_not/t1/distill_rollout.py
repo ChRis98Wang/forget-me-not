@@ -5,6 +5,7 @@ import numpy as np
 import torch
 
 from .distill_camera import ToyCamera
+from .distill_navigation import NavigationBias
 from .distill_policy import student_observation
 from .train import _local_step, _sample_action
 
@@ -64,6 +65,14 @@ def _vision_dr(camera, control_steps):
                 dr_vision_delay_ms_mean=float(p["latency"].mean() * 20))
 
 
+def _exposure_stats(age, fresh, dt):
+    """Report delivered image rate and age, counting held ticks only in the latter."""
+    count = fresh.float().sum()
+    return dict(dr_tof_fresh_hz=count / (fresh.numel() * dt),
+                dr_tof_age_ms_mean=age.mean() * 1000., dr_tof_age_ms_max=age.amax() * 1000.,
+                dr_tof_timeout_share=(age > .5).float().mean())
+
+
 class Stream:
     """Keep memories and control authority across truncations, never across episodes."""
 
@@ -85,6 +94,7 @@ class Stream:
         if self.demo_count:
             self.demo[torch.randperm(n, device=env.device, generator=self.rng)[:self.demo_count]] = True
         self.previous_pose = None
+        self.navigation = None
         if model is not None:
             self.state = model.initial(n)
             self.previous_q = model.home.expand(n, 12)
@@ -94,26 +104,35 @@ class Stream:
             if vision_seed_mode not in ("layout", "legacy"):
                 raise ValueError("Unknown ToF seed mode")
             camera_seed = (int(seed) << 32) if vision_seed_mode == "layout" else seed
-            self.camera = ToyCamera(env.legs.task.toys, n, env.device, camera_seed, vision_dr=vision_dr)
+            self.robot_mesh = getattr(env, "robot_mesh", None)
+            self.camera = ToyCamera(env.legs.task.toys, n, env.device, camera_seed, vision_dr=vision_dr,
+                                    mesh=getattr(model, "sync_read", False), robot_mesh=self.robot_mesh)
+            if getattr(model, "sync_read", False):
+                self.navigation = NavigationBias(seed, env.legs.dynamics.intensity)
             if heavy_probability is not None and self.camera.visual is not None:
                 self.camera.visual.episodes.light_probability = 1. - heavy_probability
 
     def _sensors(self, legs, measured):
         _, rotation, _, omega, q, qd = measured
+        command = legs.task.waypoint(measured, remaining=legs.remaining, route=legs.route)
         return dict(
             proprio=student_observation(
                 (rotation.transpose(-1, -2) @ omega[..., None]).squeeze(-1), -rotation[:, 2],
                 q.index_select(1, legs.actuated), qd.index_select(1, legs.actuated),
                 self.previous_q, legs.phase),
-            command=legs.task.waypoint(measured, remaining=legs.remaining, route=legs.route),
+            command=self.navigation(command) if self.navigation is not None else command,
         )
 
     def _student(self, legs, measured, control_steps):
         obs = self._sensors(legs, measured)
         # Ground truth enters the renderer and auxiliary targets only.
-        p, R, v = legs.state()[:3]
+        state = legs.state()
+        p, R, v = state[:3]
         reset = self.reset if legs.did_reset else self.no_reset
-        obs["depth"], obs["fresh"] = self.camera.capture(p, R, v, reset, control_steps)
+        obs["depth"], obs["fresh"] = self.camera.capture(
+            p, R, v, reset, control_steps, joints=state[4] if self.robot_mesh is not None else None)
+        if getattr(self.model, "sync_read", False):
+            obs["depth_age_s"] = self.camera.depth_age_s
         mean, self.state, obs["choice"] = _sample_action(self.model, obs, self.state, self.camera.fresh_ids)
         pose = torch.cat((p, torch.atan2(R[:, 1, 0], R[:, 0, 0])[:, None]), -1)
         prior = self.previous_pose if self.previous_pose is not None else pose
@@ -163,6 +182,8 @@ class Stream:
         if self.model is not None:
             self.previous_q = legs.target
             if legs.did_reset:
+                if self.navigation is not None:
+                    self.navigation.reset(self.reset, legs.dynamics.intensity)
                 self.previous_q = torch.where(self.reset[:, None], self.model.home, legs.target)
                 self.state.masked_fill_(self.reset[:, None], 0.)
         return row
@@ -212,6 +233,8 @@ class Stream:
             for name, controlled in (("student", ~batch["takeover"]), ("teacher", batch["takeover"])):
                 good = controlled & batch["valid"] & torch.isfinite(dx)
                 speeds[name + "_forward_mps"] = (torch.where(good, dx, 0.).sum(), good.sum())
+        if "depth_age_s" in batch:
+            physical.update(_exposure_stats(batch["depth_age_s"], batch["fresh"], self.env.step_dt))
         snapshot = torch.stack((*physical.values(), batch["takeover"].float().mean(),
                                 *(v for pair in speeds.values() for v in pair), *counts)).tolist()
         dr.update(zip(physical, snapshot))
@@ -228,7 +251,7 @@ class Stream:
         return initial, batch, stats
 
     @torch.no_grad()
-    def evaluate(self):
+    def evaluate(self, *, check_camera=None):
         """Score exactly the first traversal per lane, including all timeouts."""
         from .vision_dr import V25_RAMP_STEPS
 
@@ -236,6 +259,8 @@ class Stream:
         results = []
         for tick in range(self.env.max_episode_length):
             self._step(V25_RAMP_STEPS + tick, None)
+            if tick == 0 and check_camera is not None:
+                check_camera(self.camera)
             results.append(episode_totals(self.env.legs.info, pending & self.reset))
             pending &= ~self.reset
             if tick % 20 == 19 and not pending.any():

@@ -74,11 +74,14 @@ class Course:
     finish_lead_m: float = 0.
     fan_fov_deg: int = 60
     toy_shapes: str = "classic"
+    contact_cone: str = "pyramidal"
 
     def __post_init__(self):
         self.levels = tuple(self.levels)
         if self.levels not in (LEGACY_LEVELS, LEVELS, LEVELS[:-1]):
             raise ValueError("Unknown student curriculum levels")
+        if self.contact_cone not in ("pyramidal", "elliptic"):
+            raise ValueError("Unknown student course contact cone")
         if not (0 <= self.level < len(self.levels) and 0 <= self.streak < STREAK
                 and 0 <= self.gentle_goals <= self.goals <= self.episodes < WINDOW
                 and 0 <= self.faults <= self.episodes
@@ -91,15 +94,19 @@ class Course:
 
     @classmethod
     def start(cls, max_toys, *, adaptive=False, progressive_dr=False,
-              progressive_timeout=False, finish_lead_m=0., fan_fov_deg=60, toy_shapes="classic"):
+              progressive_timeout=False, finish_lead_m=0., fan_fov_deg=60, toy_shapes="classic",
+              contact_cone="pyramidal"):
         if max_toys not in (80, 96):
             raise ValueError("Expected a student course ending at 80 or 96")
         return cls(levels=LEVELS[:LEVELS.index(max_toys) + 1], adaptive=adaptive,
                    progressive_dr=progressive_dr, progressive_timeout=progressive_timeout,
-                   finish_lead_m=finish_lead_m, fan_fov_deg=fan_fov_deg, toy_shapes=toy_shapes)
+                   finish_lead_m=finish_lead_m, fan_fov_deg=fan_fov_deg, toy_shapes=toy_shapes,
+                   contact_cone=contact_cone)
 
     def check_protocol(self, report):
         """Never combine legacy, strict and relaxed teacher reference budgets."""
+        if report.get("contact_cone", "pyramidal") != self.contact_cone:
+            raise ValueError("Teacher evaluation contact cone differs from this course")
         if (report.get("episode_seconds", 18) != episode_seconds(report["toys"], self.progressive_timeout)
                 or report.get("finish_lead_m", 0.) != self.finish_lead_m
                 or report.get("fan_fov_deg", 60) != self.fan_fov_deg

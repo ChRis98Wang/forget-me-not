@@ -129,6 +129,17 @@ def _pair(x):
     return (x & 0xffff).float() / 65536., ((x >> 16) & 0xffff).float() / 65536.
 
 
+def _jittered_ticks(ticks, strength, key, steps):
+    draw, _ = _pair(_mix(key ^ steps ^ 0x1de48720))
+    jump = (draw < .15 * strength).int() - (draw > 1 - .15 * strength).int()
+    return torch.minimum((ticks + jump).clamp_min(2), (3 + 3 * strength).int())
+
+
+def _frozen(frame, strength, steps):
+    freeze, _ = _pair(_mix(frame ^ 0x357b1a45))
+    return (steps > 0) & (freeze < .04 * strength)
+
+
 def _hole(p, frame, y, x):
     area, aspect = _pair(frame)
     area = area * p["hole_fraction"] * (_RAW[0] * _RAW[1])
@@ -234,11 +245,29 @@ class ActiveToF:
         ids = self._ids(ids)
         ticks = self.params["latency"][ids]
         if self.enhanced:
-            strength = self.params["strength"][ids]
-            draw, _ = _pair(_mix(self.params["key"][ids] ^ self.steps[ids] ^ 0x1de48720))
-            jump = (draw < .15 * strength).int() - (draw > 1 - .15 * strength).int()
-            ticks = torch.minimum((ticks + jump).clamp_min(2), (3 + 3 * strength).int())
+            ticks = _jittered_ticks(ticks, self.params["strength"][ids], self.params["key"][ids], self.steps[ids])
         return ticks.long()
+
+    def schedule(self, ids, ticks):
+        """Delay and hold flags for a known CPU schedule, without a CUDA readback.
+
+        ticks must be the lane's control tick since reset at a scheduled
+        exposure. Use capture() or skip() exactly once per scheduled lane.
+        """
+        p = self.episodes.params
+        base = torch.from_numpy(p["latency"][ids])
+        if not self.enhanced:
+            return base.numpy(), np.zeros(len(ids), dtype=bool)
+        key = torch.from_numpy(p["key"][ids].view(np.int32))
+        strength = torch.from_numpy(p["strength"][ids])
+        steps = torch.as_tensor(ticks, dtype=torch.int32)
+        delay = _jittered_ticks(base, strength, key, steps)
+        hold = _frozen(_mix(key + steps * 0x9e3779b9), strength, steps)
+        return delay.numpy(), hold.numpy()
+
+    def skip(self, ids):
+        """Consume a scheduled frame counter without overwriting a held image."""
+        self.steps.index_add_(0, ids, torch.full_like(ids, _TICKS, dtype=self.steps.dtype))
 
     def _expose(self, z, ids, normals, reflectance, speed):
         z = _valid(z)
@@ -263,8 +292,7 @@ class ActiveToF:
         if raw:
             image = _reduce(image)
         if self.enhanced:
-            freeze, _ = _pair(_mix(frame ^ 0x357b1a45))
-            hold = (steps > 0) & (freeze < .04 * p["strength"])
+            hold = _frozen(frame, p["strength"], steps)
             image = torch.where(hold, self.previous[ids], image)
             self.previous.index_copy_(0, ids, image)
         self.steps.index_copy_(0, ids, steps[:, 0, 0] + _TICKS)

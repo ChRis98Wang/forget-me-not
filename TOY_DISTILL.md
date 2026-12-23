@@ -25,6 +25,42 @@ export CUDA_VISIBLE_DEVICES=GPU-REPLACE_WITH_ASSIGNED_UUID
 
 若旧版在 `wp.capture_begin` 报 `Warp error: unknown stream`，更新本蒸馏分支并用新进程重跑上面的短测。相机构建 BVH 和渲染深度图都复用物理仿真已绑定的 Warp 流。默认 GPU 短测在两张地图上分别验证物理图，当前 Toy 版本每张地图执行 60 个物理步，其中 5 步预热，`physics_replays_this_iter` 应为 55。请保持 `--lab-graph` 开启。
 
+## 高速 Trot 学生，网格深度与时间同步
+
+新实验 `trot-precision-sync` 和原 `trot-precision` 共用冻结教师、升档规则和采样预算。同步版还改变了相机、记忆读取、航点误差和摩擦锥。两组比较只能判断组合效果。要单独测自身遮挡，可在两个新目录分别带和不带 `--robot-mesh-dir`，固定其余参数。
+
+更新两个原实验分支后，在 FMN 目录运行。先把 `TROT_PT` 设置为 20 号教师已保存的 .pt 文件绝对路径（GPU 7，Trot Precision，第 13998 轮，64 玩具），设置 `TOY_ROOT` 指向更新后的 Toy C-DR，并用 `CUDA_VISIBLE_DEVICES` 指定一张已分配的空卡。以下命令使用真正的 T1-V2 肢体网格。
+
+```bash
+: "${TOY_ROOT:?请设置 Toy C-DR 目录}" "${TROT_PT:?请设置教师文件}" "${CUDA_VISIBLE_DEVICES:?请指定空闲卡}"
+MESH="${T1_MESHDIR:-$TOY_ROOT/robot_source/meshes}"
+OUT="runs/fmn-trot-mesh-$(date +%Y%m%d-%H%M%S)"
+ARGS=(--toy-root "$TOY_ROOT" --teacher "$TROT_PT" --teacher-toys 64 --preset trot-precision-sync --robot-mesh-dir "$MESH")
+./t1.sh lab smoke toys-distill "${ARGS[@]}" &&
+./t1.sh lab toys-distill "${ARGS[@]}" --num-envs 256 --out "$OUT"
+```
+
+- **场景成像**。每张地图根据实物碰撞尺寸生成地面、盒、球、圆柱以及三种朝向的胶囊三角面，整批环境共享 Warp 网格。沿 V25 的 288×190 像素射线取最近面，使用光轴深度。省略 `--robot-mesh-dir` 时仍为场景三角网格，仅关闭机器人自身遮挡。
+- **自身遮挡**。从指定目录加载四条腿各 4 个二进制 STL（米制，分别是 HIP_ROLL、HIP_PITCH、KNEE、FOOT）。按曝光时刻的 14 个关节角更新各连杆与相机的相对位姿，与场景取最近交点。机身固定壳包含光学窗口，排除在渲染之外。25 cm 内的遮挡返回无效深度，不能看穿近物。指定目录后缺件立即报错。续训、PPO 和评估沿用原目录参数并校验资产内容，允许目录搬迁。STL 和教师快照由本地提供，不上传。
+- **实机接口**。原始光轴深度经过 V25 随机化和 72×42 降采样后进入视觉网络。学生只接收单目深度和时间戳、44 维本体与时钟、5 维航点，输出 12 个目标关节角。仿真用的真实关节、法向、反射率、网格标识、地形高程和教师落点都不作为额外网络输入。部署加载 `student.pt` 无需网格或教师。深度和控制采样需使用同一个单调时钟。
+- **时间对齐**。10 Hz 新曝光才写记忆，冻结、重复帧不重复写入。用本体里程计把记忆位置对齐到曝光时间。默认 paper 配置保留 6 层、8 头、40 个近期槽和 160 个长期槽，50 Hz 动作更新时额外查询最近 8 个槽。控制器默认拒收超过 150 ms 的新曝光，断流超过 500 ms 报错。上层控制程序需处理故障并切入已验证的安全控制。
+- **物理和视觉随机域**。保留 deploy 电机、摩擦、延迟和 V25 噪声，另加每回合固定航点坐标误差（每轴最大 ±2 cm）和朝向误差（最大 ±2°），按物理强度缩放。4–8、12–20、24–48、64 及以上各档，全物理概率依次为 20%、40%、60%、75%，强视觉概率为 30%、50%、70%、70%。强视觉扰动随训练升高。学生及同场校准使用椭圆摩擦锥，后轮物理仍为有限宽度圆柱，前足仍为球。训练的接触模型可能和原教师不同，先检查新校准结果。
+- **检查运行记录**。在 `dr_resolved.json` 中检查 `vision.renderer=warp_toy_mesh`、`vision.robot_mesh_sha256` 和 `contact_cone=elliptic`。在逐轮记录看 `robot_occlusion`、`dr_tof_fresh_hz`、`dr_tof_age_ms_mean`、`dr_tof_timeout_share`、学生实控的到达、轻碰、超时和数值故障。课程从 4 个玩具起步，最高 80，纯学生连续两窗达标才晋级。
+
+### 纯学生压力测试
+
+训练存档后独立评估。下面每档使用 5 张留出地图，所有环境同时启用全强度物理和重度 V25。常规混合随机域测试可去掉 `--eval-full-dr` 并改用新的输出目录。启动评估前分配空卡。
+
+```bash
+for LEVEL in 4 16 64 80; do
+  ./t1.sh lab toys-distill --toy-root "$TOY_ROOT" --robot-mesh-dir "$MESH" \
+    --eval-student "$OUT/student.pt" --eval-full-dr --toys "$LEVEL" \
+    --seed 990001 --layouts 5 --num-envs 256 --out "$OUT/holdout-full-$LEVEL" || break
+done
+```
+
+网格和随机域是仿真假设。真实相机的内外参、深度单位、曝光与反馈延迟分布、关节顺序和方向、命令限幅、PD 响应与保护停机都需在本机独立核对。先做实录回放与受保护低速测试，通过仿真不等于允许直接高速上机。
+
 ## Precision Trot 单程蒸馏
 
 用 GPU 7 上保存的 `trot-precision` 教师快照新建学生。教师文件可来自仍在训练的机器，蒸馏会复制并冻结启动时读到的版本。下列命令在已分配的空闲卡上运行，保留正在训练的教师进程。设置上文的 `TOY_ROOT` 和 `CUDA_VISIBLE_DEVICES` 后执行。
@@ -66,7 +102,7 @@ OUT="runs/fmn-trot-$(date +%Y%m%d-%H%M%S)"
 新蒸馏任务和独立教师评估默认读取教师存档中的 `record.toy_shapes`。独立学生评估沿用学生存档，旧存档按 `classic` 处理。用 `--toy-shapes rich` 可显式测试更丰富的布局。多教师对比时如果训练形状不同，请为本次评估指定同一个形状集合。教师校准和续训核对形状集合，切换集合请用新目录和 `--init-student`。
 
 * `classic` 用方块、圆柱和球。`rich` 还包含长条、扁圆盘和沿 X、Y、Z 轴放置的胶囊。两种布局在相同地图种子下共用玩具的平面中心。
-* 相机先用包围盒筛选候选，再求射线与有限圆柱侧壁和两端半球的最近交点及法向。学生依旧只收到深度帧、本体信息和航点指令。玩具形状、精确高程和碰撞标签不进入推理观测。
+* 旧版相机先用包围盒筛选候选，再求射线与有限圆柱侧壁和两端半球的最近交点及法向。学生依旧只收到深度帧、本体信息和航点指令。玩具形状、精确高程和碰撞标签不进入推理观测。
 * `metrics.jsonl`、`dr_resolved.json` 和 `evaluation.json` 的 `toy_shapes` 表示实际场景。后者还在每个结果的 `trained_toy_shapes` 记录该策略训练时的设置。
 
 ## 从停在 4 玩具的学生继续改进

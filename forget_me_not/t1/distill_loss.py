@@ -13,6 +13,8 @@ def _loss_sums(model, initial, batch, frames, cuts, heads, frame_scale, swing_we
                *, delta_weight=0., delta_scale=1., ppo=None, ppo_scale=1.):
     # Keep privileged tensors outside the actor, including during replay.
     inputs = {k: batch[k] for k in ("proprio", "command", "depth", "fresh", "done", "choice")}
+    if getattr(model, "sync_read", False):
+        inputs["depth_age_s"] = batch["depth_age_s"]
     out = packed_replay(model, initial, inputs, frames=frames, cuts=cuts, return_memory=heads is not None)
     valid = batch["valid"][..., None]
     # Regress *before* joint limits so an overshooting prediction still gets a

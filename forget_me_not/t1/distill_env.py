@@ -146,6 +146,7 @@ def scene(args, seed, toys, teacher):
                           toy_shapes=getattr(args, "toy_shapes", None) or getattr(teacher, "toy_shapes", "classic"),
                           finish_lead_m=getattr(args, "finish_lead_m", .15),
                           fan_fov_deg=getattr(args, "fan_fov_deg", 112),
+                          contact_cone=getattr(args, "contact_cone", "pyramidal"),
                           limit_n=.5, continue_on_contact=True, lab_graph=args.lab_graph)
     progressive = getattr(args, "progressive_dr", False)
     full, heavy = domain_mix(toys, progressive)
@@ -153,8 +154,14 @@ def scene(args, seed, toys, teacher):
         full = args.full_share
         if not args.eval or not 0. <= full <= 1.:
             raise ValueError("Physical mix override requires evaluation and a probability")
+    if getattr(args, "eval_full_dr", False):
+        if not args.eval or teacher is not None or full != 1. or args.vision_dr != "v25":
+            raise ValueError("Full DR requires autonomous student evaluation with full physics and V25")
+        heavy = 1.
     env = StudentLabEnv(cfg, seed, toys, warming=False)
     try:
+        if getattr(env, "contact_cone", "pyramidal") != cfg.contact_cone:
+            raise ValueError(f"Update the Toy C-DR checkout for the requested {cfg.contact_cone} contact cone")
         if (env.max_episode_length != round(seconds / env.step_dt)
                 or getattr(env.legs.task, "finish_lead_m", None) != cfg.finish_lead_m
                 or getattr(env.legs.task, "fan_fov_deg", None) != cfg.fan_fov_deg
@@ -164,6 +171,13 @@ def scene(args, seed, toys, teacher):
                 or env.legs.settings["speed"] != speed):
             raise ValueError("Update the Toy C-DR checkout for matching deadline, waypoint, toy shapes and gait")
         env.full_probability = full
+        # The camera meshes are read-only and independent of the Toy layout.
+        # Keep them on the training stream across map rebuilds, outside the policy.
+        if not args.eval_teacher and getattr(args, "robot_mesh_dir", None) is not None:
+            from .distill_robot_mesh import RobotMesh
+            if getattr(args, "_robot_mesh", None) is None:
+                args._robot_mesh = RobotMesh(env.sim.mj_model, args.robot_mesh_dir, args.device)
+            env.robot_mesh = args._robot_mesh
         env.legs = JointControl(env.legs, teacher is not None,
                                 terrain=not args.eval and args.terrain_weight > 0,
                                 contact=not args.eval and args.risk_weight > 0,
@@ -173,19 +187,33 @@ def scene(args, seed, toys, teacher):
         env.reset()
         if args.out:
             from t1.domain import manifest
-            from .vision_dr import describe
+            from . import lab_tof
             path = args.out / "dr_resolved.json"
             if progressive or schedule:
                 path = args.out / f"dr_resolved_{toys}.json"
             if not path.exists():
                 dr = manifest(env, "deploy", seed, toys, stage="eval" if args.eval else "train")
-                dr.update(task="toys-distill", vision=describe(args.vision_dr),
-                          episode_seconds=seconds, finish_lead_m=cfg.finish_lead_m,
+                geometry = getattr(args, "vision_geometry", {"renderer": "warp_toy_bvh"})
+                vision = lab_tof.describe(args.vision_dr, renderer=geometry["renderer"])
+                if not args.eval_teacher and geometry["renderer"] == "warp_toy_mesh":
+                    vision["geometry"] = "Triangle floor and toys"
+                    if "robot_mesh_sha256" in geometry:
+                        vision["geometry"] += " with exposure-aligned 16 T1 limb STLs, excluding camera housing"
+                        vision["robot_mesh_sha256"] = geometry["robot_mesh_sha256"]
+                vision["active"] = not args.eval_teacher
+                dr.update(task="toys-distill", vision=vision, eval_full_dr=getattr(args, "eval_full_dr", False),
+                          episode_seconds=seconds, finish_lead_m=cfg.finish_lead_m, contact_cone=cfg.contact_cone,
                           fan_fov_deg=cfg.fan_fov_deg, toy_shapes=cfg.toy_shapes, teacher_speed=speed, gait=cfg.gait,
                           adaptive_speed=adaptive, teacher_only=args.eval_teacher, continue_on_contact=True)
-                dr["domains"]["weak_episode_share"] = 1. - full
+                if not args.eval_teacher and getattr(args, "sync_read", False):
+                    from .distill_navigation import describe
+                    dr["student_navigation_dr"] = describe()
+                    vision["timing"] = "exposure timestamp, skip duplicate and frozen frames"
+                dr["domains"].update(weak_episode_share=1. - full, full_episode_share=full)
                 if args.vision_dr == "v25":
                     dr["vision"].update(light_probability=1. - heavy, heavy_probability=heavy)
+                    if args.eval and not args.eval_teacher:
+                        dr["vision"]["heavy_strength_at_reset"] = 1.
                 path.write_text(json.dumps(dr, indent=2, allow_nan=False))
                 if progressive or schedule:
                     (args.out / "dr_resolved.json").write_text(path.read_text())

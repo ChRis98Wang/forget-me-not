@@ -14,6 +14,7 @@ from torch import nn
 import yaml
 
 from .depth import FAR, NEAR
+from .sync_read import HISTORY, exposure_offset
 
 from forget_me_not.algorithms.modules.memory import AuxTerrainTarget
 from forget_me_not.algorithms.modules.memory_backbones.forget_me_not_memory import (
@@ -67,6 +68,7 @@ class T1Policy(nn.Module):
         super().__init__()
         self.profile = profile
         self.camera = camera
+        self.sync_reader = None
         if command_mode not in ("velocity", "waypoint"):
             raise ValueError(f"Unsupported command mode {command_mode!r}")
         self.command_mode = command_mode
@@ -126,13 +128,15 @@ class T1Policy(nn.Module):
 
     def initial(self, batch_size):
         """One row per robot: transformer cache, side GRU state, latest CNN feature."""
-        return self.scale.new_zeros((batch_size, self.actor.state_dim + self.depth_dim))
+        extra = HISTORY * 3 if self.sync_reader is not None else 0
+        return self.scale.new_zeros((batch_size, self.actor.state_dim + self.depth_dim + extra))
 
     def value(self, proprio, command, height, velocity):
         x = torch.cat((proprio * self.scale, self.encode_command(command), 5 * height, velocity), -1)
         return self.critic(x).squeeze(-1)
 
-    def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None):
+    def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None,
+            depth_age_s=None):
         """Process one 20 ms tick. Inputs are batched; depth is optical Z in metres.
 
         During replay pass each tick's original aux['choice']. Reset done rows to
@@ -143,6 +147,10 @@ class T1Policy(nn.Module):
         """
         a = self.actor
         n = a.state_dim - a.odometer_side_state_dim
+        if self.sync_reader is not None:
+            if depth_age_s is None or depth_age_s.shape != fresh.shape:
+                raise ValueError("Expected ToF exposure age per lane")
+            state, history = state.split((n + a.odometer_side_state_dim + self.depth_dim, HISTORY * 3), -1)
         memory, odo, vision = state.split((n, a.odometer_side_state_dim, self.depth_dim), dim=-1)
         p = proprio * self.scale
         x = a.odo_encoder(torch.cat((p, a.mirror_observation(p)), dim=0))
@@ -154,6 +162,10 @@ class T1Policy(nn.Module):
             torch.cat(x.chunk(2), dim=-1), odo[None], a.reference_step_input(p)
         )
         step = increments[:, :3]
+        tail = ()
+        if self.sync_reader is not None:
+            window = torch.cat((history.view(-1, HISTORY, 3), step.detach()[:, None]), 1)
+            tail = (window[:, 1:].flatten(1),)
         ids = fresh.nonzero(as_tuple=True)[0] if fresh_ids is None else fresh_ids
         count = len(ids)
         full = count > 0 and count == len(p)
@@ -172,22 +184,26 @@ class T1Policy(nn.Module):
             active = memory.clone() if full else memory.index_select(0, ids)
             active[:, a.cache_state_dim + a.memory_dim] = a.frame_stride
             a._pose_step = step.detach() if full else step.detach().index_select(0, ids)
+            entry_pose = None
+            if self.sync_reader is not None:
+                entry_pose = exposure_offset(window if full else window.index_select(0, ids),
+                                             depth_age_s if full else depth_age_s.index_select(0, ids))
             if replay_choice is not None and not full:
                 replay_choice = replay_choice.index_select(0, ids)
             _, new, selected = a._backbone_step(
                 token, active[None], sequence_grad=True, return_choice=True,
-                replay_choice=replay_choice,
+                replay_choice=replay_choice, entry_pose=entry_pose,
             )
         if full:
             # The backbone already advanced every pose and produced every row.
-            updated = torch.cat((new[0], next_odo[0], vision), -1)
+            updated = torch.cat((new[0], next_odo[0], vision, *tail), -1)
             choice = selected
         else:
             # Hold the cache and move pose tags on non-camera ticks. Assemble
             # once, then patch any fresh rows before using the new tensor.
             valid = memory[:, a.cache_state_dim - a.memory_length:a.cache_state_dim] > .5
             tags = pose_advance_torch(a._split_pose(memory), step.detach()) * valid[:, None]
-            updated = torch.cat((memory[:, :-3*a.memory_length], tags.flatten(1), next_odo[0], vision), -1)
+            updated = torch.cat((memory[:, :-3*a.memory_length], tags.flatten(1), next_odo[0], vision, *tail), -1)
             choice = p.new_zeros((len(p), a.long_term_length), dtype=torch.bool)
             if count:
                 updated[:, :n].index_copy_(0, ids, new[0])
@@ -195,6 +211,8 @@ class T1Policy(nn.Module):
         readout = updated[:, a.cache_state_dim:a.cache_state_dim + a.memory_dim]
         if torch.is_grad_enabled():
             readout = readout.clone()
+        if self.sync_reader is not None:
+            readout = self.sync_reader.online(a, updated, readout, features[..., :-self.depth_dim], depth_age_s)
         head = a._with_estimate(a._head_input(readout, residual), increments)
         mean = a.module(head)
         aux = dict(height=a.aux_terrain_prediction, velocity=a.aux_odometry_prediction,

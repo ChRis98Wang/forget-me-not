@@ -7,6 +7,8 @@ over new camera frames, projecting each old key/value just once per layer.
 import numpy as np
 import torch
 
+from .sync_read import HISTORY, exposure_poses
+
 from forget_me_not.algorithms.modules.memory_backbones.forget_me_not_memory import (
     age_rel_features_torch, pose_features_torch,
 )
@@ -73,7 +75,7 @@ def integrated_steps(step, done):
     return torch.stack((segmented_sum(c*dx - s*dy), segmented_sum(s*dx + c*dy), heading), -1)
 
 
-def _metadata(a, mem, flags, frame_t, valid, episode, choices, motion):
+def _metadata(a, mem, flags, frame_t, valid, episode, choices, motion, optical=None):
     """All camera queries see exactly the keys retained before their own update."""
     count, frames = frame_t.shape
     size, long = a.memory_length, a.long_term_length
@@ -102,7 +104,8 @@ def _metadata(a, mem, flags, frame_t, valid, episode, choices, motion):
     age = (query_number[..., None] - key_number[:, None]).clamp_min(0)
 
     query_pose = motion[frame_t, rows]
-    key_pose = torch.cat((a._split_pose(mem).transpose(1, 2), query_pose), 1)
+    key_pose = torch.cat((a._split_pose(mem).transpose(1, 2),
+                          query_pose if optical is None else optical), 1)
     x, y, yaw = (key_pose[:, None] - query_pose[:, :, None]).unbind(-1)
     angle = query_pose[..., 2:3]
     c, s = angle.cos(), angle.sin()
@@ -111,11 +114,15 @@ def _metadata(a, mem, flags, frame_t, valid, episode, choices, motion):
 
 
 def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memory=False):
-    """Jointly evaluate all new tokens, holding the readout between arrivals."""
+    """Replay all new tokens and optional control-rate reads without future keys."""
     a = model.actor
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
             a.selection == "attention_score" and a.pose_code == "logit+read" and not a.age_head):
         raise ValueError("Packed T1 replay requires the T1 small or paper actor configuration")
+    reader = getattr(model, "sync_reader", None)
+    if reader is not None:
+        initial, history = initial.detach().split((a.state_dim + model.depth_dim, HISTORY * 3), -1)
+        history = history.view(-1, HISTORY, 3)
     memory, odo, vision = initial.detach().split(
         (a.state_dim - a.odometer_side_state_dim, a.odometer_side_state_dim, model.depth_dim), -1)
     cache, flags, held, _ = a._unpack(memory[None])
@@ -149,19 +156,31 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, return_memor
     latent = a.observation_encoders["actor_obs_camera_depth"](model.encode_depth(image))
     features = torch.cat((p, model.encode_command(batch["command"]), hold(vision, latent)), -1)
     h = a.embedding(a.memory_encoder(features[frame_t, b[:, None]]))
+    motion = integrated_steps(increment.detach(), done)
+    optical = None
+    if reader is not None:
+        optical = exposure_poses(history, increment.detach(), batch["depth_age_s"], episode, motion)
+        optical = optical[frame_t, b[:, None]]
     age, mask, poses = _metadata(a, memory, flags, frame_t, valid, episode,
-                                 batch["choice"], integrated_steps(increment.detach(), done))
+                                 batch["choice"], motion, optical)
     codes = a.age_codes(age)
     lifetime = a.learned_age_offset(torch.cat((cache[:, 0], h), 1))
     rel = age_rel_features_torch(age, lifetime[:, None], a.age_rel_seconds, a.recent_length)
     relative = a.relative_table
     for layer, block in enumerate(a.layers):
+        if reader is not None and layer == a.num_layers - 1:
+            # The online TXL cache contains inputs, not outputs, of this layer.
+            new_tokens = h
         h, _ = a._selection_block(
             block, h, cache[:, layer], relative, codes, mask, None,
             pose=(poses, a.pose_proj[layer], a.pose_bias[layer], a.pose_read[layer]),
             rel=(rel, a.age_rel_map[layer]),
         )
     readout = hold(held, a.down_projection(a.final_norm(h)))
+    if reader is not None:
+        readout = reader.replay(readout, features[..., :-model.depth_dim], batch["depth_age_s"],
+                                cache, flags, a._split_pose(memory).transpose(1, 2), new_tokens,
+                                optical, valid, frame_ep, index, episode, motion)
     hidden = a._head_input(readout, a.residual_encoder(features))
     # The T1 head explicitly masks the integrated odometry estimate.
     head = torch.cat((hidden, hidden.new_zeros(steps, count, a.odometer_width)), -1)

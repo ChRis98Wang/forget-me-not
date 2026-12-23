@@ -21,8 +21,9 @@ def _value(model, obs):
 
 
 def _act(model, obs, state, choice=None, fresh_ids=None):
+    timing = {"depth_age_s": obs["depth_age_s"]} if "depth_age_s" in obs else {}
     return model.act(obs["proprio"], obs["command"], obs["depth"], obs["fresh"],
-                     state, replay_choice=choice, fresh_ids=fresh_ids)
+                     state, replay_choice=choice, fresh_ids=fresh_ids, **timing)
 
 
 def _sample_action(model, obs, state, fresh_ids, width=128):
@@ -258,6 +259,8 @@ def replay(model, initial, batch):
     arrivals, resets = torch.stack((batch["fresh"], batch["done"])).cpu().numpy()
     for i, done in enumerate(batch["done"]):
         obs = {key: batch[key][i] for key in ("proprio", "command", "depth", "fresh")}
+        if "depth_age_s" in batch:
+            obs["depth_age_s"] = batch["depth_age_s"][i]
         mean, state, aux = _act(model, obs, state, batch["choice"][i],
                                  np.flatnonzero(arrivals[i]).tolist())
         records.append(dict(mean=mean, **aux))

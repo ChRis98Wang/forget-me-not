@@ -10,8 +10,10 @@ import numpy as np
 import torch
 
 from . import gait, waypoint
+from .depth import FAR, NEAR
 from .inference import T1Controller, _vector
 from .policy import T1Policy
+from .sync_read import HISTORY, SyncReader
 
 FORMAT = "fmn_toy_joint_v1"
 
@@ -42,8 +44,13 @@ class JointStudent(T1Policy):
 
     action_contract = FORMAT
 
-    def __init__(self, profile="small", lo=None, hi=None):
+    def __init__(self, profile="small", lo=None, hi=None, *, sync_read=False):
+        if type(sync_read) is not bool:
+            raise ValueError("Expected boolean sync_read")
         super().__init__(profile=profile, command_mode="waypoint", camera="tof_v25")
+        self.sync_read = sync_read
+        if sync_read:
+            self.sync_reader = SyncReader(self.actor)
         self.critic.requires_grad_(False)
         self.log_std.requires_grad_(False)
         home, scale = _normalization(self.scale.device, self.scale.dtype)
@@ -78,6 +85,8 @@ class JointController(T1Controller):
     action_contract = FORMAT
 
     def __init__(self, policy, *, frequency, device="cpu", max_age_s=.15, timeout_s=.50, initial_phase=0.):
+        if getattr(policy, "sync_read", False) and max_age_s > (HISTORY + 1) * gait.DT:
+            raise ValueError("Fresh frame age exceeds available odometry history")
         self.initial_phase = initial_phase
         super().__init__(policy, device=device, frequency=frequency, enhanced_tof=True,
                          max_age_s=max_age_s, timeout_s=timeout_s)
@@ -88,9 +97,9 @@ class JointController(T1Controller):
         ckpt = torch.load(path, map_location="cpu", weights_only=True)
         if ckpt.get("format") != FORMAT:
             raise ValueError(f"Expected a distilled {FORMAT} checkpoint")
-        policy = JointStudent(ckpt["profile"])
-        policy.load_state_dict(ckpt["student"], strict=True)
         config = ckpt.get("config", {})
+        policy = JointStudent(ckpt["profile"], sync_read=config.get("sync_read", False))
+        policy.load_state_dict(ckpt["student"], strict=True)
         if config.get("gait") == "cat-smooth" and config.get("teacher_speed", .2) > .5:
             timing.setdefault("initial_phase", .25)
         return cls(policy, frequency=ckpt["frequency"], device=device, **timing)
@@ -107,6 +116,14 @@ class JointController(T1Controller):
         self.previous_q_command = self.policy.home[None]
         self.time_s = self.depth_time_s = self._depth = None
 
+    def _frame(self, now, frame, stamp):
+        # Let the standard timing and V25 shape checks run first. A raw
+        # exposure with only isolated returns can be empty after reduction.
+        z, stamp, fresh = super()._frame(now, frame, stamp)
+        if self.policy.sync_read and fresh and not ((z >= NEAR) & (z < FAR)).any():
+            raise ValueError("No usable ToF optical Z in metres after preprocessing")
+        return z, stamp, fresh
+
     @torch.inference_mode()
     def step(self, *, time_s, omega, gravity, q, qd, command, depth_m=None, depth_time_s=None):
         """Return a NumPy vector of 12 absolute angles (radians) in gait.MOTORS order.
@@ -114,7 +131,8 @@ class JointController(T1Controller):
         Supply body gyro, unit projected gravity, leg q/qd and heading-frame
         [x_h, y_h, sin(yaw_error), cos(yaw_error), remaining_seconds]. Use a
         common monotonic clock for ticks and new optical-Z depth exposures
-        (190×288 V25 raw or 42×72 processed, metres). No actuator I/O.
+        (190×288 V25 raw or 42×72 processed, metres). Synchronized students
+        reject fresh frames with no valid return on the policy grid. No actuator I/O.
         """
         if not math.isfinite(time_s) or (
             self.time_s is not None and abs(time_s - self.time_s - gait.DT) > gait.DT / 2
@@ -134,7 +152,8 @@ class JointController(T1Controller):
         gyro, g, pos, vel, cmd = inputs.split((3, 3, 12, 12, 5), dim=-1)
         x = student_observation(gyro, g, pos, vel, self.previous_q_command, self.phase)
         depth, stamp, fresh = self._frame(time_s, depth_m, depth_time_s)
-        mean, memory, _ = self.policy.act(x, cmd, depth, torch.tensor([fresh], device=self.device), self.memory)
+        timing = {"depth_age_s": x.new_tensor([time_s - stamp])} if self.policy.sync_read else {}
+        mean, memory, _ = self.policy.act(x, cmd, depth, torch.tensor([fresh], device=self.device), self.memory, **timing)
         angles = self.policy.decode(mean)
         result = angles[0].cpu().numpy().copy()
         if not np.isfinite(result).all():
