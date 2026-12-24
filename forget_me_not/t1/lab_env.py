@@ -24,6 +24,7 @@ def _device(device):
 class LabEnv:
     """50 Hz batched rollout with partial reset and 10 Hz per-lane exposures."""
     walk = False
+    record_toy_touch = False
     depth_age_ticks = None  # opt-in timestamp metadata for V5
 
     def __init__(self, count, cfg, seed, device, *, lab_tof_mode="v25", graph=True, fused_tof=False):
@@ -285,6 +286,10 @@ class LabEnv:
                                                         lift, contact, pit, before)
         if timer:
             timer.mark("task")
+        if self.record_toy_touch:
+            # These are per-limb peak-force events from the physics substeps.
+            # Capture them before reset, never in the observation dictionary.
+            metrics["limb_toy_touch"] = self.state["toy_touch"].clone()
         self.vision_steps += 1
         self.ticks += 1
         arrived = self.ticks % _CAMERA_STEPS == 0

@@ -16,6 +16,11 @@ W, H = 896, 672
 OFFSET = 52
 
 
+def frame_size(risk_panel):
+    """Preserve the full waypoint, scene, score and ToF panels for V6."""
+    return (1536 if risk_panel else 1280), 800
+
+
 @lru_cache(maxsize=None)
 def _font(size):
     try:
@@ -103,6 +108,62 @@ def _footholds(draw, scores):
         draw.text((x+11, 695), title, font=_font(12), fill=INK, anchor="lm")
 
 
+def _risk_panel(draw, current, memory, contact):
+    """Compare channel 0 at identical candidate positions. Up is +X and left is +Y."""
+    draw.line((1280, 52, 1280, 796), fill="#284354")
+
+    def text(x, y, label, size=14, color=INK, anchor="lm"):
+        draw.text((x, y), label, font=_font(size), fill=color, anchor=anchor)
+
+    text(1296, 26, "03   Foothold risk", 19, MINT)
+    text(1296, 62, "P(footprint overlap)", 16)
+    text(1465, 62, "2 cm", 15, SUB)
+    draw.polygon([(1514, 54), (1509, 62), (1519, 62)], fill=INK)
+    draw.line((1514, 61, 1514, 68), fill=INK, width=2)
+    unknown = "#384956"
+    draw.rectangle((1298, 81, 1310, 93), fill=unknown, outline=SUB)
+    text(1317, 87, "No history", 14, SUB)
+    draw.rectangle((1419, 81, 1431, 93), outline=INK, width=2)
+    text(1438, 87, "Center", 14, SUB)
+    # Shared linear scale. A missing history entry is distinct from 0% risk.
+    colors = np.array([[31, 124, 164], [255, 204, 119], [252, 74, 72]])
+    lut = np.stack([np.interp(np.arange(101), [0, 50, 100], c) for c in colors.T], -1).astype(np.uint8)
+    for start, title, data in ((105, "Current", current), (390, "FMN history", memory)):
+        tiles = data[:, ::-1, ::-1, 0]
+        known = (tiles >= 0.) & (tiles <= 1.)
+        draw.rounded_rectangle((1296, start, 1520, start+272), radius=8, fill="#102635")
+        text(1310, start+19, title, 16, MINT)
+        text(1506, start+19, f"{known.sum()} / {known.size}", 14, SUB, "rm")
+        for i, leg in enumerate(LEGS):
+            x, y = 1310 + 111*(i % 2), start + 62 + 117*(i // 2)
+            center = f"{tiles[i, 3, 3]:.1%}" if known[i, 3, 3] else "--"
+            text(x, y-12, leg, 14, SUB)
+            text(x+83, y-12, center, 14, INK, "rm")
+            for row, col in np.ndindex(7, 7):
+                left, top = x + col*12, y + row*12
+                color = tuple(lut[round(100.*float(tiles[i, row, col]))]) if known[i, row, col] else unknown
+                draw.rectangle((left, top, left+10, top+10), fill=color)
+            draw.rectangle((x+35, y+35, x+47, y+47), outline=INK, width=2)
+    text(1297, 680, "0%", 14, SUB)
+    for i, color in enumerate(lut):
+        x = 1325 + i*3//2
+        draw.rectangle((x, 676, x+1, 684), fill=tuple(color))
+    text(1520, 680, "100%", 14, SUB, "rm")
+    # This is a per-limb future event, separate from footprint geometry.
+    draw.rounded_rectangle((1296, 697, 1520, 792), radius=8, fill="#102635")
+    text(1408, 713, "Toy contact   /   uncalibrated", 14, GOLD, "mm")
+    from .collision_risk import COLLISION_METADATA
+    from .gait import DT
+    threshold = COLLISION_METADATA["contact_threshold_n"]
+    horizon = COLLISION_METADATA["contact_horizon_ticks"]*DT*1000
+    text(1408, 733, f"> {threshold:g} N   /   next {horizon:.0f} ms", 14, SUB, "mm")
+    for i, leg in enumerate(LEGS):
+        x = 1327 + 54*i
+        text(x, 754, leg, 14, SUB, "mm")
+        value = f"{contact[i]:.1%}" if 0. <= contact[i] <= 1. else "--"
+        text(x, 775, value, 13, INK, "mm")
+
+
 class Canvas:
     def __init__(self, model, *, foothold_panel=False):
         # V5 uses a separate left column so the score grids never hide a foot.
@@ -123,7 +184,7 @@ class Canvas:
         self.renderer.close()
 
     def draw(self, env, args, trial, goal, heading, cmd, raw, policy, now, stamp, source, fresh, frozen,
-             uwb_fix=None, relief=None, returning=None, footholds=None):
+             uwb_fix=None, relief=None, returning=None, footholds=None, risk=None, risk_memory=None, contact=None):
         base = env.data.qpos[:2]
         error = np.linalg.norm(goal - base)
         self.camera.azimuth = math.degrees(heading) + 55
@@ -140,7 +201,7 @@ class Canvas:
             if geom.objid in self.colors:
                 geom.rgba[:3] = self.colors[geom.objid]
         _markers(scene, base, goal, heading)
-        image = Image.new("RGB", (1280, 800), "#0c1c2a")
+        image = Image.new("RGB", frame_size(risk is not None), "#0c1c2a")
         image.paste(Image.fromarray(SCENE_LUT[self.renderer.render()]), (self.scene_x, OFFSET))
         draw = ImageDraw.Draw(image)
 
@@ -193,6 +254,8 @@ class Canvas:
             text(30, 422, f"Peak   {relief.max()*1000:.0f} mm", INK, 15)
         if footholds is not None:
             _footholds(draw, footholds)
+        if risk is not None:
+            _risk_panel(draw, risk, risk_memory, contact)
         text(20, 747, f"WAYPOINT    {error:.2f} m    /    {math.degrees(bearing):+.1f} deg", MINT, 19)
         text(421, 747, f"Goal radius {RADIUS:.2f} m", SUB)
         text(643, 747, "Arrow = goal yaw", GOLD)

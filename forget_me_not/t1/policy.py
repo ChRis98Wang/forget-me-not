@@ -95,6 +95,10 @@ class T1Policy(nn.Module):
         nn.init.orthogonal_(a.module[-1].weight, gain=0.01)
         nn.init.zeros_(a.module[-1].bias)
         self.depth_dim = cfg.observation_encoders["camera_depth"][-1]
+        self.collision_probability = False
+        self.risk_mode = "full"
+        self.contact_dim = 0
+        self.risk_dim = 0  # size of one of two raw probability maps
         self.foothold_memory = False
         self.foothold_mode = "full"  # only changed by offline paired evaluation
         self.patch_dim = self.foothold_dim = self.history_dim = 0
@@ -184,6 +188,89 @@ class T1Policy(nn.Module):
                 wide.weight[:, split:-self.relief_dim].zero_()
             encoder[0] = wide
 
+    @torch.no_grad()
+    def enable_collision_probability(self):
+        """V6. Predict before attention, then write the same output to the new slot."""
+        from . import collision_risk as risk
+        if self.collision_probability or not self.foothold_memory:
+            raise ValueError("Collision probability requires the V5 actor and one setup call")
+        self.collision_probability = True
+        self.risk_dim = risk.RISK_DIM
+        self.contact_dim = 4
+        self.risk_head = risk.RiskHead(self.depth_dim).to(self.scale.device)
+        # PPO trains this embedding. Only the proper scoring loss trains
+        # the forecast head, preventing reward from shaping its probability.
+        self.risk_embedding = nn.Sequential(nn.Linear(risk.POINTS*5+self.contact_dim, risk.EMBED, bias=False),
+                                            nn.ELU()).to(self.scale.device)
+        self.patch_dim += self.actor.memory_length * (risk.POINTS+self.contact_dim)
+        # Hold raw probabilities for recording alongside the token features.
+        self.depth_dim += risk.EMBED + 2*self.risk_dim + self.contact_dim
+        for encoder in (self.actor.memory_encoder, self.actor.residual_encoder):
+            old = encoder[0]
+            wide = nn.Linear(old.in_features+risk.EMBED, old.out_features,
+                             device=old.weight.device, dtype=old.weight.dtype)
+            split = old.in_features - self.foothold_dim - self.relief_dim
+            wide.weight[:, :split].copy_(old.weight[:, :split])
+            wide.weight[:, split+risk.EMBED:].copy_(old.weight[:, split:])
+            wide.bias.copy_(old.bias)
+            encoder[0] = wide
+
+    @property
+    def recorded_dim(self):
+        return 2*self.risk_dim + self.contact_dim + self.foothold_dim + self.relief_dim
+
+    def _risk_map(self, state, index):
+        if not self.collision_probability:
+            raise ValueError("Expected a V6 actor")
+        start = state.shape[-1] - self.recorded_dim + index*self.risk_dim
+        return state[:, start:start+self.risk_dim].reshape(len(state), 4, 7, 7, 2)
+
+    def held_risk(self, state):
+        """Latest collision and <1 cm probabilities, before any history fusion."""
+        return self._risk_map(state, 0)
+
+    def held_risk_memory(self, state):
+        """Probability pair read from *prior* slots. A missing pair is (-1, -1)."""
+        return self._risk_map(state, 1)
+
+    def held_contact_risk(self, state):
+        """Probability of force above threshold at each limb within the next 200 ms."""
+        if not self.collision_probability:
+            raise ValueError("Expected a V6 actor")
+        start = state.shape[-1] - self.recorded_dim + 2*self.risk_dim
+        return state[:, start:start+self.contact_dim]
+
+    def risk_features(self, base, feet, prior, local):
+        """Predict once per new frame. History is a separate actor cue.
+
+        Keep past predictions out of the forecast model itself, so revisiting
+        a location cannot recursively turn a guess into a confident label.
+        """
+        from .collision_risk import probabilities
+        if prior is None:
+            raise ValueError("V6 needs aligned prior risk maps for replay")
+        logits = self.risk_head(base, feet)
+        prob = probabilities(logits.detach())
+        motion = self.risk_head.motion(torch.cat((base, local, prob.flatten(-2)), -1))
+        contact = motion.detach().float().sigmoid()
+        if self.risk_mode != "full":
+            prior = torch.full_like(prior, -1.)
+        present = (prior[..., :1] >= 0.).float()
+        evidence = torch.cat((prob, prior.clamp_min(0.), present), -1)
+        embedded = self.risk_embedding(torch.cat((evidence.flatten(-2), contact), -1))
+        if self.risk_mode == "off":
+            embedded = torch.zeros_like(embedded)
+        split = base.shape[-1] - self.foothold_dim - self.relief_dim
+        return torch.cat((base[..., :split], embedded, prob.flatten(-2), prior.flatten(-2),
+                          contact, base[..., split:]), -1), logits, motion
+
+    def policy_vision(self, vision):
+        """Omit the two raw maps from the network once their embedding is present."""
+        if not self.collision_probability:
+            return vision
+        return torch.cat((vision[..., :-self.recorded_dim],
+                          vision[..., -(self.foothold_dim+self.relief_dim):]), -1)
+
     def held_footholds(self, state):
         """Signed FL/FR/RL/RR scores supplied to both actor paths on this control tick."""
         if not self.foothold_memory:
@@ -214,6 +301,11 @@ class T1Policy(nn.Module):
             self.enable_spatial_toys(ckpt["env"].get("mount"))
         if ckpt.get("training", {}).get("foothold_memory"):
             self.enable_foothold_memory()
+        if ckpt.get("training", {}).get("collision_probability"):
+            from .collision_risk import COLLISION_METADATA
+            if any(ckpt["training"].get(k) != v for k, v in COLLISION_METADATA.items()):
+                raise ValueError("Invalid V6 probability schema")
+            self.enable_collision_probability()
         weights = ckpt["model"]
         if ckpt.get("training", {}).get("fmn_toys"):
             self.critic = None
@@ -287,6 +379,7 @@ class T1Policy(nn.Module):
         memory, odo, _, history, vision = state.split(
             (n, a.odometer_side_state_dim, self.patch_dim, self.history_dim, self.depth_dim), dim=-1)
         p = proprio * self.scale
+        encoded_command = self.encode_command(command)
         x = a.odo_encoder(torch.cat((p, a.mirror_observation(p)), dim=0))
         # Recurrent Linear and LayerNorm save their inputs for backward.
         # A tiny view would pin the whole 200-token state for every 50 Hz tick.
@@ -318,13 +411,21 @@ class T1Policy(nn.Module):
                 relief, scores = spatial_tof.foothold_grids(image, mount_xy=self.relief_mount, exposure_pose=offset)
                 captured = fm.encode(scores)
                 geometry = self.foot_centres, self.foot_offsets, self.foot_channels
-                feet, bonus = fm.lookup(a, memory, self.patch_bank(state), increments[:, :3],
-                                        None if full else ids, geometry)
+                feet, bonus, *past = fm.lookup(a, memory, self.patch_bank(state), increments[:, :3],
+                                               None if full else ids, geometry, risk=self.collision_probability)
                 if self.foothold_mode != "full":
                     bonus = None  # use original attention-only ranking
                     if self.foothold_mode == "off":
                         feet = torch.zeros_like(feet)
                 latent = self.visual_features(image, relief/.04, feet)
+                if self.collision_probability:
+                    from .collision_risk import store
+                    local = torch.cat((p, encoded_command), -1)
+                    if not full:
+                        local = local.index_select(0, ids)
+                    latent, _, _ = self.risk_features(latent, feet, past[0], local)
+                    captured = store(captured, self.held_risk(latent).flatten(1, 3), feet,
+                                     self.held_contact_risk(latent))
             else:
                 latent = self.visual_features(image)
             if inplace:
@@ -334,7 +435,7 @@ class T1Policy(nn.Module):
                     vision.index_copy_(0, ids, latent)
             else:
                 vision = latent if full else vision.index_copy(0, ids, latent)
-        features = torch.cat((p, self.encode_command(command), vision), dim=-1)
+        features = torch.cat((p, encoded_command, self.policy_vision(vision)), dim=-1)
         residual = a.residual_encoder(features)
         token = None
         if count:

@@ -55,6 +55,10 @@ def export(checkpoint, out):
     if controller.policy.foothold_memory:
         payload["deployment"] = "t1_precision_foothold_v1"
         payload["training"]["foothold_memory"] = True
+    if controller.policy.collision_probability:
+        from .collision_risk import COLLISION_METADATA
+        payload["deployment"] = "t1_precision_collision_v1"
+        payload["training"].update(COLLISION_METADATA)
     if "toy_objective" in training:
         payload["training"]["toy_objective"] = training["toy_objective"]
     out.parent.mkdir(parents=True, exist_ok=True)

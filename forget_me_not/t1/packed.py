@@ -198,7 +198,15 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, schedule=Non
     if feet is not None:
         feet = feet[:frames].transpose(0, 1)
     latent = model.visual_features(image, relief, feet)
-    features = torch.cat((p, model.encode_command(batch["command"]), schedule.hold(vision, latent)), -1)
+    encoded_command = model.encode_command(batch["command"])
+    if model.collision_probability:
+        prior = batch.get("risk_memory_frames")
+        if prior is None:
+            raise ValueError("V6 replay requires recorded risk memory")
+        local = torch.cat((p, encoded_command), -1)[schedule.frame_t, schedule.rows]
+        latent, risk_logits, motion_logits = model.risk_features(latent, feet, prior[:frames].transpose(0, 1), local)
+    held_features = schedule.hold(model.policy_vision(vision), model.policy_vision(latent))
+    features = torch.cat((p, encoded_command, held_features), -1)
     readout = _memory_readout(a, memory, features, schedule, batch["choice"], motion)
     hidden = a._head_input(readout, a.residual_encoder(features))
     # The T1 head explicitly masks the integrated odometry estimate.
@@ -206,6 +214,9 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, schedule=Non
     out = dict(mean=a.module(head), height=a.aux_terrain_prediction,
                velocity=a.aux_odometry_prediction, stationary=a.aux_stationary_logit,
                step=increment, choice=batch["choice"])
+    if model.collision_probability:
+        out["risk_logits"] = risk_logits
+        out["motion_logits"] = motion_logits
     if model.fmn_toys:
         # Supervise h_k alone, never the 50 Hz bypass or the privileged critic.
         memory_features = a._memory_features(readout)

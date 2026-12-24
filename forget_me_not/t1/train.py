@@ -185,6 +185,7 @@ class Stream:
                 raise ValueError(f"Run ./t1.sh lab install before using Isaac Lab ({exc})") from exc
             envs = LabEnv(count, env_cfg, seed, state.device, lab_tof_mode=lab_tof_mode,
                           graph=lab_graph, fused_tof=lab_fused_tof)
+            envs.record_toy_touch = model.collision_probability
             if model.foothold_memory:
                 envs.depth_age_ticks = torch.zeros(count, dtype=torch.long, device=state.device)
         elif engine == "mujoco":
@@ -227,8 +228,7 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
                    if model.foothold_memory else initial.clone())
         critic_initial = stream.critic_state.detach().clone()
     if compact:
-        camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride,
-                              model.relief_dim + model.foothold_dim)
+        camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride, model.recorded_dim)
     actor_kv = critic_kv = None
     stream.kv_mib = 0.
     if model.fmn_toys and kv_budget is not None:
@@ -276,7 +276,7 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
         if compact:
             # Snapshot measured relief before the live bank is reset. It is
             # deterministic, never uses labels, and is shared by all PPO epochs.
-            grid = new_state[:, -(model.relief_dim+model.foothold_dim):] if model.spatial_toys else None
+            grid = new_state[:, -model.recorded_dim:] if model.spatial_toys else None
             camera.record(stream.fresh_ids, grid)
         dist = _distribution(model, mean)
         raw = dist.sample()
@@ -369,7 +369,18 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
             measured = camera.relief[:len(batch["depth_frames"])]
             batch["relief_frames"] = measured[..., -model.relief_dim:]
             if model.foothold_memory:
-                batch["foothold_frames"] = measured[..., :model.foothold_dim]
+                batch["foothold_frames"] = measured[..., -(model.foothold_dim+model.relief_dim):-model.relief_dim]
+            if model.collision_probability:
+                # Score the actual forecasts collected before this PPO update.
+                # Only prior observations need to be replayed across epochs.
+                pair = measured[..., :2*model.risk_dim].unflatten(-1, (2, model.foothold_dim, 2))
+                batch["risk_frames"], batch["risk_memory_frames"] = pair.unbind(-3)
+                start = 2*model.risk_dim
+                batch["contact_frames"] = measured[..., start:start+model.contact_dim]
+                if "limb_toy_touch" in batch:
+                    from .collision_risk import contact_targets
+                    batch["contact_target"], batch["contact_valid"] = contact_targets(
+                        batch.pop("limb_toy_touch"), batch["done"], batch["numeric_reset"])
     if model.fmn_toys:
         batch["critic_initial"] = critic_initial[None]
         # Do not write the next observation twice at a rollout boundary.
@@ -567,13 +578,24 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
             clearance, metrics = clearance_loss(out["clearance_frames"], batch["clearance"], schedule)
             loss = loss + .1*clearance
             stats.update(metrics, loss=loss)
+            if model.collision_probability:
+                from . import collision_risk
+                labels = batch["clearance"][schedule.frame_t, schedule.rows]
+                nll = collision_risk.loss(out["risk_logits"], schedule.valid, labels)
+                loss = loss + collision_risk.COLLISION_METADATA["collision_loss_weight"]*nll
+                idx = schedule.frame_t, schedule.rows
+                valid = schedule.valid & batch["contact_valid"][idx]
+                ce = collision_risk.contact_loss(out["motion_logits"], valid, batch["contact_target"][idx])
+                loss = loss + collision_risk.COLLISION_METADATA["contact_loss_weight"]*ce
+                stats.update(collision_loss=nll, contact200_loss=ce, loss=loss)
     return loss, {k: v.detach() for k, v in stats.items()}
 
 
 # Diagnostics stay in the rollout and are reduced once after PPO. toy_events
 # selects the toy map objective. It is not a policy input.
 _REPLAY_KEYS = ("fresh", "done", "proprio", "command", "height", "velocity", "pose",
-                "target_step", "depth_frames", "relief_frames", "foothold_frames", "depth", "choice", "critic_choice",
+                "target_step", "depth_frames", "relief_frames", "foothold_frames", "risk_memory_frames",
+                "contact_target", "contact_valid", "depth", "choice", "critic_choice",
                 "critic_initial", "raw", "adv", "returns", "old_logp", "toy_events", "clearance")
 
 
@@ -597,7 +619,7 @@ def _backward_minibatch(model, initial, replay_data, start, size, width, order, 
                 if key == "critic_initial":
                     data[key] = value[0].index_select(0, rows)[None]
                 else:
-                    if key in ("depth_frames", "relief_frames", "foothold_frames"):
+                    if key in ("depth_frames", "relief_frames", "foothold_frames", "risk_memory_frames"):
                         value = value[:frames]
                     data[key] = value[:, rows]
         if model.fmn_toys and state.is_cuda:
@@ -737,6 +759,19 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
         schedule = _frame_schedule(batch, len(batch["foothold_frames"]), cuts=[])
         labels = batch["clearance"][schedule.frame_t, schedule.rows]
         stats.update(diagnostics(batch["foothold_frames"].transpose(0, 1), schedule.valid, labels))
+        if model.collision_probability:
+            from . import risk_metrics
+            stats.update(risk_metrics.diagnostics(batch["risk_frames"].transpose(0, 1), schedule.valid, labels))
+            prior = batch["risk_memory_frames"].transpose(0, 1)
+            available = (prior[..., 0] >= 0.) & schedule.valid[..., None] & labels.isfinite()
+            stats["risk_memory_known"] = available.sum()
+            stats["risk_memory_coverage"] = available.sum() / stats["collision_candidates"].clamp_min(1)
+            err = prior[..., 0] - (labels <= 0.).float()
+            stats["risk_memory_error_sum"] = torch.where(available, err.square(), 0.).sum()
+            stats["risk_memory_brier"] = stats["risk_memory_error_sum"] / available.sum().clamp_min(1)
+            idx = schedule.frame_t, schedule.rows
+            stats.update(risk_metrics.contact_diagnostics(batch["contact_frames"].transpose(0, 1),
+                         schedule.valid & batch["contact_valid"][idx], batch["contact_target"][idx]))
     if "relief_frames" in batch:
         # Sensor-only 20 mm detections vs delivery-time labels. Keep separate
         # from the learned occupancy head, including during zero predictions.
@@ -832,8 +867,8 @@ def adapt_actor_lr(optimizer, metrics, target_kl, base_lr):
     return group["lr"]
 
 
-# The two small linear decoders never produce actions or values. Their LR
-# must not collapse with the KL-limited actor (often below 3e-6).
+# Keep the supervised decoders at a fixed learning rate. V6 uses their
+# detached forecasts in a separate PPO-trained, KL-limited embedding.
 SPATIAL_HEAD_LR = 1.e-3
 
 
@@ -845,7 +880,7 @@ def make_optimizer(model, lr, *, fused=None):
         groups["spatial"] = []
     for name, param in model.named_parameters():
         key = "critic" if name.startswith("critic.") else "odo" if name.startswith("actor.odo_") else "actor"
-        if "spatial" in groups and name.startswith(("toy_occ.", "toy_clearance.")):
+        if "spatial" in groups and name.startswith(("toy_occ.", "toy_clearance.", "risk_head.")):
             key = "spatial"
         groups[key].append(param)
     specs = [{"params": params, "lr": SPATIAL_HEAD_LR if name == "spatial" else lr}

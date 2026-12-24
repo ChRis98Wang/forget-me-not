@@ -169,10 +169,19 @@ def check_smoke(task, out):
     if (cfg["engine"], env["terrain"], env["command_mode"], env["camera"], env["vision_dr"]) != (
             "isaaclab", terrain, mode, "tof_v25", "v25"):
         raise ValueError(f"Unexpected environment for {task} in {out}")
-    v5 = task == "precision-walk-v5"
+    v6 = task == "precision-walk-v6"
+    v5 = v6 or task == "precision-walk-v5"
     v4 = v5 or task == "precision-walk-v4"
     v3 = v4 or task == "precision-walk-v3"
     walk = v3 or task in ("precision-walk", "precision-walk-v2")
+    if cfg.get("collision_probability", False) != v6:
+        raise ValueError(f"Unexpected collision probability setting for {task} in {out}")
+    if v6 and (not cfg.get("fresh") or cfg.get("init_from") or cfg.get("resume")
+               or cfg.get("risk_version") != 1 or cfg.get("collision_threshold_m") != 0.
+               or cfg.get("margin_threshold_m") != .01 or cfg.get("collision_loss_weight") != .2
+               or cfg.get("contact_horizon_ticks") != 10 or cfg.get("contact_threshold_n") != .5
+               or cfg.get("contact_loss_weight") != .1):
+        raise ValueError(f"Expected a fresh V6 smoke run in {out}")
     if cfg.get("foothold_memory", False) != v5:
         raise ValueError(f"Unexpected foothold memory setting for {task} in {out}")
     if v4 and (not cfg.get("spatial_toys") or cfg.get("spatial_grid") != [3, 9]
@@ -219,6 +228,14 @@ def check_smoke(task, out):
                 or (mode == "waypoint" and "waypoint_hits" not in row)
                 or (walk and (not math.isfinite(row.get("clearance_loss", math.inf))
                     or "segments" not in row or "goal_outside_fov_rate" not in row))
+                or (v6 and (not 0. <= row.get("collision_brier", -1.) <= 1.
+                            or not 0. <= row.get("margin_brier", -1.) <= 1.
+                            or row.get("collision_candidates") != 196*row["camera_frames"]
+                            or row.get("collision_invalid") != 0
+                            or not 0. <= row.get("contact200_brier", -1.) <= 1.
+                            or not 0 < row.get("contact200_candidates", 0) <= 4*row["camera_frames"]
+                            or row["contact200_candidates"] % 4 or row.get("contact200_invalid") != 0
+                            or not math.isfinite(row.get("contact200_loss", math.inf))))
                 or (v5 and not 0. <= row.get("foothold_known_rate", -1.) <= 1.)
                 or (v4 and (not math.isclose(row.get("aux_head_lr", 0.), cfg["aux_head_lr"], rel_tol=1.e-5)
                             or not 0. <= row.get("tof_relief_active_rate", -1.) <= 1.
@@ -246,7 +263,7 @@ def main():
                            help="allow testing drivers 580.65.06 through versions below 595.58.03")
     commands.add_parser("probe", help="execute Torch and Warp on one selected GPU")
     check = commands.add_parser("check-smoke", help="validate an isolated T1 smoke run")
-    check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2", "precision-walk-v3", "precision-walk-v4", "precision-walk-v5", "stairs-velocity", "toys-velocity"))
+    check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2", "precision-walk-v3", "precision-walk-v4", "precision-walk-v5", "precision-walk-v6", "stairs-velocity", "toys-velocity"))
     check.add_argument("out", type=Path)
     args = parser.parse_args()
     if args.command == "check-smoke":

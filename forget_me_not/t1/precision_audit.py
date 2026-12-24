@@ -126,6 +126,9 @@ def load(path, level, steps):
                     foothold_memory=bool(training.get("foothold_memory")),
                     spatial_toys=bool(training.get("spatial_toys", env.get("spatial_toys", False))),
                     uwb_profile=training.get("uwb_profile"), training_dr=env.get("dr_preset"))
+        if training.get("collision_probability"):
+            from .collision_risk import COLLISION_METADATA
+            info.update({key: training.get(key) for key in COLLISION_METADATA})
         del ck
         stream.seek(0)
         normal = ev.T1Controller.from_checkpoint(stream)

@@ -119,9 +119,75 @@ def _toy_trips(rows):
     return result
 
 
+def _risk_metrics(rows):
+    """Pool V6 candidate probabilities, never averaging per-update ECE values."""
+    # Keep the readback cohort independent. A new frame can make a
+    # prediction without a single matching historical placement.
+    out = {}
+    recalled = [r for r in rows if all(number(r.get(k)) for k in
+                ("risk_memory_known", "collision_candidates", "risk_memory_error_sum"))
+                and 0 <= r["risk_memory_error_sum"] <= r["risk_memory_known"] <= r["collision_candidates"]]
+    if recalled:
+        known = int(sum(r["risk_memory_known"] for r in recalled))
+        out.update(risk_memory_known=known,
+                   risk_memory_coverage=ratio(known, sum(r["collision_candidates"] for r in recalled)),
+                   risk_memory_brier=ratio(sum(r["risk_memory_error_sum"] for r in recalled), known))
+
+    # Contact forecasts have a different denominator. A valid geometry
+    # label need not have ten future control ticks in the rollout.
+    out.update(_forecast_metrics(rows, ("collision", "margin"), bins=10))
+    out.update(_forecast_metrics(rows, ("contact200",)))
+    return out
+
+
+def _forecast_metrics(rows, channels, bins=0):
+    """Use complete, matching counters even during a partial TensorBoard flush."""
+    base = channels[0]
+    count, invalid = base + "_candidates", base + "_invalid"
+    bin_keys = tuple(f"{base}_bin{i}" for i in range(bins))
+    counts = ("tp", "predicted", "positives")
+    means = ("brier", "mean_prob")
+
+    def complete(row):
+        n = row.get(count)
+        if not (number(n) and n >= 0 and number(row.get(invalid))
+                and row[invalid] >= 0 and all(number(row.get(k)) for k in bin_keys)):
+            return False
+        for prefix in channels:
+            tp, predicted, positives = (row.get(f"{prefix}_{k}") for k in counts)
+            if not (all(number(x) for x in (tp, predicted, positives))
+                    and 0 <= tp <= min(predicted, positives) and max(predicted, positives) <= n
+                    and all(number(row.get(f"{prefix}_{k}")) for k in means)):
+                return False
+        return True
+
+    paired = [row for row in rows if complete(row)]
+    if not paired:
+        return {}
+    n = int(sum(r[count] for r in paired))
+    out = {count: n, invalid: int(sum(r[invalid] for r in paired))}
+    if n:
+        if bins:
+            out[base + "_ece"] = sum(abs(sum(r[k] for r in paired)) for k in bin_keys) / n
+        for name in channels:
+            for field in means:
+                key = f"{name}_{field}"
+                out[key] = _weighted_mean(paired, key, count)
+            tp, predicted, positives = (int(sum(r[f"{name}_{k}"] for r in paired)) for k in counts)
+            out[name + "_positives"] = positives
+            rate = out[name + "_prevalence"] = positives / n
+            # On sparse terrain a model predicting only the base rate may
+            # have a low absolute Brier score. Compare with that same window.
+            if 0. < rate < 1.:
+                out[name + "_brier_skill"] = 1. - out[name + "_brier"] / (rate * (1. - rate))
+            out[name + "_precision"] = ratio(tp, predicted)
+            out[name + "_recall"] = ratio(tp, positives)
+    return out
+
+
 def _precision_metrics(rows):
     """Pool contact exposures, including rollouts with no finished segment."""
-    result = {}
+    result = _risk_metrics(rows)
     # V5 query counts, with no fabricated zero precision if all legs abstain.
     for rate, hits, total in (
             ("foothold_known_rate", "foothold_known", "foothold_queries"),
@@ -361,15 +427,16 @@ def _setup(config):
     """Export only known scalar training options. Never pass through paths or arbitrary env keys."""
     env = config.get("env") or {}
     result = {}
+    flags = ("adaptive_speed", "fmn_toys", "toy_corridor", "tf32", "route_guard",
+             "precision_walk", "spatial_toys", "foothold_memory", "collision_probability")
     for key in (*SETUP_CHOICES, "steps", "epochs", "minibatches", "seed", "target_kl",
-                "speed", "lr", "adaptive_speed", "fmn_toys", "toy_corridor", "level_floor",
-                "tf32", "waypoint_forward_cap", "route_guard", "precision_walk", "spatial_toys", "foothold_memory"):
+                "speed", "lr", "level_floor", "waypoint_forward_cap", *flags):
         value = config.get(key)
         if value is None or key in ("waypoint_forward_cap", "route_guard"):
             value = env.get(key)
         if key in SETUP_CHOICES:
             valid = value in SETUP_CHOICES[key]
-        elif key in ("adaptive_speed", "fmn_toys", "toy_corridor", "tf32", "route_guard", "precision_walk", "spatial_toys", "foothold_memory"):
+        elif key in flags:
             valid = isinstance(value, bool)
         else:
             valid = type(value) in (int, float) and isfinite(value)
@@ -413,7 +480,8 @@ def summarize(rows, config, fallback_target=None):
     setup = _setup(config)
     # Some old or copied logs only carry the objective, course or walk counters.
     # Generic toy waypoints and the unrelated footprint_v3 remain round trips.
-    if (setup.get("precision_walk") or setup.get("foothold_memory") or setup.get("spatial_toys") or setup.get("toy_objective") in WALK_OBJECTIVES
+    if (setup.get("precision_walk") or setup.get("collision_probability") or setup.get("foothold_memory")
+            or setup.get("spatial_toys") or setup.get("toy_objective") in WALK_OBJECTIVES
             or course.get("precision_walk") is True
             or any("walk_resets" in rows[k] for k in steps[-10:])):
         setup["precision_walk"] = True

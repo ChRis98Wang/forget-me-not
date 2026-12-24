@@ -88,6 +88,20 @@ def _camera(seed, enhanced, layout, mount, pitch, observe=None):
     return read
 
 
+def _contact_summary(forecasts, touches):
+    """Score native substep events after a trial. Only complete windows count."""
+    from .collision_risk import COLLISION_METADATA
+    horizon = COLLISION_METADATA["contact_horizon_ticks"]
+    active = [(i, prob) for i, prob in forecasts if i+horizon <= len(touches)]
+    if not active:
+        return dict(contact200_candidates=0, contact200_positives=0)
+    truth = np.stack([np.any(touches[i:i+horizon], axis=0) for i, _ in active])
+    prob = np.stack([p for _, p in active]).astype(np.float64)
+    return dict(contact200_candidates=truth.size, contact200_positives=int(truth.sum()),
+                contact200_mean_prob=float(prob.mean()), contact200_prevalence=float(truth.mean()),
+                contact200_brier=float(np.square(prob-truth).mean()))
+
+
 @torch.no_grad()
 def trial(controller, seed, level, preset, direction, distance, mount=None, pitch=None, *,
           observer=None, localization="legacy", depth_mode="normal", round_trip=False):
@@ -99,6 +113,12 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
     camera = _camera(seed, controller.enhanced_tof, layout, *depth.camera_pose("tof_v25", mount, pitch),
                      observe=observer.exposure if observer is not None else None)
     controller.reset()
+    policy = getattr(controller, "policy", None)
+    risk = getattr(policy, "collision_probability", False)
+    if risk:
+        env.limb_toy_touch = np.zeros(4, dtype=bool)
+        forecasts, touches = [], []
+        last_stamp = None
     rng = np.random.default_rng([seed, 0x5701])
     legacy = localization == "legacy" and env.dr is not None
     delay = int(rng.integers(3)) if legacy else 0
@@ -156,6 +176,10 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
             frame["depth_m"] = np.full_like(frame["depth_m"], depth.FAR)
         issued = controller.step(time_s=i*gait.DT, command=cmd, omega=sensor[:3], gravity=sensor[3:6],
                                  q=sensor[6:18]+gait.HOME, qd=sensor[18:30], **frame)
+        if risk and controller.depth_time_s != last_stamp:
+            last_stamp = controller.depth_time_s
+            p = policy.held_contact_risk(controller.memory)[0].detach().cpu().numpy().copy()
+            forecasts.append((i, p))
         if observer is not None:
             # All overlays and logs describe the state that produced this action.
             extra = {"uwb_fix": (pose, ages[-1], errors[-1])} if locator is not None else {}
@@ -163,6 +187,8 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
                 extra["returning"] = returning
             observer.tick(env, goal, heading, cmd, issued, controller.depth_time_s, **extra)
         env._physics(issued)
+        if risk:
+            touches.append(env.limb_toy_touch.copy())
         env.steps += 1
         if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
             raise FloatingPointError("Non-finite native simulation")
@@ -199,7 +225,8 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
         summary.update(round_trip=True, outbound_reached=returning, outbound_clean=outbound_clean,
                        return_reached=result == "arrived", turn_step=turn_step or None,
                        first_collision_leg=first_collision)
-    policy = getattr(controller, "policy", None)
+    if risk:
+        summary.update(_contact_summary(forecasts, touches))
     if getattr(policy, "foothold_memory", False):
         _, entries, _, _ = policy.actor._split_selection(controller.memory)
         summary["frames_after_fill"] = max(0, int(entries.item()) - policy.actor.memory_length)
@@ -219,6 +246,16 @@ def summarize(rows):
                 mean_distance_m=sum(r["distance_m"] for r in rows)/n,
                 mean_path_m=sum(r["path_m"] for r in rows)/n,
                 peak_n=max(r["peak_n"] for r in rows))
+    if "contact200_candidates" in rows[0]:
+        count_risk = sector["contact200_candidates"] = sum(r["contact200_candidates"] for r in rows)
+        positives = sector["contact200_positives"] = sum(r["contact200_positives"] for r in rows)
+        if count_risk:
+            rate = sector["contact200_prevalence"] = positives/count_risk
+            for key in ("contact200_brier", "contact200_mean_prob"):
+                sector[key] = sum(r[key]*r["contact200_candidates"] for r in rows
+                                  if r["contact200_candidates"]) / count_risk
+            if 0. < rate < 1.:
+                sector["contact200_brier_skill"] = 1. - sector["contact200_brier"]/(rate*(1.-rate))
     if "frames_after_fill" in rows[0]:
         sector["trials_after_fill"] = sum(r["frames_after_fill"] > 0 for r in rows)
         sector["frames_after_fill"] = sum(r["frames_after_fill"] for r in rows)
@@ -243,7 +280,9 @@ def main(argv=None):
     p.add_argument("--level", type=int, choices=V3_LEVELS)
     p.add_argument("--localization", choices=("auto", "uwb", "ideal"), default="auto")
     p.add_argument("--foothold-mode", choices=("full", "attention", "off"), default="full",
-                   help="V5 only. attention removes the retention bonus, off also masks the 196 scores")
+                   help="V5/V6. attention removes the retention bonus, off also masks the 196 scores")
+    p.add_argument("--risk-mode", choices=("full", "current", "off"), default="full",
+                   help="V6. current masks spatial risk readback. off masks all risk embeddings")
     p.add_argument("--depth-mode", choices=("normal", "far"), default="normal",
                    help="far replaces every frame with no-return depth, preserving its timing")
     p.add_argument("--dr-preset", choices=domain.PRESETS, default="deploy", help="Physical and localization DR")
@@ -259,12 +298,15 @@ def main(argv=None):
     level = args.level if args.level is not None else (ckpt.get("curriculum") or {}).get("level")
     levels = V3_LEVELS if env.get("walk_reward_v3") else LEVELS
     if not env.get("precision_walk") or env.get("camera") != "tof_v25" or level not in levels:
-        p.error("Expected V25 precision walk with L4..9 or V3/V4/V5 with L0..9")
+        p.error("Expected V25 precision walk with L4..9 or V3-V6 with L0..9")
     mode = localization_mode(args.localization, env, args.dr_preset)
     controller = T1Controller.from_checkpoint(args.checkpoint)
     if args.foothold_mode != "full" and not controller.policy.foothold_memory:
-        p.error("--foothold-mode ablations require a V5 checkpoint")
+        p.error("--foothold-mode ablations require a V5 or V6 checkpoint")
     controller.policy.foothold_mode = args.foothold_mode
+    if args.risk_mode != "full" and not controller.policy.collision_probability:
+        p.error("--risk-mode ablations require a V6 checkpoint")
+    controller.policy.risk_mode = args.risk_mode
     import warp as wp
     if hasattr(wp, "LOG_WARNING"):
         wp.config.log_level = wp.LOG_WARNING
@@ -278,6 +320,7 @@ def main(argv=None):
                         level=level, dr_preset=args.dr_preset, distance_m=args.distance,
                         speed_mps=.2, radius_m=RADIUS, physics="native_mujoco_cpu",
                         camera="warp_cpu_v25_full_ramp", enhanced=controller.enhanced_tof,
+                        risk_mode=args.risk_mode if controller.policy.collision_probability else None,
                         foothold_mode=args.foothold_mode if controller.policy.foothold_memory else None,
                         localization=mode, depth_mode=args.depth_mode, round_trip=args.round_trip))
     for direction in args.directions:

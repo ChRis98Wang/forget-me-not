@@ -529,7 +529,7 @@ function gpu(r){
 }
 const precision=r=>r.setup?.precision_walk===true;
 const spatialWalk=s=>s.spatial_toys===true||s.toy_objective==='omni_footprint_v4';
-const walkVersion=s=>s.foothold_memory?' v5 · 落足记忆':spatialWalk(s)?' v4 · ToF 3×9':/^omni_footprint_v[123]$/.test(s.toy_objective)?' '+s.toy_objective.slice(-2):'';
+const walkVersion=s=>s.collision_probability?' v6 · 落足风险记忆':s.foothold_memory?' v5 · 落足记忆':spatialWalk(s)?' v4 · ToF 3×9':/^omni_footprint_v[123]$/.test(s.toy_objective)?' '+s.toy_objective.slice(-2):'';
 const legNote='全向航点逐段结算。前足避障练习段和保持朝向倒走的记忆段分别统计无碰通过率。';
 const resultUnit=r=>precision(r)?'路段':'回合';
 const successTitle=r=>precision(r)?'无碰撞段通过率':r.terrain==='toys'?'零碰撞成功率':'成功率';
@@ -900,6 +900,29 @@ function precisionGroups(a){
   ['目标在水平视场外步占比',pct(a.goal_outside_fov_rate)],
   ['初始方向在水平视场内 · 无碰通过率',pct(a.in_fov_rate)],['视场内结算段数',fmt(a.in_fov_segments)],
   ['初始方向在水平视场外 · 无碰通过率',pct(a.out_of_fov_rate)],['视场外结算段数',fmt(a.out_of_fov_segments)]
+ ]],
+ ['未来 200 ms 各足轮的实测接触风险（10 拍内玩具接触力超过 0.5 N）',[
+  ['200 ms 有效足轮预测数',fmt(a.contact200_candidates)],['200 ms 无效预测数',fmt(a.contact200_invalid)],
+  ['实测接触阳性窗口数（按足轮）',fmt(a.contact200_positives)],
+  ['200 ms 接触概率均值',pct(a.contact200_mean_prob)],['200 ms 实测接触占比',pct(a.contact200_prevalence)],
+  ['200 ms 接触 Brier 分数',fmt(a.contact200_brier,6)],['接触 Brier 相对恒定占比改善',pct(a.contact200_brier_skill)],
+  ['200 ms 接触查准率（阈值 0.5）',pct(a.contact200_precision)],['200 ms 接触召回率（阈值 0.5）',pct(a.contact200_recall)]
+ ]],
+ ['候选足轮与玩具的平面重叠（新帧）',[
+  ['有效候选点数',fmt(a.collision_candidates)],['无效候选点数',fmt(a.collision_invalid)],
+  ['预测重叠概率均值',pct(a.collision_mean_prob)],['几何重叠占比',pct(a.collision_prevalence)],
+  ['重叠 Brier 分数',fmt(a.collision_brier,6)],['重叠校准误差 ECE',pct(a.collision_ece)],
+  ['重叠 Brier 相对恒定占比改善',pct(a.collision_brier_skill)],
+  ['重叠查准率（阈值 0.5）',pct(a.collision_precision)],['重叠召回率（阈值 0.5）',pct(a.collision_recall)]
+ ]],
+ ['候选净空不足 1 cm（含平面重叠）',[
+  ['净空不足预测概率均值',pct(a.margin_mean_prob)],['净空不足占比',pct(a.margin_prevalence)],
+  ['净空不足 Brier 分数',fmt(a.margin_brier,6)],['净空不足 Brier 相对恒定占比改善',pct(a.margin_brier_skill)],
+  ['净空不足查准率（阈值 0.5）',pct(a.margin_precision)],['净空不足召回率（阈值 0.5）',pct(a.margin_recall)]
+ ]],
+ ['历史风险回读（对齐后的候选点）',[
+  ['历史风险覆盖率',pct(a.risk_memory_coverage)],['回读候选点数',fmt(a.risk_memory_known)],
+  ['回读重叠 Brier 分数',fmt(a.risk_memory_brier,6)]
  ]],
  ['历史落足评分（新帧）',[
   ['有观测依据的候选占比',pct(a.foothold_known_rate)],['正分候选净空达标率',pct(a.foothold_precision)],

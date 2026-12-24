@@ -329,6 +329,11 @@ class T1Env:
         self.tick_events = 0
         self.tick_peak = 0.
         toy_forces = np.zeros(len(self._toys))
+        # Optional offline V6 evaluation only. Per-limb contacts bypass the
+        # object cooldown, matching the training label across all substeps.
+        limb_touch = getattr(self, "limb_toy_touch", None)
+        if limb_touch is not None:
+            limb_touch.fill(False)
         if self.dr is None:
             d.ctrl[:] = issued
         else:
@@ -356,7 +361,10 @@ class T1Env:
                     mujoco.mj_contactForce(m, d, i, force)
                 if terrain in self._toys:
                     index = self._toys[terrain]
-                    toy_forces[index] = max(toy_forces[index], np.linalg.norm(force[:3]))
+                    magnitude = np.linalg.norm(force[:3])
+                    toy_forces[index] = max(toy_forces[index], magnitude)
+                    if limb_touch is not None and limb in self._foot and magnitude > challenges.TOY_THRESHOLD:
+                        limb_touch[self._foot[limb]] = True
                 elif limb in self._foot:
                     loads[self._foot[limb]] += sign * (force[:3] @ con.frame[2::3])
             if self._toys:

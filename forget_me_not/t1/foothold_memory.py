@@ -1,7 +1,7 @@
 """ToF evidence that follows the actor's own FMN slots and estimated pose tags.
 
 A slot holds two signed 12x24 footprint maps in the heading frame at capture.
-No terrain, absolute position, contact, critic or auxiliary output enters here.
+V6 also attaches actor-predicted risks. No simulator or critic input enters here.
 """
 import torch
 import torch.nn.functional as F
@@ -102,7 +102,7 @@ def read(bank, rows, poses, reliability, geometry):
     iy = ((take(ay) + co*v - sn*u + .48) * 25.).floor().long()
     valid = (selected[..., None] > 0.) & (ix >= 0) & (ix < 12) & (iy >= 0) & (iy < 24)
     cell = channel[None, :, None, None] + (ix*24 + iy).clamp(0, CELLS-1)
-    scores = read_words(bank, rows, slot[..., None]*(WIDTH*3) + cell)
+    scores = read_words(bank, rows, slot[..., None]*(bank.shape[-1]*3) + cell)
     evidence = scores * take(reliability[:, None]) * valid
     support = evidence.amax(2).clamp_min(0.)
     risk = -evidence.amin(2).clamp_max(0.)
@@ -123,7 +123,7 @@ def retention(quality, poses, valid, age, long):
 
 
 @torch.no_grad()
-def lookup(actor, memory, bank, step, rows, geometry):
+def lookup(actor, memory, bank, step, rows, geometry, *, risk=False):
     """Read prior slots only, advancing their pose exactly once for this query."""
     flags = memory[:, actor.cache_state_dim-actor.memory_length:actor.cache_state_dim]
     _, n, tau, _ = actor._split_selection(memory)
@@ -135,8 +135,12 @@ def lookup(actor, memory, bank, step, rows, geometry):
     valid = flags > .5
     age = (n[:, None]+1.-tau).clamp_min(0.)
     reliability = (valid & (quality > 0.)) * torch.exp2(-age/160.)
-    return (read(bank, rows, poses, reliability, geometry),
-            retention(quality, poses, valid, age, actor.long_term_length))
+    result = (read(bank, rows, poses, reliability, geometry),
+              retention(quality, poses, valid, age, actor.long_term_length))
+    if risk:
+        from .collision_risk import recall
+        return (*result, recall(bank, rows, poses, valid, age, geometry))
+    return result
 
 
 @torch.no_grad()

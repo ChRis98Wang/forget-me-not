@@ -15,7 +15,7 @@ from .policy import T1Policy
 from .precision_audit import occupancy
 
 
-def l4_frames(count, seed=20):
+def l4_frames(count, seed=20, *, with_scene=False):
     """Matched-pose L4 diagnostic. Full V25 exposure noise, no motion or transport lag."""
     from . import lab_rays, lab_tof, precision_heights, precision_terrain
     gen = torch.Generator().manual_seed(seed)
@@ -43,6 +43,8 @@ def l4_frames(count, seed=20):
                                           ix, "toys", precision_walk=True)
         image = camera.capture(z, ix, normals=normals, reflectance=rho, speed=torch.full((len(ix),), .2))
         result.append(image)
+    if with_scene:
+        return torch.cat(result), xyz, torch.deg2rad(yaw), field
     return torch.cat(result), labels
 
 
