@@ -24,6 +24,7 @@ def _device(device):
 class LabEnv:
     """50 Hz batched rollout with partial reset and 10 Hz per-lane exposures."""
     walk = False
+    depth_age_ticks = None  # opt-in timestamp metadata for V5
 
     def __init__(self, count, cfg, seed, device, *, lab_tof_mode="v25", graph=True, fused_tof=False):
         wp.init()
@@ -246,6 +247,8 @@ class LabEnv:
             depth_only = self.visual is None or not self.enhanced
             for ix in ids.split(lab_rays.render_chunk(depth_only)):
                 delay = self.visual.latency(ix) if self.visual else 0
+                if self.depth_age_ticks is not None:
+                    self.depth_age_ticks[ix] = delay
                 pose = self.poses[ix, delay]
                 rotation = pose[:, 3:].view(-1, 3, 3)
                 origin = pose[:, :3] + (rotation @ self.mount[ix, :, None]).squeeze(-1)

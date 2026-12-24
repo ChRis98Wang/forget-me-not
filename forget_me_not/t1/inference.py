@@ -206,10 +206,13 @@ class T1Controller:
             next_state = gait.advance(self.state, vx, self.frequency, recovery=recover,
                                       fast=self.waypoint_forward_cap is not None)
         depth, stamp, fresh = self._frame(time_s, depth_m, depth_time_s)
+        timing = {}
+        if fresh and getattr(self.policy, "foothold_memory", False):
+            timing["depth_age"] = torch.tensor([round((time_s-stamp)/gait.DT)], device=self.device)
         mean, memory, _ = self.policy.act(
             torch.as_tensor(x[None], device=self.device),
             torch.as_tensor(command[None], dtype=torch.float32, device=self.device),
-            depth, torch.tensor([fresh], device=self.device), self.memory,
+            depth, torch.tensor([fresh], device=self.device), self.memory, **timing,
         )
         raw_action = mean[0].cpu().numpy()
         if not np.isfinite(raw_action).all():

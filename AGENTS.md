@@ -2,6 +2,8 @@
 
 ## 全向精准落足 · 本地 4090
 
+V5 显式落足记忆独立使用 `precision-walk-v5`，沿用 V4 奖励。迁移、预检和同权重对照见[精准落足说明](PRECISION_WALK.md)。V4 到 V5 用新目录和 `--init-from`。核对 `foothold_memory`、候选覆盖、风险召回、净空和双程无碰。确认满库后的有效帧数再比较长期筛选。
+
 当前分支 `t1-fmn-precision-walk`。仅在用户要求启动时，按[精准落足说明](PRECISION_WALK.md)核对显卡、进程和独立输出目录。V4 用 `./t1.sh lab smoke precision-walk-v4`，再用 `./t1.sh lab precision-walk-v4 --fresh --num-envs 256 --iterations 40 --timing-every 5` 验证实际负载，通过后同目录去掉 --fresh 并用 --until 50000。首轮核对 omni_footprint_v4、spatial_toys、L0、256 × 64 和 20 GiB 软预算。报告有效更新、吞吐、device_sample_max_mib 和 device_peak_estimate_mib。课程按航点段计分，保留固定种子双程无碰评测。已有 V1–V3 续训保留原入口和原奖励，禁止混用不同版本输出目录。下文仅用于旧任务。
 
 ## Isaac Lab 3.1 玩具 FMN V3

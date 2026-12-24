@@ -363,7 +363,8 @@ class ForgetMeNotMemory(TransformerXLModule):
             readout = readout + torch.matmul(stats, self.age_head_map.to(torch.float32).t()).to(readout.dtype)
         return readout, torch.stack(layer_inputs, dim=1), attention_score
 
-    def _backbone_step(self, x, hidden, *, sequence_grad=False, replay_choice=None, return_choice=False, kv=None):
+    def _backbone_step(self, x, hidden, *, sequence_grad=False, replay_choice=None, return_choice=False, kv=None,
+                       retention_bonus=None):
         # T1 torch PPO: opt-in gradients within the current rollout, and replay
         # its discrete slot decisions across PPO epochs. Original defaults stay unchanged.
         if kv is None:
@@ -403,6 +404,13 @@ class ForgetMeNotMemory(TransformerXLModule):
             score, entry = -age.to(torch.float32), -math.inf
         else:
             score, entry = self.priority(p, tau_index, age.to(torch.float32)), 0.0
+        if retention_bonus is not None:
+            # Optional T1 actor only. Retention does not alter attention
+            # logits or accumulate repeated bonuses in the next state.
+            if attention_score is None or retention_bonus.shape != (batch, long_term_length+1):
+                raise ValueError("Expected a retention bonus for each long-term key and one FIFO candidate")
+            rank = attention_score[:, :long_term_length+1]
+            score = rank / (1. + rank) + retention_bonus
         replaced_entry, replaced_entry_score = self.replaced_entry(valid[:, :long_term_length], score[:, :long_term_length], tau_index[:, :long_term_length], age[:, :long_term_length], entry)
         # The leaving entry replaces a long-term entry only if its own score is higher
         enters = leaves & (score[:, long_term_length] > replaced_entry_score)

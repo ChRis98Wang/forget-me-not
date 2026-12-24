@@ -52,6 +52,9 @@ def export(checkpoint, out):
                    env=config, curriculum=dict(level=level), iteration=ckpt.get("iteration"),
                    training=dict(fmn_toys=True, precision_walk=True, spatial_toys=spatial,
                                  lab_tof="enhanced" if controller.enhanced_tof else "v25"))
+    if controller.policy.foothold_memory:
+        payload["deployment"] = "t1_precision_foothold_v1"
+        payload["training"]["foothold_memory"] = True
     if "toy_objective" in training:
         payload["training"]["toy_objective"] = training["toy_objective"]
     out.parent.mkdir(parents=True, exist_ok=True)

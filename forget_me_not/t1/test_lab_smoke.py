@@ -132,6 +132,15 @@ class LabSmoke(unittest.TestCase):
         self.assertEqual(args.out, Path("runs/t1_lab31_precision-walk-v4"))
         self.assertEqual((tiny.cuda_budget_gib, args.cuda_budget_gib), (20, 20))
 
+    def test_v5_keeps_v4_task_with_isolated_output(self):
+        args, cfg = self.launch("precision-walk-v5", "--fresh")
+        tiny, short = self.launch("smoke", "precision-walk-v5")
+        self.assertEqual(cfg, short)
+        self.assertEqual(cfg, self.launch("precision-walk-v4", "--fresh")[1])
+        self.assertTrue(args.foothold_memory and args.spatial_toys and tiny.foothold_memory)
+        self.assertEqual(args.out, Path("runs/t1_lab31_precision-walk-v5"))
+        self.assertEqual((tiny.cuda_budget_gib, args.cuda_budget_gib), (20, 20))
+
     def test_original_probe_and_graph_override(self):
         a, cfg = self.launch("smoke", "--no-lab-graph")
         self.assertFalse(a.lab_graph)
@@ -143,7 +152,7 @@ class LabSmoke(unittest.TestCase):
 
     def test_check_uses_training_config_and_both_metric_rows(self):
         for task in ("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2",
-                     "precision-walk-v3", "precision-walk-v4"):
+                     "precision-walk-v3", "precision-walk-v4", "precision-walk-v5"):
             a, cfg = self.launch("smoke", task)
             manifest = dict(vars(a), env=cfg, tof_sampling=depth.sampling_info(cfg["camera"]))
             if a.fmn_toys:
@@ -173,6 +182,8 @@ class LabSmoke(unittest.TestCase):
                         row.update(tof_relief_active_rate=.1, aux_head_lr=.001, toy_adjustment=.03,
                                    toy_rush_cost=.01, toy_shuffle_cost=.02, practice_segments=0,
                                    return_segments=0)
+                    if a.foothold_memory:
+                        row.update(foothold_known_rate=0.)
 
             def check():
                 (a.out / "metrics.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
@@ -184,6 +195,13 @@ class LabSmoke(unittest.TestCase):
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"PASS T1 Lab | {task} | waypoint", result.stdout)
+            if a.foothold_memory:
+                rows[1].pop("foothold_known_rate")
+                self.assertNotEqual(check().returncode, 0)
+                rows[1]["foothold_known_rate"] = .4
+                (a.out / "config_0.json").write_text(json.dumps(dict(manifest, foothold_memory=False), default=str))
+                self.assertNotEqual(check().returncode, 0)
+                (a.out / "config_0.json").write_text(json.dumps(manifest, default=str))
             if a.spatial_toys:
                 rows[1].pop("toy_adjustment")
                 self.assertNotEqual(check().returncode, 0)

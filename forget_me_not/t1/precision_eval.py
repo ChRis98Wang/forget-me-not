@@ -199,6 +199,10 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
         summary.update(round_trip=True, outbound_reached=returning, outbound_clean=outbound_clean,
                        return_reached=result == "arrived", turn_step=turn_step or None,
                        first_collision_leg=first_collision)
+    policy = getattr(controller, "policy", None)
+    if getattr(policy, "foothold_memory", False):
+        _, entries, _, _ = policy.actor._split_selection(controller.memory)
+        summary["frames_after_fill"] = max(0, int(entries.item()) - policy.actor.memory_length)
     if ages:
         summary.update(uwb_age_ms=float(np.mean(ages)*1000), uwb_error_mm=float(np.mean(errors)*1000))
     return summary
@@ -215,6 +219,9 @@ def summarize(rows):
                 mean_distance_m=sum(r["distance_m"] for r in rows)/n,
                 mean_path_m=sum(r["path_m"] for r in rows)/n,
                 peak_n=max(r["peak_n"] for r in rows))
+    if "frames_after_fill" in rows[0]:
+        sector["trials_after_fill"] = sum(r["frames_after_fill"] > 0 for r in rows)
+        sector["frames_after_fill"] = sum(r["frames_after_fill"] for r in rows)
     if rows[0].get("round_trip"):
         sector["round_trip"] = True
         for key in ("outbound_reached", "outbound_clean", "return_reached"):
@@ -235,6 +242,8 @@ def main(argv=None):
                    help="Return to the initial fix without resetting memory or heading. Score both legs together.")
     p.add_argument("--level", type=int, choices=V3_LEVELS)
     p.add_argument("--localization", choices=("auto", "uwb", "ideal"), default="auto")
+    p.add_argument("--foothold-mode", choices=("full", "attention", "off"), default="full",
+                   help="V5 only. attention removes the retention bonus, off also masks the 196 scores")
     p.add_argument("--depth-mode", choices=("normal", "far"), default="normal",
                    help="far replaces every frame with no-return depth, preserving its timing")
     p.add_argument("--dr-preset", choices=domain.PRESETS, default="deploy", help="Physical and localization DR")
@@ -250,9 +259,12 @@ def main(argv=None):
     level = args.level if args.level is not None else (ckpt.get("curriculum") or {}).get("level")
     levels = V3_LEVELS if env.get("walk_reward_v3") else LEVELS
     if not env.get("precision_walk") or env.get("camera") != "tof_v25" or level not in levels:
-        p.error("Expected V25 precision walk with L4..9 or V3/V4 with L0..9")
+        p.error("Expected V25 precision walk with L4..9 or V3/V4/V5 with L0..9")
     mode = localization_mode(args.localization, env, args.dr_preset)
     controller = T1Controller.from_checkpoint(args.checkpoint)
+    if args.foothold_mode != "full" and not controller.policy.foothold_memory:
+        p.error("--foothold-mode ablations require a V5 checkpoint")
+    controller.policy.foothold_mode = args.foothold_mode
     import warp as wp
     if hasattr(wp, "LOG_WARNING"):
         wp.config.log_level = wp.LOG_WARNING
@@ -266,6 +278,7 @@ def main(argv=None):
                         level=level, dr_preset=args.dr_preset, distance_m=args.distance,
                         speed_mps=.2, radius_m=RADIUS, physics="native_mujoco_cpu",
                         camera="warp_cpu_v25_full_ramp", enhanced=controller.enhanced_tof,
+                        foothold_mode=args.foothold_mode if controller.policy.foothold_memory else None,
                         localization=mode, depth_mode=args.depth_mode, round_trip=args.round_trip))
     for direction in args.directions:
         rows = []

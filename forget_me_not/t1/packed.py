@@ -168,8 +168,11 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, schedule=Non
     if not (a.odometer_policy_input and a.odometer_mirror and a.odometer_head_mask and a.age_rel and
             a.selection == "attention_score" and a.pose_code == "logit+read" and not a.age_head):
         raise ValueError("Packed T1 replay requires the T1 small or paper actor configuration")
-    memory, odo, vision = initial.detach().split(
-        (a.state_dim - a.odometer_side_state_dim, a.odometer_side_state_dim, model.depth_dim), -1)
+    # Live V5 states also have a packed patch bank between GRU and vision.
+    # PPO snapshots can omit that bank because the exact queries are recorded.
+    memory, odo = initial.detach()[:, :a.state_dim].split(
+        (a.state_dim - a.odometer_side_state_dim, a.odometer_side_state_dim), -1)
+    vision = initial.detach()[:, -model.depth_dim:]
     done = batch["done"]
     steps, count = done.shape
     p = batch["proprio"] * model.scale
@@ -191,7 +194,10 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, schedule=Non
     relief = batch.get("relief_frames")
     if relief is not None:
         relief = relief[:frames].transpose(0, 1)
-    latent = model.visual_features(image, relief)
+    feet = batch.get("foothold_frames")
+    if feet is not None:
+        feet = feet[:frames].transpose(0, 1)
+    latent = model.visual_features(image, relief, feet)
     features = torch.cat((p, model.encode_command(batch["command"]), schedule.hold(vision, latent)), -1)
     readout = _memory_readout(a, memory, features, schedule, batch["choice"], motion)
     hidden = a._head_input(readout, a.residual_encoder(features))

@@ -122,6 +122,17 @@ def _toy_trips(rows):
 def _precision_metrics(rows):
     """Pool contact exposures, including rollouts with no finished segment."""
     result = {}
+    # V5 query counts, with no fabricated zero precision if all legs abstain.
+    for rate, hits, total in (
+            ("foothold_known_rate", "foothold_known", "foothold_queries"),
+            ("foothold_precision", "foothold_correct", "foothold_proposals"),
+            ("foothold_top1", "foothold_hits", "foothold_recommendations"),
+            ("foothold_risk_recall", "foothold_detected", "foothold_risks")):
+        paired = [r for r in rows if number(r.get(hits)) and number(r.get(total)) and 0 <= r[hits] <= r[total]]
+        if paired:
+            result[hits] = int(sum(r[hits] for r in paired))
+            result[total] = int(sum(r[total] for r in paired))
+            result[rate] = ratio(result[hits], result[total])
     # First contact is assigned on the actual tick, not at segment completion.
     # More than one body group can be involved in that same tick.
     for key in ("first_front", "first_rear", "first_body"):
@@ -352,13 +363,13 @@ def _setup(config):
     result = {}
     for key in (*SETUP_CHOICES, "steps", "epochs", "minibatches", "seed", "target_kl",
                 "speed", "lr", "adaptive_speed", "fmn_toys", "toy_corridor", "level_floor",
-                "tf32", "waypoint_forward_cap", "route_guard", "precision_walk", "spatial_toys"):
+                "tf32", "waypoint_forward_cap", "route_guard", "precision_walk", "spatial_toys", "foothold_memory"):
         value = config.get(key)
         if value is None or key in ("waypoint_forward_cap", "route_guard"):
             value = env.get(key)
         if key in SETUP_CHOICES:
             valid = value in SETUP_CHOICES[key]
-        elif key in ("adaptive_speed", "fmn_toys", "toy_corridor", "tf32", "route_guard", "precision_walk", "spatial_toys"):
+        elif key in ("adaptive_speed", "fmn_toys", "toy_corridor", "tf32", "route_guard", "precision_walk", "spatial_toys", "foothold_memory"):
             valid = isinstance(value, bool)
         else:
             valid = type(value) in (int, float) and isfinite(value)
@@ -402,7 +413,7 @@ def summarize(rows, config, fallback_target=None):
     setup = _setup(config)
     # Some old or copied logs only carry the objective, course or walk counters.
     # Generic toy waypoints and the unrelated footprint_v3 remain round trips.
-    if (setup.get("precision_walk") or setup.get("spatial_toys") or setup.get("toy_objective") in WALK_OBJECTIVES
+    if (setup.get("precision_walk") or setup.get("foothold_memory") or setup.get("spatial_toys") or setup.get("toy_objective") in WALK_OBJECTIVES
             or course.get("precision_walk") is True
             or any("walk_resets" in rows[k] for k in steps[-10:])):
         setup["precision_walk"] = True

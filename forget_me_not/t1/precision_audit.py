@@ -123,6 +123,7 @@ def load(path, level, steps):
                     saved_level=saved, level=level, exported=exported, has_occupancy_head=head is not None,
                     walk_reward_v2=env.get("walk_reward_v2"), walk_reward_v3=bool(env.get("walk_reward_v3")),
                     walk_reward_v4=bool(env.get("walk_reward_v4")),
+                    foothold_memory=bool(training.get("foothold_memory")),
                     spatial_toys=bool(training.get("spatial_toys", env.get("spatial_toys", False))),
                     uwb_profile=training.get("uwb_profile"), training_dr=env.get("dr_preset"))
         del ck

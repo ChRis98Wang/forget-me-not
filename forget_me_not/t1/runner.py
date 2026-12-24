@@ -61,6 +61,8 @@ def parser(server):
                    help="UWB waypoint training with V3 safe progress, preparation L0..3 and full L4..9")
     p.add_argument("--precision-walk-v4", dest="spatial_toys", action="store_true",
                    help="V4 safe landing reward, targeted practice, reverse goals, UWB and 3x9 ToF relief")
+    p.add_argument("--precision-walk-v5", dest="foothold_memory", action="store_true",
+                   help="V4 rewards and curriculum with explicit ToF foothold scores in FMN memory")
     p.add_argument("--fmn-toys", action="store_true",
                    help="Toy waypoint training with a single FMN actor, supervised readout and independent memory critic")
     p.add_argument("--toy-corridor", action=argparse.BooleanOptionalAction, default=None,
@@ -147,7 +149,26 @@ def parser(server):
 
 def configure(args, ckpt, server):
     """Resolve command-line overrides before checkpoint settings, then defaults."""
-    spatial_source = ckpt.get("training", {}).get("spatial_toys", False)
+    training = ckpt.get("training", {})
+    spatial_source = training.get("spatial_toys", False)
+    foothold_source = training.get("foothold_memory", False)
+    old_walk = args.precision_walk or args.precision_walk_v2 or args.precision_walk_v3 or args.spatial_toys
+    if args.foothold_memory and old_walk:
+        raise ValueError("Choose a single precision walk version")
+    if foothold_source and not (spatial_source and training.get("precision_walk") and training.get("fmn_toys")):
+        raise ValueError("Invalid V5 checkpoint without spatial precision-walk FMN")
+    if args.resume:
+        # An unversioned server resume inherits the architecture. Never start
+        # a different actor silently just because V4 and V5 share an objective.
+        if (args.foothold_memory and not foothold_source) or (foothold_source and old_walk):
+            raise ValueError("Changing foothold memory requires --init-from and a new --out")
+        args.foothold_memory = foothold_source
+    elif foothold_source and not args.foothold_memory:
+        raise ValueError("Use --precision-walk-v5 to transfer a foothold memory checkpoint")
+    if args.foothold_memory:
+        if ckpt.get("deployment"):
+            raise ValueError("V5 needs a training checkpoint with the critic and decoders")
+        args.spatial_toys = True
     if args.spatial_toys and (args.precision_walk_v3 or args.precision_walk_v2):
         raise ValueError("Choose a single precision walk version")
     if args.resume:
@@ -156,7 +177,7 @@ def configure(args, ckpt, server):
             raise ValueError("Changing the spatial input requires --init-from in a new directory")
         args.spatial_toys = spatial_source
     elif spatial_source and not args.spatial_toys:
-        raise ValueError("Use --precision-walk-v4 to transfer a spatial checkpoint")
+        raise ValueError("Use --precision-walk-v4 or --precision-walk-v5 to transfer a spatial checkpoint")
     if args.spatial_toys:
         args.precision_walk_v3 = True
     if args.precision_walk_v3 and (args.precision_walk_v2 or args.walk_reward_v2 is not None):
@@ -369,7 +390,7 @@ def configure(args, ckpt, server):
     if args.cuda_budget_gib is None:
         args.cuda_budget_gib = stored.get("cuda_budget_gib", 20. if new_lab_fmn else 0.) if cuda else 0.
     if args.precision_walk_v3 and cuda and not 1. < args.cuda_budget_gib <= 20.:
-        raise ValueError("Precision walk V3/V4 requires 1 < --cuda-budget-gib <= 20")
+        raise ValueError("Precision walk V3/V4/V5 requires 1 < --cuda-budget-gib <= 20")
     if args.cuda_budget_gib and (not args.device.startswith("cuda") or not 1. < args.cuda_budget_gib < float("inf")):
         raise ValueError("--cuda-budget-gib requires CUDA and a finite budget above 1 GiB")
     if args.rollout_kv is None:
@@ -705,6 +726,9 @@ def run(args, server=False):
     spatial_source = ckpt.get("training", {}).get("spatial_toys", False)
     if args.spatial_toys and spatial_source:
         model.enable_spatial_toys(env.get("mount"))
+    foothold_source = ckpt.get("training", {}).get("foothold_memory", False)
+    if foothold_source:
+        model.enable_foothold_memory()
     if args.init_from and source_fmn:
         if not args.fmn_toys:
             raise ValueError("Use toys-fmn to transfer an FMN toys checkpoint")
@@ -722,6 +746,10 @@ def run(args, server=False):
         model.load_state_dict(weights, strict=True)
     if args.spatial_toys and not spatial_source:
         model.enable_spatial_toys(env.get("mount"), preserve=bool(args.init_from))
+    if args.foothold_memory and not foothold_source:
+        # Restore all V4 weights strictly first, including critic and spatial
+        # decoders. Widen only the actor inputs before creating the optimizer.
+        model.enable_foothold_memory(preserve=bool(args.init_from))
     model = model.to(args.device)
     # Use CUDA fused Adam on new budgeted runs. Loading a checkpoint restores
     # its optimizer and its step-tensor placement, including on legacy resumes.
@@ -770,6 +798,8 @@ def run(args, server=False):
                 training.update(walk_reward_v4=True, spatial_toys=True, spatial_grid=[3, 9], relief_scale_m=.04,
                                 spatial_version=1, aux_head_lr=SPATIAL_HEAD_LR, recovery_m=RECOVERY_M,
                                 return_probability=RETURN_PROBABILITY)
+                if args.foothold_memory:
+                    training.update(foothold_memory=True)
             waypoint_dr = uwb.profile()
         else:
             waypoint_dr = dict(xy_bias_m=.015, yaw_bias_rad=.015, pose_delay_ms=[0, 20, 40])
@@ -785,13 +815,16 @@ def run(args, server=False):
                torch=str(torch.__version__), **randomization,
                runtime=launch_metadata(args.device, torch.cuda),
                course=course.state() if course else None)
+    if not args.foothold_memory:
+        cfg.pop("foothold_memory")
     if env["terrain"] == "toys":
         cfg["toy_objective"] = training["toy_objective"] = toy_objective
     if args.precision_walk:
         mode = f"resume={args.resume}" if args.resume else (
             f"init={args.init_from}" if args.init_from else "fresh")
         limit = f"{budget.effective_bytes / 2**30:.2f} GiB" if budget is not None else "off"
-        features = "V4 ToF 3x9 | " if args.spatial_toys else ""
+        features = ("V5 ToF foothold memory | " if args.foothold_memory
+                    else "V4 ToF 3x9 | " if args.spatial_toys else "")
         print(f"T1 precision-walk | {features}{toy_objective} | {mode} | out={args.out} | "
               f"{args.num_envs} x {args.steps} | PPO {args.epochs} x {args.minibatches} | "
               f"CUDA budget={limit}", file=sys.stderr, flush=True)
@@ -955,10 +988,12 @@ def main(argv=None):
         p.description = (f"Direct velocity training on {direct}. Defaults to paper, 1024 environments, "
                          "deploy and V25, 50000 updates.")
     args = p.parse_args(argv)
-    if args.precision_walk or args.precision_walk_v2 or args.precision_walk_v3 or args.spatial_toys:
+    if (args.precision_walk or args.precision_walk_v2 or args.precision_walk_v3
+            or args.spatial_toys or args.foothold_memory):
         args.fmn_toys = True
         if args.out == p.get_default("out"):
-            suffix = ("-v4" if args.spatial_toys else "-v3" if args.precision_walk_v3
+            suffix = ("-v5" if args.foothold_memory else "-v4" if args.spatial_toys
+                      else "-v3" if args.precision_walk_v3
                       else "-v2" if args.precision_walk_v2 else "")
             args.out = Path("runs/t1_lab31_precision-walk" + suffix)
     if args.fmn_toys:

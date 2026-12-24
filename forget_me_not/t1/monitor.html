@@ -529,7 +529,7 @@ function gpu(r){
 }
 const precision=r=>r.setup?.precision_walk===true;
 const spatialWalk=s=>s.spatial_toys===true||s.toy_objective==='omni_footprint_v4';
-const walkVersion=s=>spatialWalk(s)?' v4 · ToF 3×9':/^omni_footprint_v[123]$/.test(s.toy_objective)?' '+s.toy_objective.slice(-2):'';
+const walkVersion=s=>s.foothold_memory?' v5 · 落足记忆':spatialWalk(s)?' v4 · ToF 3×9':/^omni_footprint_v[123]$/.test(s.toy_objective)?' '+s.toy_objective.slice(-2):'';
 const legNote='全向航点逐段结算。前足避障练习段和保持朝向倒走的记忆段分别统计无碰通过率。';
 const resultUnit=r=>precision(r)?'路段':'回合';
 const successTitle=r=>precision(r)?'无碰撞段通过率':r.terrain==='toys'?'零碰撞成功率':'成功率';
@@ -900,6 +900,11 @@ function precisionGroups(a){
   ['目标在水平视场外步占比',pct(a.goal_outside_fov_rate)],
   ['初始方向在水平视场内 · 无碰通过率',pct(a.in_fov_rate)],['视场内结算段数',fmt(a.in_fov_segments)],
   ['初始方向在水平视场外 · 无碰通过率',pct(a.out_of_fov_rate)],['视场外结算段数',fmt(a.out_of_fov_segments)]
+ ]],
+ ['历史落足评分（新帧）',[
+  ['有观测依据的候选占比',pct(a.foothold_known_rate)],['正分候选净空达标率',pct(a.foothold_precision)],
+  ['各足首选点净空达标率',pct(a.foothold_top1)],['首选达标 / 推荐',fraction(a.foothold_hits,a.foothold_recommendations)],
+  ['记忆风险召回率',pct(a.foothold_risk_recall)]
  ]],
  ['ToF 前方 3×9 高度格（到帧时）',[
   ['检测正格',pct(a.tof_relief_active_rate)],['几何查准率',pct(a.tof_relief_precision)],

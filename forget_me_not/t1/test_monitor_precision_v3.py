@@ -112,6 +112,21 @@ console.log(JSON.stringify([elements.details.innerHTML+elements.metrics.innerHTM
         return json.loads(result.stdout)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node for dashboard JavaScript")
+    def test_v5_known_and_abstaining_legs(self):
+        cfg = dict(toy_objective="omni_footprint_v4", spatial_toys=True, foothold_memory=True)
+        row = dict(ROW, foothold_hits=3, foothold_recommendations=4, foothold_known=122,
+                   foothold_queries=196, foothold_risks=0, foothold_detected=0)
+        rows = {1: row, 2: dict(ROW, foothold_hits=1, foothold_recommendations=1),
+                3: dict(ROW, foothold_hits=7)}
+        window = summarize(rows, cfg)["windows"]["100"]
+        self.assertEqual(window["foothold_top1"], .8)
+        self.assertIsNone(window["foothold_risk_recall"])
+        for text in self.render(row, cfg):
+            self.assertIn("v5 · 落足记忆", text)
+            self.assertIn("各足首选点净空达标率", text)
+            self.assertNotIn("记忆风险召回率", text)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node for dashboard JavaScript")
     def test_v4_segment_labels_and_partial_rows(self):
         cfg = dict(toy_objective="omni_footprint_v4")
         row = dict(ROW, episodes=7, successes=3, practice_segments=5, practice_wins=2, return_segments=2,

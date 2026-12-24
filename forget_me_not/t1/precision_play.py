@@ -74,6 +74,11 @@ class Recorder:
                 self.relief = self.controller.memory[0, -27:].cpu().numpy().reshape(3, 9) * .04
                 if self.args.data:
                     self.rows["front_relief_m"].append(self.relief)
+            if self.controller.policy.foothold_memory:
+                held = self.controller.policy.held_footholds(self.controller.memory)
+                self.footholds = held[0].detach().cpu().numpy().copy()
+                if self.args.data:
+                    self.rows["foothold_scores"].append(self.footholds)
             if not self.frozen:
                 self.source_time = stamp
             if self.args.data:
@@ -97,17 +102,17 @@ class Recorder:
         if self.sinks and env.steps % (50 // self.args.fps) == 0:
             if self.canvas is None:
                 from .precision_view import Canvas
-                self.canvas = Canvas(env.model)
+                self.canvas = Canvas(env.model, foothold_panel=self.footholds is not None)
             rgb = self.canvas.draw(env, self.args, self.trial, goal, heading, cmd, self.raw, self.depth,
                                    now, stamp, self.source_time, self.fresh, self.frozen, uwb_fix, self.relief,
-                                   returning)
+                                   returning, self.footholds)
             self.sinks = [send for send in self.sinks if send(rgb)]
             if not self.sinks and not self.args.data:
                 raise WindowClosed
         self.fresh = False
 
     def run(self, controller, config):
-        self.controller, self.relief = controller, None
+        self.controller, self.relief, self.footholds = controller, None, None
         args = self.args
         results = []
         for self.trial, direction in enumerate(args.directions):
@@ -131,6 +136,14 @@ class Recorder:
             if controller.policy.spatial_toys:
                 metadata["front_relief_m"] = dict(x_edges=[.4, .7, 1., 1.3], y_min=-.54, y_step=.12,
                                                  source="held_tof", unavailable=0.)
+            if controller.policy.foothold_memory:
+                from .foothold_memory import ANCHORS
+                offsets = [i * .02 for i in range(-3, 4)]
+                metadata["foothold_scores"] = dict(
+                    source="held_actor_memory", axes=["frame_index", "leg", "dx", "dy"],
+                    legs=gait.LEGS, anchors_xy_m=ANCHORS, dx_m=offsets, dy_m=offsets,
+                    frame="body heading, +X forward and +Y left", range=[-1., 1.],
+                    negative="risk", zero="unknown", positive="observed support")
             if args.localization == "uwb":
                 metadata["uwb"] = ev.uwb.profile()
             with args.data.open("xb") as stream:
@@ -183,7 +196,7 @@ def main(argv=None):
         args.level = (ckpt.get("curriculum") or {}).get("level")
     levels = ev.V3_LEVELS if config.get("walk_reward_v3") else ev.LEVELS
     if not config.get("precision_walk") or config.get("camera") != "tof_v25" or args.level not in levels:
-        p.error("Expected V25 precision walk with L4..9 or V3/V4 with L0..9")
+        p.error("Expected V25 precision walk with L4..9 or V3/V4/V5 with L0..9")
     args.localization = ev.localization_mode(args.localization, config, args.dr_preset)
     controller = ev.T1Controller.from_checkpoint(args.checkpoint)
     for path in (args.video, args.data):

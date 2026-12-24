@@ -95,6 +95,9 @@ class T1Policy(nn.Module):
         nn.init.orthogonal_(a.module[-1].weight, gain=0.01)
         nn.init.zeros_(a.module[-1].bias)
         self.depth_dim = cfg.observation_encoders["camera_depth"][-1]
+        self.foothold_memory = False
+        self.foothold_mode = "full"  # only changed by offline paired evaluation
+        self.patch_dim = self.foothold_dim = self.history_dim = 0
         self.spatial_toys = False
         self.relief_dim = 0
         self.log_std = nn.Parameter(torch.full((12,), -2.6))
@@ -155,7 +158,43 @@ class T1Policy(nn.Module):
             encoder[0] = wide
         self.spatial_toys = True
 
-    def visual_features(self, image, relief=None):
+    @torch.no_grad()
+    def enable_foothold_memory(self, *, preserve=False):
+        """Add the V5 ToF patch bank to a V4 actor without changing its old inputs."""
+        from . import foothold_memory as fm
+        if self.foothold_memory or not self.spatial_toys or self.actor.selection != "attention_score":
+            raise ValueError("Foothold memory requires the V4 spatial actor and one setup call")
+        self.foothold_memory = True
+        self.foothold_dim = fm.POINTS
+        self.patch_dim = self.actor.memory_length * fm.WIDTH
+        self.history_dim = 3*fm.LAG_TICKS
+        self.depth_dim += self.foothold_dim
+        for name, buf in zip(("foot_centres", "foot_offsets", "foot_channels"), fm.candidates(self.scale.device)):
+            self.register_buffer(name, buf, persistent=False)
+        # Keep the last 27 values as the held V4 relief for Play and logging.
+        for encoder in (self.actor.memory_encoder, self.actor.residual_encoder):
+            old = encoder[0]
+            wide = nn.Linear(old.in_features+self.foothold_dim, old.out_features,
+                             device=old.weight.device, dtype=old.weight.dtype)
+            split = old.in_features-self.relief_dim
+            wide.weight[:, :split].copy_(old.weight[:, :split])
+            wide.weight[:, -self.relief_dim:].copy_(old.weight[:, split:])
+            wide.bias.copy_(old.bias)
+            if preserve:
+                wide.weight[:, split:-self.relief_dim].zero_()
+            encoder[0] = wide
+
+    def held_footholds(self, state):
+        """Signed FL/FR/RL/RR scores supplied to both actor paths on this control tick."""
+        if not self.foothold_memory:
+            raise ValueError("Expected a V5 actor")
+        return state[:, -self.relief_dim-self.foothold_dim:-self.relief_dim].reshape(len(state), 4, 7, 7)
+
+    def patch_bank(self, state):
+        start = self.actor.state_dim
+        return state[:, start:start+self.patch_dim].view(len(state), self.actor.memory_length, -1)
+
+    def visual_features(self, image, relief=None, footholds=None):
         """Process only new frames. A cached grid is the same sensor transform used on rollout."""
         cnn = self.actor.observation_encoders["actor_obs_camera_depth"](self.encode_depth(image))
         if not self.spatial_toys:
@@ -163,12 +202,18 @@ class T1Policy(nn.Module):
         if relief is None:
             from .spatial_tof import relief_grid
             relief = relief_grid(image, mount_xy=self.relief_mount) / .04
+        if self.foothold_memory:
+            if footholds is None:
+                raise ValueError("V5 replay requires the recorded, pose-aligned foothold scores")
+            return torch.cat((cnn, footholds, relief), dim=-1)
         return torch.cat((cnn, relief), dim=-1)
 
     def load_deployment(self, ckpt):
         """Never construct or run a privileged memory critic for evaluation."""
         if ckpt.get("training", {}).get("spatial_toys"):
             self.enable_spatial_toys(ckpt["env"].get("mount"))
+        if ckpt.get("training", {}).get("foothold_memory"):
+            self.enable_foothold_memory()
         weights = ckpt["model"]
         if ckpt.get("training", {}).get("fmn_toys"):
             self.critic = None
@@ -208,8 +253,8 @@ class T1Policy(nn.Module):
         return command * self.waypoint_scale if self.command_mode == "waypoint" else command
 
     def initial(self, batch_size):
-        """One row per robot: transformer cache, side GRU state, latest CNN feature."""
-        return self.scale.new_zeros((batch_size, self.actor.state_dim + self.depth_dim))
+        """One row per robot: FMN cache, GRU, optional ToF patches, held visual features."""
+        return self.scale.new_zeros((batch_size, self.actor.state_dim + self.patch_dim + self.history_dim + self.depth_dim))
 
     def value(self, proprio, command, height, velocity):
         if self.fmn_toys:
@@ -235,11 +280,12 @@ class T1Policy(nn.Module):
         state = torch.cat((*hidden.chunk(2), total, torch.ones_like(started)), -1)
         return increments, state[None]
 
-    def _tick_features(self, proprio, command, depth, fresh, state, fresh_ids, *, inplace=False):
+    def _tick_features(self, proprio, command, depth, fresh, state, fresh_ids, *, inplace=False, depth_age=None):
         """Compute all 50 Hz features together and encode only newly delivered frames."""
         a = self.actor
         n = a.state_dim - a.odometer_side_state_dim
-        memory, odo, vision = state.split((n, a.odometer_side_state_dim, self.depth_dim), dim=-1)
+        memory, odo, _, history, vision = state.split(
+            (n, a.odometer_side_state_dim, self.patch_dim, self.history_dim, self.depth_dim), dim=-1)
         p = proprio * self.scale
         x = a.odo_encoder(torch.cat((p, a.mirror_observation(p)), dim=0))
         # Recurrent Linear and LayerNorm save their inputs for backward.
@@ -253,13 +299,34 @@ class T1Policy(nn.Module):
                 torch.cat(x.chunk(2), dim=-1), odo[None], a.reference_step_input(p)
             )
         ids = fresh.nonzero(as_tuple=True)[0] if fresh_ids is None else fresh_ids
+        next_history = history
+        if self.foothold_memory:
+            from . import foothold_memory as fm
+            next_history = fm.advance_history(history, increments[:, :3])
+            if inplace:
+                history.copy_(next_history)
+        captured = bonus = None
         count = len(ids)
         full = count > 0 and count == len(p)
         if count:
             if not full:
                 ids = torch.as_tensor(ids, dtype=torch.long).to(p.device, non_blocking=True)
             image = (depth if full else depth.index_select(0, ids)).flatten(1)
-            latent = self.visual_features(image)
+            if self.foothold_memory:
+                from . import spatial_tof
+                offset = None if depth_age is None else fm.exposure_pose(next_history, depth_age, None if full else ids)
+                relief, scores = spatial_tof.foothold_grids(image, mount_xy=self.relief_mount, exposure_pose=offset)
+                captured = fm.encode(scores)
+                geometry = self.foot_centres, self.foot_offsets, self.foot_channels
+                feet, bonus = fm.lookup(a, memory, self.patch_bank(state), increments[:, :3],
+                                        None if full else ids, geometry)
+                if self.foothold_mode != "full":
+                    bonus = None  # use original attention-only ranking
+                    if self.foothold_mode == "off":
+                        feet = torch.zeros_like(feet)
+                latent = self.visual_features(image, relief/.04, feet)
+            else:
+                latent = self.visual_features(image)
             if inplace:
                 if full:
                     vision.copy_(latent)
@@ -274,18 +341,18 @@ class T1Policy(nn.Module):
             token = a.memory_encoder(features if full else features.index_select(0, ids))
         if inplace:
             odo.copy_(next_odo[0])
-        return memory, next_odo, vision, increments, residual, token, ids
+        return memory, next_odo, vision, increments, residual, token, ids, captured, bonus, next_history
 
     @torch.no_grad()
-    def sample_inplace(self, proprio, command, depth, fresh, state, fresh_ids=None, *, kv=None):
+    def sample_inplace(self, proprio, command, depth, fresh, state, fresh_ids=None, *, kv=None, depth_age=None):
         """Sample a rollout tick in the caller's live state. Snapshot before collection.
 
         The caller resets finished rows. As in act(), fresh_ids, if supplied,
         are the indices of the True entries of fresh, in ascending order.
         """
         a = self.actor
-        memory, _, _, increments, residual, token, ids = self._tick_features(
-            proprio, command, depth, fresh, state, fresh_ids, inplace=True)
+        memory, _, _, increments, residual, token, ids, captured, bonus, _ = self._tick_features(
+            proprio, command, depth, fresh, state, fresh_ids, inplace=True, depth_age=depth_age)
         step = increments[:, :3]
         count = len(ids)
         full = count == len(state)
@@ -313,29 +380,36 @@ class T1Policy(nn.Module):
                 active[:, a.cache_state_dim + a.memory_dim] = a.frame_stride
             _, new, selected = a._backbone_step(
                 token[part], active[None], sequence_grad=True, return_choice=True,
-                kv=kv.rows(a, rows) if kv is not None else None)
+                kv=kv.rows(a, rows) if kv is not None else None,
+                retention_bonus=None if bonus is None else bonus[part])
             if kv is None:
                 memory[rows] = new[0]
             choice[rows] = selected
             del active, new
+
+        if captured is not None:
+            from .foothold_memory import advance
+            advance(self.patch_bank(state), ids, a.long_term_length, choice if full else choice[ids], captured)
 
         # Skip the auxiliary training decoders. Keep the same action head.
         readout = memory[:, a.cache_state_dim:a.cache_state_dim + a.memory_dim]
         combined = a._combine_memory(a._memory_features(readout), residual)
         return a.module(a._with_estimate(combined, increments)), state, choice
 
-    def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None):
+    def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None, depth_age=None):
         """Process one 20 ms tick. Inputs are batched; depth is optical Z in metres.
 
         During replay pass each tick's original aux['choice']. Reset done rows to
         zero before the next episode. Detach state only at rollout boundaries.
+        For V5, depth_age is the per-robot delivery minus exposure time
+        rounded to 20 ms ticks. Omit only for synchronous images.
         When the CPU already knows which rows got a frame, pass their indices
         in fresh_ids (equivalent to fresh.nonzero().flatten().tolist()). This
         avoids a device-to-host synchronization on each CUDA control tick.
         """
         a = self.actor
-        memory, next_odo, vision, increments, residual, token, ids = self._tick_features(
-            proprio, command, depth, fresh, state, fresh_ids)
+        memory, next_odo, vision, increments, residual, token, ids, captured, bonus, history = self._tick_features(
+            proprio, command, depth, fresh, state, fresh_ids, depth_age=depth_age)
         step = increments[:, :3]
         count = len(ids)
         full = count > 0 and count == len(state)
@@ -349,18 +423,23 @@ class T1Policy(nn.Module):
                 replay_choice = replay_choice.index_select(0, ids)
             _, new, selected = a._backbone_step(
                 token, active[None], sequence_grad=True, return_choice=True,
-                replay_choice=replay_choice,
+                replay_choice=replay_choice, retention_bonus=bonus,
             )
+        patches = state[:, a.state_dim:a.state_dim+self.patch_dim].detach()
+        if captured is not None:
+            from .foothold_memory import advance
+            patches = patches.clone()
+            advance(patches.view(len(state), a.memory_length, -1), ids, a.long_term_length, selected, captured)
         if full:
             # The backbone already advanced every pose and produced every row.
-            updated = torch.cat((new[0], next_odo[0], vision), -1)
+            updated = torch.cat((new[0], next_odo[0], patches, history, vision), -1)
             choice = selected
         else:
             # Hold the cache and move pose tags on non-camera ticks. Assemble
             # once, then patch any fresh rows before using the new tensor.
             valid = memory[:, a.cache_state_dim - a.memory_length:a.cache_state_dim] > .5
             tags = pose_advance_torch(a._split_pose(memory), step.detach()) * valid[:, None]
-            updated = torch.cat((memory[:, :-3*a.memory_length], tags.flatten(1), next_odo[0], vision), -1)
+            updated = torch.cat((memory[:, :-3*a.memory_length], tags.flatten(1), next_odo[0], patches, history, vision), -1)
             choice = state.new_zeros((len(state), a.long_term_length), dtype=torch.bool)
             if count:
                 updated[:, :memory.shape[-1]].index_copy_(0, ids, new[0])

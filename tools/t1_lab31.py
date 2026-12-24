@@ -169,12 +169,15 @@ def check_smoke(task, out):
     if (cfg["engine"], env["terrain"], env["command_mode"], env["camera"], env["vision_dr"]) != (
             "isaaclab", terrain, mode, "tof_v25", "v25"):
         raise ValueError(f"Unexpected environment for {task} in {out}")
-    walk = task in ("precision-walk", "precision-walk-v2", "precision-walk-v3", "precision-walk-v4")
-    v4 = task == "precision-walk-v4"
+    v5 = task == "precision-walk-v5"
+    v4 = v5 or task == "precision-walk-v4"
     v3 = v4 or task == "precision-walk-v3"
+    walk = v3 or task in ("precision-walk", "precision-walk-v2")
+    if cfg.get("foothold_memory", False) != v5:
+        raise ValueError(f"Unexpected foothold memory setting for {task} in {out}")
     if v4 and (not cfg.get("spatial_toys") or cfg.get("spatial_grid") != [3, 9]
                or not env.get("walk_reward_v4")):
-        raise ValueError(f"Expected V4 with 3x9 measured ToF relief in {out}")
+        raise ValueError(f"Expected {task} with 3x9 measured ToF relief in {out}")
     if v3:
         if (not env.get("walk_reward_v3")
                 or not 1 < cfg.get("cuda_budget_gib", 0) <= 20 or not cfg.get("waypoint_dr")):
@@ -216,6 +219,7 @@ def check_smoke(task, out):
                 or (mode == "waypoint" and "waypoint_hits" not in row)
                 or (walk and (not math.isfinite(row.get("clearance_loss", math.inf))
                     or "segments" not in row or "goal_outside_fov_rate" not in row))
+                or (v5 and not 0. <= row.get("foothold_known_rate", -1.) <= 1.)
                 or (v4 and (not math.isclose(row.get("aux_head_lr", 0.), cfg["aux_head_lr"], rel_tol=1.e-5)
                             or not 0. <= row.get("tof_relief_active_rate", -1.) <= 1.
                             or not all(math.isfinite(row.get(key, math.inf)) for key in
@@ -242,7 +246,7 @@ def main():
                            help="allow testing drivers 580.65.06 through versions below 595.58.03")
     commands.add_parser("probe", help="execute Torch and Warp on one selected GPU")
     check = commands.add_parser("check-smoke", help="validate an isolated T1 smoke run")
-    check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2", "precision-walk-v3", "precision-walk-v4", "stairs-velocity", "toys-velocity"))
+    check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2", "precision-walk-v3", "precision-walk-v4", "precision-walk-v5", "stairs-velocity", "toys-velocity"))
     check.add_argument("out", type=Path)
     args = parser.parse_args()
     if args.command == "check-smoke":

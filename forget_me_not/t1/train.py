@@ -185,6 +185,8 @@ class Stream:
                 raise ValueError(f"Run ./t1.sh lab install before using Isaac Lab ({exc})") from exc
             envs = LabEnv(count, env_cfg, seed, state.device, lab_tof_mode=lab_tof_mode,
                           graph=lab_graph, fused_tof=lab_fused_tof)
+            if model.foothold_memory:
+                envs.depth_age_ticks = torch.zeros(count, dtype=torch.long, device=state.device)
         elif engine == "mujoco":
             envs = VectorEnv(count, dict(env_cfg), seed, workers)
         else:
@@ -219,10 +221,14 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
             stream.critic_state = model.critic.initial_state(len(initial))[0]
         # Both live banks advance in place. Preserve one detached snapshot
         # for replay, including the poses and held observations at tick zero.
-        initial = initial.clone()
+        # Replay reads the recorded local scores. No per-epoch copy of the
+        # entire 200-slot measured patch history is needed.
+        initial = (torch.cat((initial[:, :model.actor.state_dim], initial[:, -model.depth_dim:]), -1)
+                   if model.foothold_memory else initial.clone())
         critic_initial = stream.critic_state.detach().clone()
     if compact:
-        camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride, model.relief_dim)
+        camera = _DepthFrames(stream.obs["depth"], steps, model.actor.frame_stride,
+                              model.relief_dim + model.foothold_dim)
     actor_kv = critic_kv = None
     stream.kv_mib = 0.
     if model.fmn_toys and kv_budget is not None:
@@ -261,7 +267,8 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
         if model.fmn_toys:
             ids = torch.as_tensor(stream.fresh_ids, dtype=torch.long).to(device, non_blocking=True)
             mean, new_state, choice = model.sample_inplace(
-                obs["proprio"], obs["command"], obs["depth"], obs["fresh"], stream.state, ids, kv=actor_kv)
+                obs["proprio"], obs["command"], obs["depth"], obs["fresh"], stream.state, ids, kv=actor_kv,
+                depth_age=getattr(stream.envs, "depth_age_ticks", None))
             v, stream.critic_state, critic_choice = online_value(
                 model, obs, stream.critic_state, target_step, ids, kv=critic_kv)
         else:
@@ -269,7 +276,7 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
         if compact:
             # Snapshot measured relief before the live bank is reset. It is
             # deterministic, never uses labels, and is shared by all PPO epochs.
-            grid = new_state[:, -model.relief_dim:] if model.spatial_toys else None
+            grid = new_state[:, -(model.relief_dim+model.foothold_dim):] if model.spatial_toys else None
             camera.record(stream.fresh_ids, grid)
         dist = _distribution(model, mean)
         raw = dist.sample()
@@ -359,7 +366,10 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
     if compact:
         batch["depth_frames"] = camera.result()
         if camera.relief is not None:
-            batch["relief_frames"] = camera.relief[:len(batch["depth_frames"])]
+            measured = camera.relief[:len(batch["depth_frames"])]
+            batch["relief_frames"] = measured[..., -model.relief_dim:]
+            if model.foothold_memory:
+                batch["foothold_frames"] = measured[..., :model.foothold_dim]
     if model.fmn_toys:
         batch["critic_initial"] = critic_initial[None]
         # Do not write the next observation twice at a rollout boundary.
@@ -563,7 +573,7 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
 # Diagnostics stay in the rollout and are reduced once after PPO. toy_events
 # selects the toy map objective. It is not a policy input.
 _REPLAY_KEYS = ("fresh", "done", "proprio", "command", "height", "velocity", "pose",
-                "target_step", "depth_frames", "relief_frames", "depth", "choice", "critic_choice",
+                "target_step", "depth_frames", "relief_frames", "foothold_frames", "depth", "choice", "critic_choice",
                 "critic_initial", "raw", "adv", "returns", "old_logp", "toy_events", "clearance")
 
 
@@ -587,7 +597,7 @@ def _backward_minibatch(model, initial, replay_data, start, size, width, order, 
                 if key == "critic_initial":
                     data[key] = value[0].index_select(0, rows)[None]
                 else:
-                    if key in ("depth_frames", "relief_frames"):
+                    if key in ("depth_frames", "relief_frames", "foothold_frames"):
                         value = value[:frames]
                     data[key] = value[:, rows]
         if model.fmn_toys and state.is_cuda:
@@ -722,6 +732,11 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
         stats.update(waypoint_hits=hits, waypoint_switches=batch["waypoint_switch"].sum(),
                      mean_waypoint_hit_error_m=(batch["waypoint_error_m"] * batch["waypoint_hit"]).sum()
                      / hits.clamp_min(1))
+    if "foothold_frames" in batch and "clearance" in batch:
+        from .foothold_memory import diagnostics
+        schedule = _frame_schedule(batch, len(batch["foothold_frames"]), cuts=[])
+        labels = batch["clearance"][schedule.frame_t, schedule.rows]
+        stats.update(diagnostics(batch["foothold_frames"].transpose(0, 1), schedule.valid, labels))
     if "relief_frames" in batch:
         # Sensor-only 20 mm detections vs delivery-time labels. Keep separate
         # from the learned occupancy head, including during zero predictions.

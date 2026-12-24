@@ -7,6 +7,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from .depth import FAR, NEAR, V25_HFOV
+from .gait import LEGS
 from .precision_walk import RADIUS
 
 
@@ -68,12 +69,49 @@ def _markers(scene, base, target, heading):
         connect([*a, .084], [*b, .084], .006)
 
 
+def _footholds(draw, scores):
+    """The 7x7 windows are body aligned. Outline one best positive cell per leg."""
+    draw.rounded_rectangle((19, 451, 211, 714), radius=8, fill="#102635")
+    draw.text((30, 468), "Best foothold", fill=MINT, font=_font(15), anchor="lm")
+    draw.text((144, 468), "2 cm", fill=SUB, font=_font(14), anchor="lm")
+    draw.polygon([(193, 460), (188, 468), (198, 468)], fill=INK)
+    draw.line((193, 467, 193, 475), fill=INK, width=2)
+    # Positive X is up, positive Y is left. Keep unobserved cells distinct
+    # from even weak support and risk. The value is not a probability.
+    tiles = scores[:, ::-1, ::-1]
+    unknown = "#2c4252"
+    palette = np.array([[255, 125, 81], [154, 82, 63], [35, 115, 109], [87, 231, 206]])
+    rgb = np.stack([np.interp(tiles, [-1., -1.e-8, 1.e-8, 1.], channel)
+                    for channel in palette.T], -1).astype(np.uint8)
+    for index, leg in enumerate(LEGS):
+        x, y = 32 + 91*(index % 2), 501 + 98*(index // 2)
+        peak = float(tiles[index].max())
+        label = "--" if peak <= 0. else "<.01" if peak < .01 else f"{peak:.2f}"
+        draw.text((x, y - 13), f"{leg}   {label}", font=_font(14), fill=INK, anchor="lm")
+        for row, col in np.ndindex(7, 7):
+            left, top = x + col*11, y + row*11
+            color = tuple(rgb[index, row, col]) if tiles[index, row, col] else unknown
+            draw.rectangle((left, top, left+9, top+9), fill=color)
+        if peak > .25:
+            # Break score ties toward the nominal anchor, never toward a corner.
+            ties = np.argwhere(tiles[index] == peak)[::-1]
+            row, col = ties[((ties-3)**2).sum(1).argmin()]
+            left, top = x + col*11, y + row*11
+            draw.rectangle((left-1, top-1, left+10, top+10), outline=INK, width=2)
+    for x, title, color in ((29, "Risk", "#ff7d51"), (70, "Unknown", unknown), (141, "Support", MINT)):
+        draw.rectangle((x, 691, x+7, 698), fill=color, outline=SUB if color == unknown else None)
+        draw.text((x+11, 695), title, font=_font(12), fill=INK, anchor="lm")
+
+
 class Canvas:
-    def __init__(self, model):
+    def __init__(self, model, *, foothold_panel=False):
+        # V5 uses a separate left column so the score grids never hide a foot.
+        self.scene_x = 224 if foothold_panel else 0
+        width = W - self.scene_x
         # Offscreen dimensions only. Clip planes, contacts and observations stay unchanged.
-        model.vis.global_.offwidth = max(model.vis.global_.offwidth, W)
+        model.vis.global_.offwidth = max(model.vis.global_.offwidth, width)
         model.vis.global_.offheight = max(model.vis.global_.offheight, H)
-        self.renderer = mj.Renderer(model, width=W, height=H, max_geom=model.ngeom + 256)
+        self.renderer = mj.Renderer(model, width=width, height=H, max_geom=model.ngeom + 256)
         self.colors = {model.geom("floor").id: (.13, .19, .24),
                        model.geom("chassis_box").id: (.72, .86, .90),
                        model.geom("chassis_nose").id: (.72, .86, .90)}
@@ -85,7 +123,7 @@ class Canvas:
         self.renderer.close()
 
     def draw(self, env, args, trial, goal, heading, cmd, raw, policy, now, stamp, source, fresh, frozen,
-             uwb_fix=None, relief=None, returning=None):
+             uwb_fix=None, relief=None, returning=None, footholds=None):
         base = env.data.qpos[:2]
         error = np.linalg.norm(goal - base)
         self.camera.azimuth = math.degrees(heading) + 55
@@ -103,7 +141,7 @@ class Canvas:
                 geom.rgba[:3] = self.colors[geom.objid]
         _markers(scene, base, goal, heading)
         image = Image.new("RGB", (1280, 800), "#0c1c2a")
-        image.paste(Image.fromarray(SCENE_LUT[self.renderer.render()]), (0, OFFSET))
+        image.paste(Image.fromarray(SCENE_LUT[self.renderer.render()]), (self.scene_x, OFFSET))
         draw = ImageDraw.Draw(image)
 
         def text(x, y, message, color=INK, size=17):
@@ -131,7 +169,7 @@ class Canvas:
         text(1123, 694, "6 m / no return", SUB, 15)
 
         # Egocentric overview stays legible when the target is behind the camera.
-        cx, cy = 98, 151
+        cx, cy = (115 if self.scene_x else 98), 151
         draw.ellipse((cx-77, cy-77, cx+77, cy+77), fill="#102635", outline="#6c8696", width=2)
         draw.pieslice((cx-69, cy-69, cx+69, cy+69), -90-V25_HFOV/2, -90+V25_HFOV/2, fill="#18515a")
         draw.polygon([(cx, cy-14), (cx-9, cy+9), (cx, cy+5), (cx+9, cy+9)], fill=INK)
@@ -153,6 +191,8 @@ class Canvas:
                     color = "#274658" if h <= 0. else "#5e978b" if h < .02 else GOLD if h < .045 else "#ff885e"
                     draw.rectangle((x, y, x+16, y+18), fill=color)
             text(30, 422, f"Peak   {relief.max()*1000:.0f} mm", INK, 15)
+        if footholds is not None:
+            _footholds(draw, footholds)
         text(20, 747, f"WAYPOINT    {error:.2f} m    /    {math.degrees(bearing):+.1f} deg", MINT, 19)
         text(421, 747, f"Goal radius {RADIUS:.2f} m", SUB)
         text(643, 747, "Arrow = goal yaw", GOLD)
