@@ -24,8 +24,14 @@ class RiskHead(nn.Module):
     Channels are shared across the four windows. The global term is
     leg-specific and can distinguish front feet from elongated rear wheels.
     """
-    def __init__(self, visual_dim):
+    def __init__(self, visual_dim, *, dynamic=False):
         super().__init__()
+        if dynamic:
+            # 4 centres + 2 x 5 wheel centres, then the signed evidence
+            # along seven alternative tracks per passive wheel.
+            visual_dim += 28 + 70
+            self.sweep = nn.Sequential(nn.Linear(visual_dim, 96), nn.ELU(), nn.Linear(96, 14))
+            nn.init.constant_(self.sweep[-1].bias, -3.)
         self.context = nn.Sequential(nn.Linear(visual_dim, 96), nn.ELU(), nn.Linear(96, POINTS*3))
         self.local = nn.Sequential(nn.Conv2d(3, 16, 3, padding=1), nn.ELU(),
                                    nn.Conv2d(16, 16, 3, padding=1), nn.ELU(),
@@ -99,7 +105,7 @@ def loss(logits, valid, labels):
 
 
 @torch.no_grad()
-def store(patch, prob, measured, contact):
+def store(patch, prob, measured, contact, centres=None, sweep=None):
     """Append 196 probability pairs, preserving the final V5 quality field.
 
     One exact FP32 word per cell packs two bytes plus 1 (predicted only)
@@ -110,7 +116,13 @@ def store(patch, prob, measured, contact):
     words = quantized[..., 0] | (quantized[..., 1] << 8) | (evidence << 16)
     # A contact forecast belongs to the historical motion, never shift
     # it into a different footprint or use it as a stationary terrain label.
-    return torch.cat((patch[:, :WORDS], words.float(), contact, patch[:, -1:]), -1)
+    # Save the coordinates used on this frame alongside the probability.
+    # The 14 swept risks travel with their token too. Like the four
+    # contact forecasts, they are motion-dependent and never reprojected.
+    if (centres is None) != (sweep is None):
+        raise ValueError("A V7 slot requires both its query centres and swept risks")
+    extra = () if centres is None else (sweep.flatten(1), centres.flatten(1))
+    return torch.cat((patch[:, :WORDS], words.float(), contact, *extra, patch[:, -1:]), -1)
 
 
 @torch.no_grad()
@@ -124,11 +136,17 @@ def recall(bank, rows, poses, valid, age, geometry):
     anchor, offsets, _ = geometry
     x, y, yaw = poses.unbind(1)
     c, s = yaw.cos()[:, None], yaw.sin()[:, None]
-    dx = anchor[None, :, 0:1] - x[:, None]
-    dy = anchor[None, :, 1:2] - y[:, None]
-    # Offsets with respect to the same limb's anchor in the old base frame.
-    ax = dx*c + dy*s - anchor[None, :, 0:1]
-    ay = -dx*s + dy*c - anchor[None, :, 1:2]
+    dx = anchor[..., 0:1] - x[:, None]
+    dy = anchor[..., 1:2] - y[:, None]
+    if anchor.ndim == 3:
+        saved = bank[..., -9:-1]
+        if rows is not None:
+            saved = saved.index_select(0, rows)
+        previous = saved.unflatten(-1, (4, 2)).transpose(1, 2)
+    else:
+        previous = anchor[:, None, :]
+    ax = dx*c + dy*s - previous[..., 0]
+    ay = -dx*s + dy*c - previous[..., 1]
     distance = torch.maximum(ax.abs(), ay.abs())
     compatible = distance < .16
     compatible[:, 2:] &= s.abs() < .259

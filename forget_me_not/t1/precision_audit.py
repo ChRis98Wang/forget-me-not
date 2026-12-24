@@ -129,6 +129,8 @@ def load(path, level, steps):
         if training.get("collision_probability"):
             from .collision_risk import COLLISION_METADATA
             info.update({key: training.get(key) for key in COLLISION_METADATA})
+        if training.get("dynamic_footholds"):
+            info.update(dynamic_footholds=True, walk_reward_v7=env["walk_reward_v7"])
         del ck
         stream.seek(0)
         normal = ev.T1Controller.from_checkpoint(stream)

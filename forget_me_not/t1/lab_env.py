@@ -212,6 +212,29 @@ class LabEnv:
             self.sensor = sample
         return torch.cat((self.delivered, p[:, 30:]), -1)
 
+    def _dynamic_labels(self, obs, ids, partial):
+        from .dynamic_footholds import query_geometry
+        task, s = self.task, self.state
+        # Preserve fresh rows from the same tick on a partial reset. PPO
+        # retains references to old observations until the rollout is packed.
+        if partial:
+            self.geometry = self.geometry.clone()
+            self.sweep = self.sweep.clone()
+            self.clearance = self.clearance.clone()
+        else:
+            self.geometry = obs["pose"].new_zeros((self.count, 28))
+            self.sweep = obs["pose"].new_zeros((self.count, 14))
+            self.clearance = obs["pose"].new_zeros((self.count, 196))
+        if len(ids):
+            twist = s["walk_cmd"][ids]
+            centres, path = query_geometry(obs["proprio"][ids], twist, task.frequency, task.duty)
+            self.geometry[ids] = torch.cat((centres.flatten(1), path.flatten(1)), -1)
+            gap, sweep = precision_heights.dynamic_clearance(
+                task, obs["pose"][ids], self.field.maps, ids, centres, path, twist[:, 2])
+            self.clearance[ids] = gap
+            self.sweep[ids] = sweep
+        obs.update(query_geometry=self.geometry, sweep_clearance=self.sweep)
+
     def _observe(self, data, ids, reset=False):
         s, task = self.state, self.task
         obs = task.observe(data, s, field=getattr(self, "field", None), reset=reset)
@@ -226,8 +249,11 @@ class LabEnv:
             # A partial reset replaces only the affected camera frames. Reuse
             # any other fresh labels already computed on this control tick.
             previous = self.clearance if reset and len(ids) < self.count else None
-            self.clearance = precision_heights.foot_clearance(
-                task, obs["pose"][:, :3], obs["pose"][:, 3], s["layout"], ids, previous)
+            if task.walk_reward_v7:
+                self._dynamic_labels(obs, ids, previous is not None)
+            else:
+                self.clearance = precision_heights.foot_clearance(
+                    task, obs["pose"][:, :3], obs["pose"][:, 3], s["layout"], ids, previous)
             obs["clearance"] = self.clearance
         elif task.waypoint:
             s.update(wp_command=obs["command"], wp_cruise=task.cruise(s, obs))
@@ -278,9 +304,15 @@ class LabEnv:
         if timer:
             timer.mark("physics")
         if self.walk:
+            if task.walk_reward_v7:
+                support = torch.cat((contact[:, :2] & (self.state["air"] >= 2), contact[:, 2:]), 1)
+                returning = self.state["return_leg"]
             level = challenges.toy_level(tracker.config["difficulty"])
             self.state, metrics, progress = walk.finish(task, data, self.state, action, phase, speed,
                                                         stance, lift, contact, before, level)
+            if task.walk_reward_v7:
+                metrics.update(query_support=support, query_return=returning,
+                               query_actual_xy=data.site_xpos[:, task.sites, :2])
         else:
             self.state, metrics, progress = task.finish(data, self.state, action, phase, speed, stance,
                                                         lift, contact, pit, before)
@@ -301,6 +333,8 @@ class LabEnv:
             bad |= ~torch.isfinite(obs[key].flatten(1)).all(1)
         if self.walk:
             bad |= ~torch.isfinite(obs["clearance"]).all(1)
+            if task.walk_reward_v7:
+                bad |= ~torch.isfinite(obs["sweep_clearance"]).all(1)
         epa, fatal = self.physics.overflow.masks(overflow)
         stats = [metrics["done"], metrics["timeout"], metrics["reward"], self.state["stage"] == 2,
                  progress, metrics["success"], bad, fatal, bad_action]

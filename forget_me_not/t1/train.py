@@ -268,7 +268,7 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
             ids = torch.as_tensor(stream.fresh_ids, dtype=torch.long).to(device, non_blocking=True)
             mean, new_state, choice = model.sample_inplace(
                 obs["proprio"], obs["command"], obs["depth"], obs["fresh"], stream.state, ids, kv=actor_kv,
-                depth_age=getattr(stream.envs, "depth_age_ticks", None))
+                depth_age=getattr(stream.envs, "depth_age_ticks", None), query_geometry=obs.get("query_geometry"))
             v, stream.critic_state, critic_choice = online_value(
                 model, obs, stream.critic_state, target_step, ids, kv=critic_kv)
         else:
@@ -377,8 +377,15 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
                 batch["risk_frames"], batch["risk_memory_frames"] = pair.unbind(-3)
                 start = 2*model.risk_dim
                 batch["contact_frames"] = measured[..., start:start+model.contact_dim]
+                if model.dynamic_footholds:
+                    start += model.contact_dim
+                    tracks = measured[..., start:start+model.track_dim]
+                    batch["track_frames"] = tracks[..., :-14]
+                    batch["sweep_frames"] = tracks[..., -14:]
                 if "limb_toy_touch" in batch:
                     from .collision_risk import contact_targets
+                    if model.dynamic_footholds:
+                        batch["first_limb_touch"] = batch["limb_toy_touch"] & batch["toy_first_hit"][..., None]
                     batch["contact_target"], batch["contact_valid"] = contact_targets(
                         batch.pop("limb_toy_touch"), batch["done"], batch["numeric_reset"])
     if model.fmn_toys:
@@ -585,7 +592,16 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
                 loss = loss + collision_risk.COLLISION_METADATA["collision_loss_weight"]*nll
                 idx = schedule.frame_t, schedule.rows
                 valid = schedule.valid & batch["contact_valid"][idx]
-                ce = collision_risk.contact_loss(out["motion_logits"], valid, batch["contact_target"][idx])
+                motion = out["motion_logits"]
+                if model.dynamic_footholds:
+                    motion, sweep = motion.split((4, 14), dim=-1)
+                    # Geometric sweep, including inter-sample motion. These
+                    # labels exist even when the rollout ends on this frame.
+                    target = batch["sweep_clearance"][idx] < .01
+                    sweep_loss = collision_risk.contact_loss(sweep, schedule.valid, target)
+                    loss = loss + .10*sweep_loss
+                    stats["wheel_sweep_loss"] = sweep_loss
+                ce = collision_risk.contact_loss(motion, valid, batch["contact_target"][idx])
                 loss = loss + collision_risk.COLLISION_METADATA["contact_loss_weight"]*ce
                 stats.update(collision_loss=nll, contact200_loss=ce, loss=loss)
     return loss, {k: v.detach() for k, v in stats.items()}
@@ -595,7 +611,7 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
 # selects the toy map objective. It is not a policy input.
 _REPLAY_KEYS = ("fresh", "done", "proprio", "command", "height", "velocity", "pose",
                 "target_step", "depth_frames", "relief_frames", "foothold_frames", "risk_memory_frames",
-                "contact_target", "contact_valid", "depth", "choice", "critic_choice",
+                "track_frames", "sweep_clearance", "contact_target", "contact_valid", "depth", "choice", "critic_choice",
                 "critic_initial", "raw", "adv", "returns", "old_logp", "toy_events", "clearance")
 
 
@@ -619,7 +635,7 @@ def _backward_minibatch(model, initial, replay_data, start, size, width, order, 
                 if key == "critic_initial":
                     data[key] = value[0].index_select(0, rows)[None]
                 else:
-                    if key in ("depth_frames", "relief_frames", "foothold_frames", "risk_memory_frames"):
+                    if key in ("depth_frames", "relief_frames", "foothold_frames", "risk_memory_frames", "track_frames"):
                         value = value[:frames]
                     data[key] = value[:, rows]
         if model.fmn_toys and state.is_cuda:
@@ -770,6 +786,8 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
             stats["risk_memory_error_sum"] = torch.where(available, err.square(), 0.).sum()
             stats["risk_memory_brier"] = stats["risk_memory_error_sum"] / available.sum().clamp_min(1)
             idx = schedule.frame_t, schedule.rows
+            if model.dynamic_footholds:
+                stats.update(risk_metrics.dynamic_diagnostics(batch, schedule, model.foot_centres))
             stats.update(risk_metrics.contact_diagnostics(batch["contact_frames"].transpose(0, 1),
                          schedule.valid & batch["contact_valid"][idx], batch["contact_target"][idx]))
     if "relief_frames" in batch:
@@ -835,6 +853,11 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
                 stats[key] = batch[key].mean()
             for key in ("practice_segments", "practice_wins", "return_segments", "return_wins"):
                 stats[key] = batch[key].sum()
+        if "return_steps" in batch:
+            for key in ("return_steps", "return_vx_sum", "return_target_vx_sum", "return_dirty_arrivals",
+                        "return_timeouts", "return_falls", "return_outside"):
+                stats[key] = batch[key].sum()
+            stats["toy_wheel_sweep_bonus"] = batch["toy_wheel_sweep_bonus"].mean()
         if "blind_segment" in batch:
             blind, wins = batch["blind_segment"].sum(), batch["blind_success"].sum()
             stats.update(out_of_fov_segments=blind, out_of_fov_wins=wins,

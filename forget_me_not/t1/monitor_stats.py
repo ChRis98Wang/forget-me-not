@@ -36,7 +36,8 @@ COURSE = ("level", "promotion_threshold", "promotion_streak", "last_window_rate"
           "last_window_level", "window_episodes", "window_wins", "stair_height_cm",
           "toy_count", "window_size")
 LATEST = ("total_samples", "peak_cuda_mib", "device_used_mib", "vision_ramp")
-WALK_OBJECTIVES = ("omni_footprint_v1", "omni_footprint_v2", "omni_footprint_v3", "omni_footprint_v4")
+WALK_OBJECTIVES = ("omni_footprint_v1", "omni_footprint_v2", "omni_footprint_v3", "omni_footprint_v4",
+                   "omni_footprint_v7")
 SETUP_CHOICES = {"engine": ("mujoco", "mjx-warp", "isaaclab"), "lab_tof": ("v25", "enhanced"),
                  "profile": ("paper", "small"), "toy_objective": ("footprint_v1", "footprint_v2", "footprint_v3",
                                                                       *WALK_OBJECTIVES),
@@ -120,7 +121,7 @@ def _toy_trips(rows):
 
 
 def _risk_metrics(rows):
-    """Pool V6 candidate probabilities, never averaging per-update ECE values."""
+    """Pool candidate probabilities, never averaging per-update ECE values."""
     # Keep the readback cohort independent. A new frame can make a
     # prediction without a single matching historical placement.
     out = {}
@@ -137,6 +138,7 @@ def _risk_metrics(rows):
     # label need not have ten future control ticks in the rollout.
     out.update(_forecast_metrics(rows, ("collision", "margin"), bins=10))
     out.update(_forecast_metrics(rows, ("contact200",)))
+    out.update(_forecast_metrics(rows, ("wheel_sweep",)))
     return out
 
 
@@ -185,11 +187,49 @@ def _forecast_metrics(rows, channels, bins=0):
     return out
 
 
+def _dynamic_metrics(rows):
+    """Compare V7 grids on identical samples, including unfinished segments."""
+    out = {}
+    for prefix in ("grid_out_front", "grid_out_rear", "grid_back_front", "grid_back_rear"):
+        n, hits, fixed = (prefix + suffix for suffix in ("_samples", "_hits", "_fixed"))
+        paired = [r for r in rows if all(number(r.get(k)) for k in (n, hits, fixed))
+                  and 0 <= r[hits] <= r[n] and 0 <= r[fixed] <= r[n]]
+        if paired:
+            out[n] = int(sum(r[n] for r in paired))
+            out[prefix + "_coverage"] = ratio(sum(r[hits] for r in paired), out[n])
+            out[prefix + "_fixed_coverage"] = ratio(sum(r[fixed] for r in paired), out[n])
+
+    # The interpolated wheel path has one hit counter across both directions.
+    # Only use rear supports from updates where that counter is also present.
+    hits, outward, back = "grid_wheel_path_hits", "grid_out_rear_samples", "grid_back_rear_samples"
+    paired = [r for r in rows if all(number(r.get(k)) and r[k] >= 0 for k in (hits, outward, back))
+              and r[hits] <= r[outward] + r[back]]
+    if paired:
+        n = int(sum(r[outward] + r[back] for r in paired))
+        out["grid_wheel_path_samples"] = n
+        out["grid_wheel_path_coverage"] = ratio(sum(r[hits] for r in paired), n)
+
+    velocities = ("return_steps", "return_vx_sum", "return_target_vx_sum")
+    moving = [r for r in rows if all(number(r.get(k)) for k in velocities) and r["return_steps"] >= 0]
+    if moving:
+        n = int(sum(r["return_steps"] for r in moving))
+        out["return_steps"] = n
+        for key in ("return_vx", "return_target_vx"):
+            out[key] = ratio(sum(r[key + "_sum"] for r in moving if r["return_steps"]), n)
+    reasons = ("return_dirty_arrivals", "return_timeouts", "return_falls", "return_outside")
+    ended = [r for r in rows if all(number(r.get(k)) and r[k] >= 0 for k in reasons)]
+    if ended:
+        out.update({k: int(sum(r[k] for r in ended)) for k in reasons})
+    return out
+
+
 def _precision_metrics(rows):
     """Pool contact exposures, including rollouts with no finished segment."""
     result = _risk_metrics(rows)
-    # V5 query counts, with no fabricated zero precision if all legs abstain.
+    result.update(_dynamic_metrics(rows))
+    # No fabricated zero precision if all legs abstain.
     for rate, hits, total in (
+            ("first_warning_recall", "first_warning_hits", "first_warning_events"),
             ("foothold_known_rate", "foothold_known", "foothold_queries"),
             ("foothold_precision", "foothold_correct", "foothold_proposals"),
             ("foothold_top1", "foothold_hits", "foothold_recommendations"),
@@ -208,7 +248,7 @@ def _precision_metrics(rows):
     # UWB and the reward terms are control-step means. Preserve sample weighting
     # if the batch size changes on resume, with a fallback for older logs.
     for key in ("uwb_age_ms", "uwb_error_mm", "toy_clean_progress",
-                "toy_adjustment", "toy_rush_cost", "toy_shuffle_cost"):
+                "toy_adjustment", "toy_rush_cost", "toy_shuffle_cost", "toy_wheel_sweep_bonus"):
         measured = [r for r in rows if r.get(key) is not None]
         if measured:
             result[key] = (_weighted_mean(measured, key, "rollout_samples")
@@ -239,7 +279,7 @@ def _precision_metrics(rows):
             result[hits] = int(sum(r[hits] for r in paired))
             result[exposure] = sum(r[exposure] for r in paired)
             result[metric] = ratio(scale * result[hits], result[exposure])
-    for key in ("clean_distance_m", "clearance_loss", "clearance_mae_mm",
+    for key in ("clean_distance_m", "clearance_loss", "clearance_mae_mm", "wheel_sweep_loss",
                 "mean_target_speed_mps", "mean_measured_speed_mps", "goal_outside_fov_rate",
                 "tof_relief_active_rate", "tof_relief_precision", "tof_relief_recall",
                 "toy_occ_front_positive_rate", "toy_occ_front_pred_rate",
@@ -428,7 +468,7 @@ def _setup(config):
     env = config.get("env") or {}
     result = {}
     flags = ("adaptive_speed", "fmn_toys", "toy_corridor", "tf32", "route_guard",
-             "precision_walk", "spatial_toys", "foothold_memory", "collision_probability")
+             "precision_walk", "spatial_toys", "foothold_memory", "collision_probability", "dynamic_footholds")
     for key in (*SETUP_CHOICES, "steps", "epochs", "minibatches", "seed", "target_kl",
                 "speed", "lr", "level_floor", "waypoint_forward_cap", *flags):
         value = config.get(key)
@@ -442,6 +482,8 @@ def _setup(config):
             valid = type(value) in (int, float) and isfinite(value)
         if valid:
             result[key] = value
+    if env.get("walk_reward_v7") is True or result.get("toy_objective") == "omni_footprint_v7":
+        result["dynamic_footholds"] = True
     return result
 
 
@@ -480,7 +522,8 @@ def summarize(rows, config, fallback_target=None):
     setup = _setup(config)
     # Some old or copied logs only carry the objective, course or walk counters.
     # Generic toy waypoints and the unrelated footprint_v3 remain round trips.
-    if (setup.get("precision_walk") or setup.get("collision_probability") or setup.get("foothold_memory")
+    if (setup.get("precision_walk") or setup.get("dynamic_footholds") or setup.get("collision_probability")
+            or setup.get("foothold_memory")
             or setup.get("spatial_toys") or setup.get("toy_objective") in WALK_OBJECTIVES
             or course.get("precision_walk") is True
             or any("walk_resets" in rows[k] for k in steps[-10:])):

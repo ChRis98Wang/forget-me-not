@@ -1,7 +1,66 @@
-"""Move one intact, low toy onto an upcoming forefoot track at physical reset."""
+"""Forefoot practice at reset and on an unchanged continuous terrain."""
+import math
+
 import torch
 
 from .precision_terrain import CELL, CELLS, PERIOD, PREPARATION
+
+
+@torch.no_grad()
+def select_path(task, s, level, eligible, pos, yaw, sampled):
+    """Prefer a visible low obstacle on one of eight ordinary forward paths.
+
+    Rotate a third of the batch at each tick so only some upcoming legs become
+    exercises. Avoid synchronizing the device to find just-finished lanes.
+    Both the physical map and the remembered terrain stay in place.
+    """
+    selected = torch.zeros_like(eligible)
+    if level not in PREPARATION:
+        return selected
+    group = getattr(task, "practice_group", 0)
+    task.practice_group = (group + 1) % 3
+    if group >= len(pos):
+        return selected
+    ix = slice(group, None, 3)
+    goal, angle, length, _, blind = sampled
+    boxes = s["layout"][ix]
+    orientation = yaw[ix]
+    c, sn = orientation.cos()[:, None], orientation.sin()[:, None]
+    dx, dy = (boxes[..., :2] - pos[ix, None]).unbind(-1)
+    x, y = c*dx + sn*dy, c*dy - sn*dx
+    visible = ((x >= .65) & (y.abs() < (x - .286)*1.30)
+               & (boxes[..., 4] > 0.) & (boxes[..., 4] <= .045))
+
+    # Keep the heading fixed and draw the same bearing range as the
+    # preparation level, within the forward sensor's horizontal view.
+    span = math.radians(min(PREPARATION[level][2], 56.))
+    bearings = (2.*torch.rand((len(boxes), 8 if span else 1), device=pos.device,
+                              generator=task.practice_rng) - 1.) * span
+    headings = bearings + orientation[:, None]
+    ux, uy = bearings.cos()[..., None, None], bearings.sin()[..., None, None]
+    x = x[:, None, None] - .18
+    y = y[:, None, None] - task.anchors[None, None, :2, 1, None]
+    along, across = ux*x + uy*y, ux*y - uy*x
+    near_path = (along > .30) & (along <= length[ix, None, None, None] - .16)
+    # Use the inscribed disk to guarantee the nominal sole intersects a
+    # prism. Demand a clear 6 cm side correction in this patch.
+    radius = .022 + boxes[..., 2:4].amin(-1)
+    threat = (near_path & visible[:, None, None] & (across.abs() < radius[:, None, None])).any(-1)
+    width = (headings.sin().abs()[..., None]*boxes[:, None, :, 2]
+             + headings.cos().abs()[..., None]*boxes[:, None, :, 3])
+    occupied = near_path & (boxes[:, None, None, :, 4] > 0.)
+    blocked_left = (occupied & ((across - .06).abs() < width[:, :, None] + .032)).any(-1)
+    blocked_right = (occupied & ((across + .06).abs() < width[:, :, None] + .032)).any(-1)
+    valid = (threat & ~(blocked_left & blocked_right)).any(-1)
+    pick = valid.int().argmax(-1, keepdim=True)
+    az = headings.gather(1, pick).squeeze(-1)
+    use = eligible[ix] & valid.any(-1)
+    target = pos[ix] + length[ix, None]*torch.stack((az.cos(), az.sin()), -1)
+    goal[ix] = torch.where(use[:, None], target, goal[ix])
+    angle[ix] = torch.where(use, orientation, angle[ix])
+    blind[ix] = blind[ix] & ~use
+    selected[ix] = use
+    return selected
 
 
 @torch.no_grad()

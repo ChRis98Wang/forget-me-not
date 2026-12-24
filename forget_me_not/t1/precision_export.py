@@ -42,8 +42,9 @@ def export(checkpoint, out):
     for key, tensor in weights.items():
         if not torch.isfinite(tensor).all():
             raise ValueError(f"Non-finite deployment weights: {key}")
-    keep = ("precision_walk", "walk_reward_v2", "walk_reward_v3", "walk_reward_v4", "camera", "command_mode",
-            "frequency", "duty", "speed", "adaptive_speed", "waypoint_forward_cap", "stable")
+    keep = ("precision_walk", "walk_reward_v2", "walk_reward_v3", "walk_reward_v4", "walk_reward_v7",
+            "camera", "command_mode", "frequency", "duty", "speed", "adaptive_speed", "waypoint_forward_cap",
+            "stable")
     config = {key: env[key] for key in keep if key in env}
     config.update(mount=mount, pitch_deg=pitch)
     spatial = controller.policy.spatial_toys
@@ -59,6 +60,9 @@ def export(checkpoint, out):
         from .collision_risk import COLLISION_METADATA
         payload["deployment"] = "t1_precision_collision_v1"
         payload["training"].update(COLLISION_METADATA)
+    if training.get("dynamic_footholds"):
+        payload["deployment"] = "t1_precision_dynamic_v1"
+        payload["training"]["dynamic_footholds"] = True
     if "toy_objective" in training:
         payload["training"]["toy_objective"] = training["toy_objective"]
     out.parent.mkdir(parents=True, exist_ok=True)

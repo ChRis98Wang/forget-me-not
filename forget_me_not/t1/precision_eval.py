@@ -104,7 +104,7 @@ def _contact_summary(forecasts, touches):
 
 @torch.no_grad()
 def trial(controller, seed, level, preset, direction, distance, mount=None, pitch=None, *,
-          observer=None, localization="legacy", depth_mode="normal", round_trip=False):
+          observer=None, localization="legacy", depth_mode="normal", round_trip=False, audit_footholds=False):
     minimum = .5 if round_trip else .2
     if not minimum <= distance <= 2.6 or not math.isfinite(direction):
         raise ValueError(f"Expected distance in [{minimum}, 2.6] m and finite azimuth degrees")
@@ -115,6 +115,10 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
     controller.reset()
     policy = getattr(controller, "policy", None)
     risk = getattr(policy, "collision_probability", False)
+    audit = None
+    if audit_footholds:
+        from .foothold_probe_v7 import PolicyAudit
+        audit = PolicyAudit(env, risk)
     if risk:
         env.limb_toy_touch = np.zeros(4, dtype=bool)
         forecasts, touches = [], []
@@ -186,10 +190,14 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
             if round_trip:
                 extra["returning"] = returning
             observer.tick(env, goal, heading, cmd, issued, controller.depth_time_s, **extra)
-        env._physics(issued)
+        if audit is not None:
+            audit.issue(env, controller, yaw, sensor, returning)
+        support = env._physics(issued)
         if risk:
             touches.append(env.limb_toy_touch.copy())
         env.steps += 1
+        if audit is not None:
+            audit.observe(env, support[0])
         if not np.isfinite(d.qpos).all() or not np.isfinite(d.qvel).all():
             raise FloatingPointError("Non-finite native simulation")
         # Attribute contacts before switching legs, even on the arrival tick.
@@ -230,6 +238,8 @@ def trial(controller, seed, level, preset, direction, distance, mount=None, pitc
     if getattr(policy, "foothold_memory", False):
         _, entries, _, _ = policy.actor._split_selection(controller.memory)
         summary["frames_after_fill"] = max(0, int(entries.item()) - policy.actor.memory_length)
+    if audit is not None:
+        summary["foothold_audit"] = audit.result()
     if ages:
         summary.update(uwb_age_ms=float(np.mean(ages)*1000), uwb_error_mm=float(np.mean(errors)*1000))
     return summary
@@ -265,6 +275,9 @@ def summarize(rows):
             sector[key] = sum(r[key] for r in rows)
         for leg in ("outbound", "return"):
             sector["first_collision_" + leg] = sum(r["first_collision_leg"] == leg for r in rows)
+    if "foothold_audit" in rows[0]:
+        from .foothold_probe_v7 import pool_audits
+        sector["foothold_audit"] = pool_audits(rows)
     return sector
 
 
@@ -279,10 +292,12 @@ def main(argv=None):
                    help="Return to the initial fix without resetting memory or heading. Score both legs together.")
     p.add_argument("--level", type=int, choices=V3_LEVELS)
     p.add_argument("--localization", choices=("auto", "uwb", "ideal"), default="auto")
+    p.add_argument("--audit-footholds", action="store_true",
+                   help="Pair fixed and V7 grid coverage on the same trajectory without changing actions")
     p.add_argument("--foothold-mode", choices=("full", "attention", "off"), default="full",
-                   help="V5/V6. attention removes the retention bonus, off also masks the 196 scores")
+                   help="V5-V7. attention removes the retention bonus, off also masks foothold and track scores")
     p.add_argument("--risk-mode", choices=("full", "current", "off"), default="full",
-                   help="V6. current masks spatial risk readback. off masks all risk embeddings")
+                   help="V6/V7. current masks spatial risk readback. off masks all risk embeddings")
     p.add_argument("--depth-mode", choices=("normal", "far"), default="normal",
                    help="far replaces every frame with no-return depth, preserving its timing")
     p.add_argument("--dr-preset", choices=domain.PRESETS, default="deploy", help="Physical and localization DR")
@@ -298,14 +313,14 @@ def main(argv=None):
     level = args.level if args.level is not None else (ckpt.get("curriculum") or {}).get("level")
     levels = V3_LEVELS if env.get("walk_reward_v3") else LEVELS
     if not env.get("precision_walk") or env.get("camera") != "tof_v25" or level not in levels:
-        p.error("Expected V25 precision walk with L4..9 or V3-V6 with L0..9")
+        p.error("Expected V25 precision walk with L4..9 or V3-V7 with L0..9")
     mode = localization_mode(args.localization, env, args.dr_preset)
     controller = T1Controller.from_checkpoint(args.checkpoint)
     if args.foothold_mode != "full" and not controller.policy.foothold_memory:
-        p.error("--foothold-mode ablations require a V5 or V6 checkpoint")
+        p.error("--foothold-mode ablations require a V5, V6 or V7 checkpoint")
     controller.policy.foothold_mode = args.foothold_mode
     if args.risk_mode != "full" and not controller.policy.collision_probability:
-        p.error("--risk-mode ablations require a V6 checkpoint")
+        p.error("--risk-mode ablations require a V6 or V7 checkpoint")
     controller.policy.risk_mode = args.risk_mode
     import warp as wp
     if hasattr(wp, "LOG_WARNING"):
@@ -322,13 +337,14 @@ def main(argv=None):
                         camera="warp_cpu_v25_full_ramp", enhanced=controller.enhanced_tof,
                         risk_mode=args.risk_mode if controller.policy.collision_probability else None,
                         foothold_mode=args.foothold_mode if controller.policy.foothold_memory else None,
-                        localization=mode, depth_mode=args.depth_mode, round_trip=args.round_trip))
+                        localization=mode, depth_mode=args.depth_mode, round_trip=args.round_trip,
+                        audit_footholds=args.audit_footholds))
     for direction in args.directions:
         rows = []
         for seed in range(args.seed, args.seed+args.seeds):
             row = trial(controller, seed, level, args.dr_preset, direction, args.distance,
                         env.get("mount"), env.get("pitch_deg"), localization=mode, depth_mode=args.depth_mode,
-                        round_trip=args.round_trip)
+                        round_trip=args.round_trip, audit_footholds=args.audit_footholds)
             rows.append(row)
             emit("trial", row)
         emit("sector", summarize(rows))

@@ -20,11 +20,38 @@ import torch
 from . import gait, precision_eval as ev
 
 
+TRACK_FIELDS = ("query_centres_xy_m", "wheel_path_xy_m", "wheel_track_scores", "wheel_sweep_probability")
+
+
+def _track_metadata(metadata, offsets):
+    frame = "base heading at query_time_s, +X forward and +Y left"
+    for key in ("foothold_scores", "risk_probability", "risk_memory"):
+        spec = metadata[key]
+        spec["nominal_anchors_xy_m"] = spec.pop("anchors_xy_m")
+        spec.update(centres_key="query_centres_xy_m", frame=frame)
+    metadata["query_time_s"] = dict(axes=["frame_index"], source="first control tick using this frame")
+    metadata["query_base_xy_m"] = dict(axes=["frame_index", "xy"], source="pre-action simulator pose for display")
+    metadata["query_base_yaw_rad"] = dict(axes=["frame_index"], source="pre-action simulator yaw for display")
+    metadata["query_centres_xy_m"] = dict(axes=["frame_index", "leg", "xy"], frame=frame, legs=gait.LEGS,
+                                           source="held_actor_query", rear_time_ms=150)
+    path = dict(legs=gait.LEGS[2:], time_ms=[0, 50, 100, 150, 200], frame=frame)
+    metadata["wheel_path_xy_m"] = dict(path, axes=["frame_index", "leg", "time", "xy"],
+                                       source="predicted passive wheel centres")
+    shifts = dict(final_dy_m=offsets, interpolation="linear from zero at t=0 to final_dy_m at 200 ms")
+    metadata["wheel_track_scores"] = dict(path, **shifts, axes=["frame_index", "leg", "dy", "time"],
+                                          source="held_actor_memory", range=[-1., 1.], zero="unknown",
+                                          negative="risk", positive="observed support")
+    metadata["wheel_sweep_probability"] = dict(
+        **shifts, axes=["frame_index", "leg", "dy"], frame=frame, legs=gait.LEGS[2:],
+        horizon_s=.2, target="P(minimum swept planar wheel clearance < 0.01 m)",
+        source="held_actor_prediction", range=[0., 1.], calibrated=False)
+
+
 @contextmanager
-def pipe(executable, args, fps, *, risk_panel=False):
+def pipe(executable, args, fps, *, risk_panel=False, track_panel=False):
     """Stream packed RGB frames without buffering the entire rollout."""
     from .precision_view import frame_size
-    width, height = frame_size(risk_panel)
+    width, height = frame_size(risk_panel, track_panel)
     cmd = [executable, "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
            "-video_size", f"{width}x{height}", "-framerate", str(fps), "-i", "pipe:0", *args]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE) as proc:
@@ -57,6 +84,7 @@ class Recorder:
         self.index = -1
         self.pending = None
         self.relief = self.footholds = self.risk = self.risk_memory = self.contact = None
+        self.tracks = None
 
     def exposure(self, raw, reduced, held):
         # Stage the exposure. A rejected timestamp must not advance any of
@@ -69,6 +97,8 @@ class Recorder:
         now = env.steps * gait.DT
         d = env.data
         base = d.qpos[:2].copy()
+        rotation = d.xmat[env._base].reshape(3, 3)
+        yaw = math.atan2(rotation[1, 0], rotation[0, 0])
         fresh = self.pending is not None and stamp != self.pending[2]
         if fresh:
             raw, self.depth, _ = self.pending
@@ -99,15 +129,22 @@ class Recorder:
                     self.rows["risk_probability"].append(self.risk)
                     self.rows["risk_memory"].append(self.risk_memory)
                     self.rows["contact_probability"].append(self.contact)
+                if getattr(policy, "dynamic_footholds", False):
+                    # Save the decision pose once. Held frames keep their original world locations.
+                    self.tracks = dict(query_time_s=now, query_base_xy_m=base, query_base_yaw_rad=yaw)
+                    for name, value in zip(TRACK_FIELDS, policy.held_tracks(state), strict=True):
+                        self.tracks[name] = value[0].detach().cpu().numpy().copy()
+                    if self.args.data:
+                        for name, value in self.tracks.items():
+                            self.rows[name].append(value)
             if self.args.data:
                 for name, value in dict(raw_m=self.raw, depth_m=self.depth, depth_time_s=stamp,
                                         source_time_s=self.source_time, frozen=self.frozen).items():
                     self.rows[name].append(value)
         self.pending = None
         if self.args.data:
-            rotation = d.xmat[env._base].reshape(3, 3)
             sample = dict(trial=self.trial, time_s=now, waypoint=cmd.copy(), frame_index=self.index,
-                          base_xy=base, base_yaw=math.atan2(rotation[1, 0], rotation[0, 0]),
+                          base_xy=base, base_yaw=yaw,
                           goal_xy=goal.copy(), goal_yaw=heading, target_rad=issued.copy(),
                           toy_events=env.toy_count, peak_n=env.toy_peak)
             if returning is not None:
@@ -124,7 +161,7 @@ class Recorder:
                 self.canvas = Canvas(env.model, foothold_panel=self.footholds is not None)
             rgb = self.canvas.draw(env, self.args, self.trial, goal, heading, cmd, self.raw, self.depth,
                                    now, stamp, self.source_time, fresh, self.frozen, uwb_fix, self.relief,
-                                   returning, self.footholds, self.risk, self.risk_memory, self.contact)
+                                   returning, self.footholds, self.risk, self.risk_memory, self.contact, self.tracks)
             self.sinks = [send for send in self.sinks if send(rgb)]
             if not self.sinks and not self.args.data:
                 raise WindowClosed
@@ -179,6 +216,8 @@ class Recorder:
                         forecast_origin="first control tick using this frame",
                         force_test=">", threshold_n=COLLISION_METADATA["contact_threshold_n"],
                         calibrated=False)
+                    if getattr(controller.policy, "dynamic_footholds", False):
+                        _track_metadata(metadata, offsets)
             if args.localization == "uwb":
                 metadata["uwb"] = ev.uwb.profile()
             with args.data.open("xb") as stream:
@@ -231,7 +270,7 @@ def main(argv=None):
         args.level = (ckpt.get("curriculum") or {}).get("level")
     levels = ev.V3_LEVELS if config.get("walk_reward_v3") else ev.LEVELS
     if not config.get("precision_walk") or config.get("camera") != "tof_v25" or args.level not in levels:
-        p.error("Expected V25 precision walk with L4..9 or V3/V4/V5/V6 with L0..9")
+        p.error("Expected V25 precision walk with L4..9 or V3-V7 with L0..9")
     args.localization = ev.localization_mode(args.localization, config, args.dr_preset)
     controller = ev.T1Controller.from_checkpoint(args.checkpoint)
     for path in (args.video, args.data):
@@ -239,14 +278,15 @@ def main(argv=None):
             path.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
         sinks = []
-        risk_panel = getattr(controller.policy, "collision_probability", False)
+        panels = dict(risk_panel=getattr(controller.policy, "collision_probability", False),
+                      track_panel=getattr(controller.policy, "dynamic_footholds", False))
         if args.video:
             options = ["-n", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
                        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(args.video.resolve())]
-            sinks.append(stack.enter_context(pipe("ffmpeg", options, args.fps, risk_panel=risk_panel)))
+            sinks.append(stack.enter_context(pipe("ffmpeg", options, args.fps, **panels)))
         if args.live:
             options = ["-autoexit", "-window_title", "T1 | Waypoint + ToF"]
-            sinks.append(stack.enter_context(pipe("ffplay", options, args.fps, risk_panel=risk_panel)))
+            sinks.append(stack.enter_context(pipe("ffplay", options, args.fps, **panels)))
         Recorder(args, sinks).run(controller, config)
 
 

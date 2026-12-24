@@ -14,6 +14,7 @@ LEGACY_OBJECTIVE = "omni_footprint_v1"
 OBJECTIVE = "omni_footprint_v2"
 V3_OBJECTIVE = "omni_footprint_v3"
 V4_OBJECTIVE = "omni_footprint_v4"
+V7_OBJECTIVE = "omni_footprint_v7"
 # V3 uses the original L4-L9 fields unmodified. Keep LEVELS as the legacy
 # contract so existing runs cannot silently enter the new preparation stages.
 V3_LEVELS = {0: (2, .20), 1: (4, .22), 2: (8, .25), 3: (12, .30), **LEVELS}

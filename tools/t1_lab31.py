@@ -169,11 +169,14 @@ def check_smoke(task, out):
     if (cfg["engine"], env["terrain"], env["command_mode"], env["camera"], env["vision_dr"]) != (
             "isaaclab", terrain, mode, "tof_v25", "v25"):
         raise ValueError(f"Unexpected environment for {task} in {out}")
-    v6 = task == "precision-walk-v6"
+    v7 = task == "precision-walk-v7"
+    v6 = v7 or task == "precision-walk-v6"
     v5 = v6 or task == "precision-walk-v5"
     v4 = v5 or task == "precision-walk-v4"
     v3 = v4 or task == "precision-walk-v3"
     walk = v3 or task in ("precision-walk", "precision-walk-v2")
+    if cfg.get("dynamic_footholds", False) != v7 or env.get("walk_reward_v7", False) != v7:
+        raise ValueError(f"Unexpected dynamic foothold settings for {task} in {out}")
     if cfg.get("collision_probability", False) != v6:
         raise ValueError(f"Unexpected collision probability setting for {task} in {out}")
     if v6 and (not cfg.get("fresh") or cfg.get("init_from") or cfg.get("resume")
@@ -181,7 +184,7 @@ def check_smoke(task, out):
                or cfg.get("margin_threshold_m") != .01 or cfg.get("collision_loss_weight") != .2
                or cfg.get("contact_horizon_ticks") != 10 or cfg.get("contact_threshold_n") != .5
                or cfg.get("contact_loss_weight") != .1):
-        raise ValueError(f"Expected a fresh V6 smoke run in {out}")
+        raise ValueError(f"Expected a fresh {task} smoke run in {out}")
     if cfg.get("foothold_memory", False) != v5:
         raise ValueError(f"Unexpected foothold memory setting for {task} in {out}")
     if v4 and (not cfg.get("spatial_toys") or cfg.get("spatial_grid") != [3, 9]
@@ -198,7 +201,8 @@ def check_smoke(task, out):
             raise ValueError(f"Missing or invalid precision walk V2 CUDA budget in {out}")
     if walk and not (
             cfg.get("fmn_toys") and env.get("precision_walk") and cfg.get("replay") == "packed"
-            and cfg.get("toy_objective") == ("omni_footprint_v4" if v4 else "omni_footprint_v3" if v3 else
+            and cfg.get("toy_objective") == ("omni_footprint_v7" if v7 else "omni_footprint_v4" if v4 else
+                    "omni_footprint_v3" if v3 else
                     "omni_footprint_v2" if env.get("walk_reward_v2") else "omni_footprint_v1")
             and env.get("adaptive_speed")
             and cfg.get("critic_memory_tag") == "true_step" and not env.get("toy_corridor")):
@@ -217,6 +221,13 @@ def check_smoke(task, out):
     if len(rows) != 2 or not checkpoint.is_file() or not checkpoint.stat().st_size:
         raise ValueError(f"Incomplete two-update smoke run in {out}")
     for i, row in enumerate(rows, 1):
+        if v7:
+            required = ("return_steps", "return_dirty_arrivals", "return_timeouts", "return_falls",
+                        "return_outside", "wheel_sweep_loss")
+            if (not all(0 <= row.get(k, -1) < math.inf for k in required)
+                    or not 0 <= row.get("wheel_sweep_brier", -1.) <= 1.
+                    or not 0 < row.get("wheel_sweep_queries", 0) < math.inf):
+                raise ValueError(f"Failed {task} wheel risk or reverse metrics at update {i} in {out}")
         if walk and cfg.get("cuda_budget_gib"):
             effective = row.get("effective_budget_mib", 0.)
             if not (0 < row.get("device_sample_max_mib", 0.) <= row.get("device_peak_estimate_mib", 0.)
@@ -263,7 +274,9 @@ def main():
                            help="allow testing drivers 580.65.06 through versions below 595.58.03")
     commands.add_parser("probe", help="execute Torch and Warp on one selected GPU")
     check = commands.add_parser("check-smoke", help="validate an isolated T1 smoke run")
-    check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2", "precision-walk-v3", "precision-walk-v4", "precision-walk-v5", "precision-walk-v6", "stairs-velocity", "toys-velocity"))
+    check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2",
+                                        "precision-walk-v3", "precision-walk-v4", "precision-walk-v5",
+                                        "precision-walk-v6", "precision-walk-v7", "stairs-velocity", "toys-velocity"))
     check.add_argument("out", type=Path)
     args = parser.parse_args()
     if args.command == "check-smoke":

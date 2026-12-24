@@ -16,9 +16,9 @@ W, H = 896, 672
 OFFSET = 52
 
 
-def frame_size(risk_panel):
-    """Preserve the full waypoint, scene, score and ToF panels for V6."""
-    return (1536 if risk_panel else 1280), 800
+def frame_size(risk_panel, track_panel=False):
+    """V7 adds a wheel corridor and moving grid column beside the risk maps."""
+    return (1920 if track_panel else 1536 if risk_panel else 1280), 800
 
 
 @lru_cache(maxsize=None)
@@ -38,6 +38,8 @@ def _palette():
 
 
 RGB = _palette()
+RISK_RGB = np.stack([np.interp(np.arange(101), [0, 50, 100], channel)
+                     for channel in ((31, 255, 252), (124, 204, 74), (164, 119, 72))], -1).astype(np.uint8)
 # Lift shadows in the third-person preview only. Depth uses the metric LUT above.
 SCENE_LUT = np.rint(255 * (np.arange(256) / 255.) ** .76).astype(np.uint8)
 
@@ -47,12 +49,13 @@ def _depth(image, z, at, size):
     image.paste(Image.fromarray(RGB[mm]).resize(size, Image.Resampling.NEAREST), at)
 
 
-def _markers(scene, base, target, heading):
+def _markers(scene, base, target, heading, tracks=None):
     """Append visual-only geoms after updating the scene, never the physics model."""
-    def connect(a, b, width=.012, arrow=False):
+    def connect(a, b, width=.012, arrow=False, color=None):
         kind = mj.mjtGeom.mjGEOM_ARROW if arrow else mj.mjtGeom.mjGEOM_CAPSULE
         geom = scene.geoms[scene.ngeom]
-        color = [1., .88, .2, 1.] if arrow else [.07, 1., .76, 1.]
+        if color is None:
+            color = [1., .88, .2, 1.] if arrow else [.07, 1., .76, 1.]
         mj.mjv_initGeom(geom, kind, np.zeros(3), np.zeros(3), np.eye(3).ravel(),
                         np.array(color, np.float32))
         mj.mjv_connector(geom, kind, width, np.array(a), np.array(b))
@@ -72,6 +75,20 @@ def _markers(scene, base, target, heading):
         a = base + delta * offset / distance
         b = base + delta * (offset + .055) / distance
         connect([*a, .084], [*b, .084], .006)
+    if tracks is not None:
+        yaw = tracks["query_base_yaw_rad"]
+        c, s = math.cos(yaw), math.sin(yaw)
+        basis = np.array([[c, s], [-s, c]])
+        origin = tracks["query_base_xy_m"]
+        corners = .06 * np.array([[1, 1], [1, -1], [-1, -1], [-1, 1], [1, 1]])
+        boxes = tracks["query_centres_xy_m"][:, None] + corners
+        for box in boxes @ basis + origin:
+            for a, b in zip(box, box[1:]):
+                connect([*a, .014], [*b, .014], .003, color=[.32, .79, 1., 1.])
+        for path in tracks["wheel_path_xy_m"] @ basis + origin:
+            for a, b in zip(path, path[1:]):
+                if np.linalg.norm(a-b) > 1.e-6:
+                    connect([*a, .025], [*b, .025], .005, color=[1., .72, .24, 1.])
 
 
 def _footholds(draw, scores):
@@ -126,8 +143,6 @@ def _risk_panel(draw, current, memory, contact):
     draw.rectangle((1419, 81, 1431, 93), outline=INK, width=2)
     text(1438, 87, "Center", 14, SUB)
     # Shared linear scale. A missing history entry is distinct from 0% risk.
-    colors = np.array([[31, 124, 164], [255, 204, 119], [252, 74, 72]])
-    lut = np.stack([np.interp(np.arange(101), [0, 50, 100], c) for c in colors.T], -1).astype(np.uint8)
     for start, title, data in ((105, "Current", current), (390, "FMN history", memory)):
         tiles = data[:, ::-1, ::-1, 0]
         known = (tiles >= 0.) & (tiles <= 1.)
@@ -141,11 +156,11 @@ def _risk_panel(draw, current, memory, contact):
             text(x+83, y-12, center, 14, INK, "rm")
             for row, col in np.ndindex(7, 7):
                 left, top = x + col*12, y + row*12
-                color = tuple(lut[round(100.*float(tiles[i, row, col]))]) if known[i, row, col] else unknown
+                color = tuple(RISK_RGB[round(100.*float(tiles[i, row, col]))]) if known[i, row, col] else unknown
                 draw.rectangle((left, top, left+10, top+10), fill=color)
             draw.rectangle((x+35, y+35, x+47, y+47), outline=INK, width=2)
     text(1297, 680, "0%", 14, SUB)
-    for i, color in enumerate(lut):
+    for i, color in enumerate(RISK_RGB):
         x = 1325 + i*3//2
         draw.rectangle((x, 676, x+1, 684), fill=tuple(color))
     text(1520, 680, "100%", 14, SUB, "rm")
@@ -162,6 +177,75 @@ def _risk_panel(draw, current, memory, contact):
         text(x, 754, leg, 14, SUB, "mm")
         value = f"{contact[i]:.1%}" if 0. <= contact[i] <= 1. else "--"
         text(x, 775, value, 13, INK, "mm")
+
+
+def _track_panel(draw, tracks, now):
+    """All plan views are in the held query frame, with +Y on the left."""
+    def text(x, y, label, size=14, color=INK, anchor="lm"):
+        draw.text((x, y), label, font=_font(size), fill=color, anchor=anchor)
+
+    draw.line((1536, 52, 1536, 796), fill="#284354")
+    text(1552, 26, "04   Motion preview   /   V7", 19, MINT)
+    text(1552, 62, "Dynamic grids", 16)
+    age_ms = (now - tracks["query_time_s"])*1000
+    text(1904, 62, f"Query age   {age_ms:.0f} ms", 14, SUB, "rm")
+    centres, paths = tracks["query_centres_xy_m"], tracks["wheel_path_xy_m"]
+    # Use a common metric scale, including during turns and high-speed commands.
+    extent = max(.34, float(np.abs(centres).max()) + .07, float(np.abs(paths).max()) + .01)
+    scale = 127 / extent
+
+    def point(xy):
+        return 1728 - float(xy[1])*scale, 223 - float(xy[0])*scale
+
+    draw.rounded_rectangle((1552, 83, 1904, 366), radius=8, fill="#102635")
+    draw.line((1565, 223, 1891, 223), fill="#284354")
+    draw.line((1728, 95, 1728, 353), fill="#284354")
+    draw.polygon([(1728, 211), (1720, 230), (1728, 227), (1736, 230)], fill=INK)
+    blue = "#52caff"
+    for i, centre in enumerate(centres):
+        x, y = point(centre)
+        r = .06*scale
+        draw.rectangle((x-r, y-r, x+r, y+r), outline=blue, width=2)
+        side = -1 if i % 2 == 0 else 1
+        text(x+side*(r+16), y, LEGS[i], 13, INK, "mm")
+    for path in paths:
+        points = [point(pos) for pos in path]
+        draw.line(points, fill=GOLD, width=3)
+        for i, (x, y) in enumerate(points):
+            r = 4 if i == 4 else 2
+            draw.ellipse((x-r, y-r, x+r, y+r), fill=GOLD if i else INK)
+    text(1554, 385, "12 cm grids", 14, blue)
+    text(1902, 385, "Wheel paths   0–200 ms", 14, GOLD, "rm")
+    text(1552, 420, "Wheel sweep risk   /   200 ms", 17, MINT)
+    text(1552, 445, "P(clearance < 1 cm) by final offset", 15)
+    text(1553, 474, "cm", 14, SUB)
+    for col, cm in enumerate(range(6, -7, -2)):
+        x = 1610 + col*45
+        text(x, 474, f"{cm:+d}" if cm else "0", 14, SUB, "mm")
+        for i, leg in enumerate(LEGS[2:]):
+            y = 505 + i*37
+            if col == 0:
+                text(1555, y, leg)
+            p = float(tracks["wheel_sweep_probability"][i, 6-col])
+            rgb = tuple(RISK_RGB[round(p*100)]) if 0. <= p <= 1. else "#384956"
+            draw.rectangle((x-21, y-16, x+21, y+16), fill=rgb, outline=INK if cm == 0 else None, width=2)
+            value = f"{p:.0%}" if 0. <= p <= 1. else "--"
+            text(x, y, value, 13, "#081824" if .17 <= p <= 1. else INK, "mm")
+    text(1552, 582, "Left (+Y)", 14, SUB)
+    text(1904, 582, "Right (−Y)", 14, SUB, "rm")
+    text(1552, 621, "ToF evidence", 16, MINT)
+    for x, title, color in ((1682, "Risk", "#ff7d51"), (1735, "Unknown", "#384956"), (1824, "Support", MINT)):
+        draw.rectangle((x, 617, x+8, 625), fill=color, outline=SUB if color == "#384956" else None)
+        text(x+13, 621, title, 13)
+    for i, leg in enumerate(LEGS[2:]):
+        y = 645 + i*59
+        text(1555, y+23, leg)
+        for col, tick in np.ndindex(7, 5):
+            score = tracks["wheel_track_scores"][i, 6-col, tick]
+            color = MINT if score > 0. else "#ff7d51" if score < 0. else "#384956"
+            x, top = 1589 + col*45, y + tick*10
+            draw.rectangle((x, top, x+42, top+7), fill=color)
+    text(1552, 775, "Top to bottom   0, 50, 100, 150, 200 ms", 14, SUB)
 
 
 class Canvas:
@@ -184,7 +268,8 @@ class Canvas:
         self.renderer.close()
 
     def draw(self, env, args, trial, goal, heading, cmd, raw, policy, now, stamp, source, fresh, frozen,
-             uwb_fix=None, relief=None, returning=None, footholds=None, risk=None, risk_memory=None, contact=None):
+             uwb_fix=None, relief=None, returning=None, footholds=None, risk=None, risk_memory=None, contact=None,
+             tracks=None):
         base = env.data.qpos[:2]
         error = np.linalg.norm(goal - base)
         self.camera.azimuth = math.degrees(heading) + 55
@@ -200,8 +285,8 @@ class Canvas:
             geom = scene.geoms[i]
             if geom.objid in self.colors:
                 geom.rgba[:3] = self.colors[geom.objid]
-        _markers(scene, base, goal, heading)
-        image = Image.new("RGB", frame_size(risk is not None), "#0c1c2a")
+        _markers(scene, base, goal, heading, tracks)
+        image = Image.new("RGB", frame_size(risk is not None, tracks is not None), "#0c1c2a")
         image.paste(Image.fromarray(SCENE_LUT[self.renderer.render()]), (self.scene_x, OFFSET))
         draw = ImageDraw.Draw(image)
 
@@ -256,6 +341,8 @@ class Canvas:
             _footholds(draw, footholds)
         if risk is not None:
             _risk_panel(draw, risk, risk_memory, contact)
+        if tracks is not None:
+            _track_panel(draw, tracks, now)
         text(20, 747, f"WAYPOINT    {error:.2f} m    /    {math.degrees(bearing):+.1f} deg", MINT, 19)
         text(421, 747, f"Goal radius {RADIUS:.2f} m", SUB)
         text(643, 747, "Arrow = goal yaw", GOLD)

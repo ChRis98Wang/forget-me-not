@@ -65,6 +65,8 @@ def parser(server):
                    help="V4 rewards and curriculum with explicit ToF foothold scores in FMN memory")
     p.add_argument("--precision-walk-v6", dest="collision_probability", action="store_true",
                    help="V5 memory with candidate collision probabilities. Start from scratch or resume V6")
+    p.add_argument("--precision-walk-v7", dest="dynamic_footholds", action="store_true",
+                   help="V7 dynamic landing grids, rear-wheel path risk and progressive reverse goals")
     p.add_argument("--fmn-toys", action="store_true",
                    help="Toy waypoint training with a single FMN actor, supervised readout and independent memory critic")
     p.add_argument("--toy-corridor", action=argparse.BooleanOptionalAction, default=None,
@@ -156,19 +158,29 @@ def configure(args, ckpt, server):
     foothold_source = training.get("foothold_memory", False)
     old_walk = args.precision_walk or args.precision_walk_v2 or args.precision_walk_v3 or args.spatial_toys
     collision_source = training.get("collision_probability", False)
-    if args.collision_probability and (old_walk or args.foothold_memory):
+    dynamic_source = training.get("dynamic_footholds", False)
+    requested_risk = args.dynamic_footholds or args.collision_probability
+    if requested_risk and (old_walk or args.foothold_memory
+                           or (args.dynamic_footholds and args.collision_probability)):
         raise ValueError("Choose a single precision walk version")
-    if args.init_from and (args.collision_probability or collision_source):
-        raise ValueError("V6 does not use --init-from. Use --fresh in an empty directory or resume V6")
+    if args.init_from and (requested_risk or collision_source):
+        raise ValueError("V6 and V7 do not use --init-from. Use --fresh or resume the same version")
+    if (ckpt.get("env", {}).get("walk_reward_v7", False) != dynamic_source
+            or (dynamic_source and not collision_source)):
+        raise ValueError("Invalid V7 checkpoint. Expected matching dynamic footholds, risk and reward")
     if collision_source:
         from .collision_risk import COLLISION_METADATA
         if not foothold_source or any(training.get(k) != v for k, v in COLLISION_METADATA.items()):
-            raise ValueError("Invalid V6 checkpoint. Expected foothold memory and matching collision thresholds")
+            version = "V7" if dynamic_source else "V6"
+            raise ValueError(f"Invalid {version} checkpoint. Expected foothold memory and matching collision thresholds")
     if args.resume:
-        if ((args.collision_probability and not collision_source)
+        if ((requested_risk and (not collision_source or args.dynamic_footholds != dynamic_source))
                 or (collision_source and (old_walk or args.foothold_memory))):
-            raise ValueError("Cannot change the V6 collision head on resume. Use --fresh in an empty directory")
+            raise ValueError("Cannot switch V6 or V7 risk models on resume. Use --fresh in an empty directory")
+        args.dynamic_footholds = dynamic_source
         args.collision_probability = collision_source
+    else:
+        args.collision_probability = requested_risk
     if args.collision_probability:
         args.foothold_memory = True
     if args.foothold_memory and old_walk:
@@ -185,7 +197,7 @@ def configure(args, ckpt, server):
         raise ValueError("Use --precision-walk-v5 to transfer a foothold memory checkpoint")
     if args.foothold_memory:
         if ckpt.get("deployment"):
-            version = "V6" if args.collision_probability else "V5"
+            version = "V7" if args.dynamic_footholds else "V6" if args.collision_probability else "V5"
             raise ValueError(f"{version} needs a training checkpoint with the critic and decoders")
         args.spatial_toys = True
     if args.spatial_toys and (args.precision_walk_v3 or args.precision_walk_v2):
@@ -218,14 +230,16 @@ def configure(args, ckpt, server):
             raise ValueError("Use --init-from in a new directory to switch to precision walk")
         args.precision_walk = saved_walk
     if args.precision_walk:
-        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE, V3_OBJECTIVE, V4_OBJECTIVE
+        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE, V3_OBJECTIVE, V4_OBJECTIVE, V7_OBJECTIVE
         if args.resume:
             objective = ckpt["training"].get("toy_objective")
-            if objective not in (LEGACY_OBJECTIVE, OBJECTIVE, V3_OBJECTIVE, V4_OBJECTIVE):
+            if (objective == V7_OBJECTIVE) != args.dynamic_footholds:
+                raise ValueError("Invalid V7 checkpoint. The training objective must match the dynamic grids")
+            if objective not in (LEGACY_OBJECTIVE, OBJECTIVE, V3_OBJECTIVE, V4_OBJECTIVE, V7_OBJECTIVE):
                 raise ValueError("Unknown precision walk objective. Use --init-from in a new directory")
             v2 = objective == OBJECTIVE
-            v3 = objective in (V3_OBJECTIVE, V4_OBJECTIVE)
-            if ((objective == V4_OBJECTIVE) != args.spatial_toys or
+            v3 = objective in (V3_OBJECTIVE, V4_OBJECTIVE, V7_OBJECTIVE)
+            if ((objective in (V4_OBJECTIVE, V7_OBJECTIVE)) != args.spatial_toys or
                     ckpt.get("env", {}).get("walk_reward_v4", False) != args.spatial_toys or
                     args.precision_walk_v3 and not v3 or v3 and args.walk_reward_v2 is not None or
                     ckpt.get("env", {}).get("walk_reward_v3", False) != v3 or
@@ -409,7 +423,7 @@ def configure(args, ckpt, server):
     if args.cuda_budget_gib is None:
         args.cuda_budget_gib = stored.get("cuda_budget_gib", 20. if new_lab_fmn else 0.) if cuda else 0.
     if args.precision_walk_v3 and cuda and not 1. < args.cuda_budget_gib <= 20.:
-        raise ValueError("Precision walk V3/V4/V5/V6 requires 1 < --cuda-budget-gib <= 20")
+        raise ValueError("Precision walk V3/V4/V5/V6/V7 requires 1 < --cuda-budget-gib <= 20")
     if args.cuda_budget_gib and (not args.device.startswith("cuda") or not 1. < args.cuda_budget_gib < float("inf")):
         raise ValueError("--cuda-budget-gib requires CUDA and a finite budget above 1 GiB")
     if args.rollout_kv is None:
@@ -461,7 +475,7 @@ def configure(args, ckpt, server):
         from .collision_risk import COLLISION_METADATA
         horizon = COLLISION_METADATA["contact_horizon_ticks"]
         if args.steps < horizon:
-            raise ValueError(f"V6 needs --steps >= {horizon} for a complete contact forecast window")
+            raise ValueError(f"Collision prediction needs --steps >= {horizon} for a complete contact forecast window")
     if args.iterations is not None and args.iterations < 1:
         raise ValueError("--iterations must be positive")
     if min(args.seed, args.workers, args.archive_every) < 0 or not 0 < args.lr < 1:
@@ -595,6 +609,7 @@ def configure(args, ckpt, server):
     env.pop("walk_reward_v2", None)
     env.pop("walk_reward_v3", None)
     env.pop("walk_reward_v4", None)
+    env.pop("walk_reward_v7", None)
     if args.precision_walk:
         if (not course or not course.precision_walk or not args.adaptive_speed
                 or course.walk_reward_v3 != args.precision_walk_v3):
@@ -614,6 +629,8 @@ def configure(args, ckpt, server):
             env["walk_reward_v3"] = True
         if args.spatial_toys:
             env["walk_reward_v4"] = True
+        if args.dynamic_footholds:
+            env["walk_reward_v7"] = True
     return start, end, env, course
 
 
@@ -706,9 +723,9 @@ class _BatchTuner:
 
 def run(args, server=False):
     # Reject transfers before opening any source. configure() also guards
-    # against loading a V6 source through a different task's transfer flag.
-    if args.collision_probability and args.init_from:
-        raise ValueError("V6 does not use --init-from. Use --fresh in an empty directory or resume V6")
+    # against loading V6 or V7 through a different task's transfer flag.
+    if (args.dynamic_footholds or args.collision_probability) and args.init_from:
+        raise ValueError("V6 and V7 do not use --init-from. Use --fresh or resume the same version")
     if (args.stair_velocity or args.fmn_toys) and args.fresh and args.init_from is not None:
         raise ValueError("Use --fresh for a random start or --init-from for weight transfer")
     if args.fresh or args.init_from is not None:
@@ -719,6 +736,8 @@ def run(args, server=False):
     latest = args.out / "latest.pt"
     if server and args.resume is None and latest.exists():
         args.resume = latest
+    if args.dynamic_footholds and not args.resume and not args.fresh:
+        raise ValueError("Start V7 with --fresh in an empty directory or resume a V7 checkpoint")
     if latest.exists() and (not args.resume or args.resume.resolve() != latest.resolve()):
         raise ValueError(f"Use --resume {latest} or a new output directory")
     source = args.init_from or args.resume
@@ -728,8 +747,10 @@ def run(args, server=False):
     start, end, env, course = configure(args, ckpt, server)
     toy_objective = TOY_CORRIDOR_OBJECTIVE if args.toy_corridor else TOY_OBJECTIVE
     if args.precision_walk:
-        from .precision_terrain import LEGACY_OBJECTIVE, OBJECTIVE, PERIOD, LEVELS, V3_LEVELS, V3_OBJECTIVE, V4_OBJECTIVE
-        toy_objective = (V4_OBJECTIVE if args.spatial_toys else V3_OBJECTIVE if args.precision_walk_v3
+        from .precision_terrain import (LEGACY_OBJECTIVE, OBJECTIVE, PERIOD, LEVELS, V3_LEVELS,
+                                        V3_OBJECTIVE, V4_OBJECTIVE, V7_OBJECTIVE)
+        toy_objective = (V7_OBJECTIVE if args.dynamic_footholds else V4_OBJECTIVE if args.spatial_toys
+                         else V3_OBJECTIVE if args.precision_walk_v3
                          else OBJECTIVE if args.walk_reward_v2 else LEGACY_OBJECTIVE)
     if (args.resume and env["terrain"] == "toys"
             and ckpt.get("training", {}).get("toy_objective") != toy_objective):
@@ -779,7 +800,7 @@ def run(args, server=False):
         # decoders. Widen only the actor inputs before creating the optimizer.
         model.enable_foothold_memory(preserve=bool(args.init_from))
     if args.collision_probability:
-        model.enable_collision_probability()
+        model.enable_collision_probability(dynamic_footholds=args.dynamic_footholds)
     model = model.to(args.device)
     # Use CUDA fused Adam on new budgeted runs. Loading a checkpoint restores
     # its optimizer and its step-tensor placement, including on legacy resumes.
@@ -833,6 +854,10 @@ def run(args, server=False):
                 if args.collision_probability:
                     from .collision_risk import COLLISION_METADATA
                     training.update(COLLISION_METADATA)
+                if args.dynamic_footholds:
+                    from .precision_memory_legs import V7_RETURN_PROBABILITY, V7_RETURN_SPACING_M
+                    training.update(dynamic_footholds=True, return_probability=V7_RETURN_PROBABILITY,
+                                    return_spacing_m=V7_RETURN_SPACING_M)
             waypoint_dr = uwb.profile()
         else:
             waypoint_dr = dict(xy_bias_m=.015, yaw_bias_rad=.015, pose_delay_ms=[0, 20, 40])
@@ -852,13 +877,16 @@ def run(args, server=False):
         cfg.pop("foothold_memory")
     if not args.collision_probability:
         cfg.pop("collision_probability")
+    if not args.dynamic_footholds:
+        cfg.pop("dynamic_footholds")
     if env["terrain"] == "toys":
         cfg["toy_objective"] = training["toy_objective"] = toy_objective
     if args.precision_walk:
         mode = f"resume={args.resume}" if args.resume else (
             f"init={args.init_from}" if args.init_from else "fresh")
         limit = f"{budget.effective_bytes / 2**30:.2f} GiB" if budget is not None else "off"
-        features = ("V6 ToF foothold collision probability | " if args.collision_probability
+        features = ("V7 dynamic footholds and wheel path risk | " if args.dynamic_footholds
+                    else "V6 ToF foothold collision probability | " if args.collision_probability
                     else "V5 ToF foothold memory | " if args.foothold_memory
                     else "V4 ToF 3x9 | " if args.spatial_toys else "")
         print(f"T1 precision-walk | {features}{toy_objective} | {mode} | out={args.out} | "
@@ -1025,10 +1053,11 @@ def main(argv=None):
                          "deploy and V25, 50000 updates.")
     args = p.parse_args(argv)
     if (args.precision_walk or args.precision_walk_v2 or args.precision_walk_v3
-            or args.spatial_toys or args.foothold_memory or args.collision_probability):
+            or args.spatial_toys or args.foothold_memory or args.collision_probability or args.dynamic_footholds):
         args.fmn_toys = True
         if args.out == p.get_default("out"):
-            suffix = ("-v6" if args.collision_probability else "-v5" if args.foothold_memory
+            suffix = ("-v7" if args.dynamic_footholds else "-v6" if args.collision_probability
+                      else "-v5" if args.foothold_memory
                       else "-v4" if args.spatial_toys
                       else "-v3" if args.precision_walk_v3
                       else "-v2" if args.precision_walk_v2 else "")

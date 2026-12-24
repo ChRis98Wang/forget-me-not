@@ -2,6 +2,8 @@
 
 ## 全向精准落足 · 本地 4090
 
+V7 独立入口 `precision-walk-v7`。按[动态落足和倒走课程](PRECISION_WALK.md)先做 `lab smoke precision-walk-v7`，再从空目录用 `--fresh`、L0、256 × 64、20 GiB 软预算验证实际规模，续训只用同版存档。V5、V6 原样保留。用 `eval-precision --audit-footholds` 在同一轨迹比较固定与动态覆盖，分开报告覆盖率、首碰前预警与双程无碰通过率。后轮轴保持被动阻尼。
+
 V6 用 `precision-walk-v6` 从零训练。独立空目录，首次 `--fresh`，L0、256 × 64、20 GiB 软预算。只续训本次 V6 存档。按[精准落足说明](PRECISION_WALK.md)核对几何概率、历史回查、200 ms 物理接触预测与真实无碰成功率，分开报告。保留已有 V3–V5。
 
 V5 显式落足记忆独立使用 `precision-walk-v5`，沿用 V4 奖励。迁移、预检和同权重对照见[精准落足说明](PRECISION_WALK.md)。V4 到 V5 用新目录和 `--init-from`。核对 `foothold_memory`、候选覆盖、风险召回、净空和双程无碰。确认满库后的有效帧数再比较长期筛选。

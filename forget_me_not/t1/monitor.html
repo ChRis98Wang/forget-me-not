@@ -528,8 +528,9 @@ function gpu(r){
  return label.length>20?label.slice(0,10)+'…'+label.slice(-4):label;
 }
 const precision=r=>r.setup?.precision_walk===true;
-const spatialWalk=s=>s.spatial_toys===true||s.toy_objective==='omni_footprint_v4';
-const walkVersion=s=>s.collision_probability?' v6 · 落足风险记忆':s.foothold_memory?' v5 · 落足记忆':spatialWalk(s)?' v4 · ToF 3×9':/^omni_footprint_v[123]$/.test(s.toy_objective)?' '+s.toy_objective.slice(-2):'';
+const dynamicWalk=s=>s.dynamic_footholds===true||s.toy_objective==='omni_footprint_v7';
+const spatialWalk=s=>dynamicWalk(s)||s.spatial_toys===true||s.toy_objective==='omni_footprint_v4';
+const walkVersion=s=>dynamicWalk(s)?' v7 · 动态落足与后轮轨迹风险':s.collision_probability?' v6 · 落足风险记忆':s.foothold_memory?' v5 · 落足记忆':spatialWalk(s)?' v4 · ToF 3×9':/^omni_footprint_v[123]$/.test(s.toy_objective)?' '+s.toy_objective.slice(-2):'';
 const legNote='全向航点逐段结算。前足避障练习段和保持朝向倒走的记忆段分别统计无碰通过率。';
 const resultUnit=r=>precision(r)?'路段':'回合';
 const successTitle=r=>precision(r)?'无碰撞段通过率':r.terrain==='toys'?'零碰撞成功率':'成功率';
@@ -871,6 +872,12 @@ function replayMetrics(a){
 }
 function precisionGroups(a){
  const fraction=(wins,n)=>ok(wins)&&ok(n)?fmt(wins)+' / '+fmt(n):'—';
+ const signedSpeed=v=>(ok(v)&&v>0?'+':'')+unit(v,' m/s',3);
+ const coverage=(name,prefix)=>[
+  [name+'动态网格覆盖率',pct(a[prefix+'_coverage'])],
+  [name+'固定网格覆盖率',pct(a[prefix+'_fixed_coverage'])],
+  [name+'样本数',fmt(a[prefix+'_samples'])]
+ ];
  return [
  ['精准落足',[
   ['前足不安全落地 / 百次',fmt(a.front_unsafe_per_100,2)],['后轮碰撞 / 10 m',fmt(a.rear_hits_per_10m,2)],
@@ -881,6 +888,16 @@ function precisionGroups(a){
  ['专项路段',[
   ['前足练习段无碰通过率',pct(a.practice_rate)],['练习段成功 / 结算',fraction(a.practice_wins,a.practice_segments)],
   ['记忆倒走段无碰通过率',pct(a.return_segment_rate)],['倒走段成功 / 结算',fraction(a.return_wins,a.return_segments)]
+ ]],
+ ['记忆倒走（机身前向为正）',[
+  ['倒走目标均速 vx',signedSpeed(a.return_target_vx)],['倒走实测均速 vx',signedSpeed(a.return_vx)],
+  ['倒走控制步数',fmt(a.return_steps)],['倒走碰撞到达',fmt(a.return_dirty_arrivals)],
+  ['倒走超时',fmt(a.return_timeouts)],['倒走摔倒',fmt(a.return_falls)],['倒走出界',fmt(a.return_outside)]
+ ]],
+ ['实际落点与支撑位置（观测后 100–180 ms，两轴各 ±6 cm）',[
+  ...coverage('非倒走段前足落地','grid_out_front'),...coverage('非倒走段后轮支撑','grid_out_rear'),
+  ...coverage('倒走段前足落地','grid_back_front'),...coverage('倒走段后轮支撑','grid_back_rear'),
+  ['两类路段后轮轨迹覆盖率',pct(a.grid_wheel_path_coverage)],['轨迹支撑样本数',fmt(a.grid_wheel_path_samples)]
  ]],
  ['首碰（含未结算段，部位可重叠）',[
   ['首碰总次数',fmt(a.toy_first_hits)],['前足首碰',fmt(a.first_front)],
@@ -907,6 +924,16 @@ function precisionGroups(a){
   ['200 ms 接触概率均值',pct(a.contact200_mean_prob)],['200 ms 实测接触占比',pct(a.contact200_prevalence)],
   ['200 ms 接触 Brier 分数',fmt(a.contact200_brier,6)],['接触 Brier 相对恒定占比改善',pct(a.contact200_brier_skill)],
   ['200 ms 接触查准率（阈值 0.5）',pct(a.contact200_precision)],['200 ms 接触召回率（阈值 0.5）',pct(a.contact200_recall)]
+ ]],
+ ['首碰前 100–200 ms 预警（按足轮，阈值 0.5）',[
+  ['首碰前预警召回率',pct(a.first_warning_recall)],['提前预警 / 可评估首碰',fraction(a.first_warning_hits,a.first_warning_events)]
+ ]],
+ ['14 条候选后轮轨迹的净空不足风险（小于 1 cm）',[
+  ['有效轮迹数',fmt(a.wheel_sweep_candidates)],['无效轮迹数',fmt(a.wheel_sweep_invalid)],
+  ['轮迹预测风险均值',pct(a.wheel_sweep_mean_prob)],['轮迹净空不足占比',pct(a.wheel_sweep_prevalence)],
+  ['轮迹风险 Brier 分数',fmt(a.wheel_sweep_brier,6)],['轮迹 Brier 相对恒定占比改善',pct(a.wheel_sweep_brier_skill)],
+  ['轮迹风险查准率（阈值 0.5）',pct(a.wheel_sweep_precision)],['轮迹风险召回率（阈值 0.5）',pct(a.wheel_sweep_recall)],
+  ['轮迹风险辅助损失',fmt(a.wheel_sweep_loss,6)]
  ]],
  ['候选足轮与玩具的平面重叠（新帧）',[
   ['有效候选点数',fmt(a.collision_candidates)],['无效候选点数',fmt(a.collision_invalid)],
@@ -942,6 +969,7 @@ function precisionGroups(a){
 function toyRewards(s,t){
  return [['近距离扣分',fmt(t.toy_near_cost,5)],['预判扣分',fmt(t.toy_lookahead_cost,5)],
   ['接触扣分',fmt(t.toy_contact_cost,5)],['无碰推进加分',fmt(t.toy_clean_progress,5)],
+  ['后轮轨迹净空改善加分',fmt(t.toy_wheel_sweep_bonus,5)],
   ['足轮净空改善加分',fmt(t.toy_adjustment,5)],['近障超速扣分',fmt(t.toy_rush_cost,5)],['碎步扣分',fmt(t.toy_shuffle_cost,5)],
   [s.toy_objective==='footprint_v3'?'本段无碰航点加分':'无碰撞航点加分',fmt(t.toy_clean_gate,5)]];
 }

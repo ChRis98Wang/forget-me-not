@@ -73,7 +73,7 @@ def read_words(bank, rows, indices):
     return ((byte ^ 128) - 128).float() / 127.
 
 
-def read(bank, rows, poses, reliability, geometry):
+def read(bank, rows, poses, reliability, geometry, *, tracks=None):
     """Inverse-transform the four 7x7 candidate sets into up to eight views each.
 
     Positive and negative observations remain separate until reduction.
@@ -82,14 +82,22 @@ def read(bank, rows, poses, reliability, geometry):
     anchor, offsets, channel = geometry
     x, y, yaw = poses.unbind(1)
     c, s = yaw.cos()[:, None], yaw.sin()[:, None]
-    dx = anchor[None, :, 0:1] - x[:, None]
-    dy = anchor[None, :, 1:2] - y[:, None]
+    if tracks is not None:
+        anchor = anchor[:, 2:]
+        offsets = (tracks.flatten(2, 3) - anchor[:, :, None])[:, :, None]
+        channel = channel[2:]
+    dx = anchor[..., 0:1] - x[:, None]
+    dy = anchor[..., 1:2] - y[:, None]
     ax, ay = dx*c + dy*s, -dx*s + dy*c
     # Include views that see only the edge of a rotated candidate set.
     possible = (ax > .47) & (ax < 1.13) & (ay.abs() < .57)
     # A passive wheel is elongated along X. Reuse its footprint only near
     # the recorded orientation (including reversing with the same axis).
-    possible[:, 2:] &= s.abs() < .259
+    if tracks is None:
+        possible[:, 2:] &= s.abs() < .259
+    else:
+        # The start of a turning or reversing track can be far from its centre.
+        possible = (ax > .16) & (ax < 1.44) & (ay.abs() < .88) & (s.abs() < .259)
     priority = reliability[:, None] * possible * (1. - (ax-.76).abs()).clamp_min(0.)
     selected, slot = priority.topk(VIEWS, dim=-1)
 
@@ -123,7 +131,7 @@ def retention(quality, poses, valid, age, long):
 
 
 @torch.no_grad()
-def lookup(actor, memory, bank, step, rows, geometry, *, risk=False):
+def lookup(actor, memory, bank, step, rows, geometry, *, risk=False, tracks=None):
     """Read prior slots only, advancing their pose exactly once for this query."""
     flags = memory[:, actor.cache_state_dim-actor.memory_length:actor.cache_state_dim]
     _, n, tau, _ = actor._split_selection(memory)
@@ -139,7 +147,10 @@ def lookup(actor, memory, bank, step, rows, geometry, *, risk=False):
               retention(quality, poses, valid, age, actor.long_term_length))
     if risk:
         from .collision_risk import recall
-        return (*result, recall(bank, rows, poses, valid, age, geometry))
+        prior = recall(bank, rows, poses, valid, age, geometry)
+        if tracks is not None:
+            return (*result, prior, read(bank, rows, poses, reliability, geometry, tracks=tracks))
+        return (*result, prior)
     return result
 
 

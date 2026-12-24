@@ -128,6 +128,7 @@ class Task:
         self.walk_reward_v2 = cfg.pop("walk_reward_v2", True)
         self.walk_reward_v3 = cfg.pop("walk_reward_v3", False)
         self.walk_reward_v4 = cfg.pop("walk_reward_v4", False)
+        self.walk_reward_v7 = cfg.pop("walk_reward_v7", False)
         spec = T1Env(**cfg)
         self.xp = _TorchOps(device)
         self.frequency, self.duty, self.speed = spec.frequency, spec.duty, spec.speed

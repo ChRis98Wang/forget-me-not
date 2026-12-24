@@ -15,18 +15,21 @@ if [[ "$command" == lab ]]; then
         task=toys-velocity  # Preserve the original no-argument probe.
         if [[ $# -gt 0 && "$1" != -* ]]; then
             case "$1" in
-                bridge|toys|toys-fmn|precision-walk|precision-walk-v2|precision-walk-v3|precision-walk-v4|precision-walk-v5|precision-walk-v6|toys-velocity|stairs-velocity) task="$1"; shift ;;
-                *) echo "Expected smoke bridge, toys, toys-fmn, precision-walk, precision-walk-v2, precision-walk-v3, precision-walk-v4, precision-walk-v5, precision-walk-v6, stairs-velocity or toys-velocity" >&2; exit 2 ;;
+                bridge|toys|toys-fmn|precision-walk|precision-walk-v2|precision-walk-v3|precision-walk-v4|precision-walk-v5|precision-walk-v6|precision-walk-v7|toys-velocity|stairs-velocity) task="$1"; shift ;;
+                *) echo "Expected smoke bridge, toys, toys-fmn, precision-walk, precision-walk-v2, precision-walk-v3, precision-walk-v4, precision-walk-v5, precision-walk-v6, precision-walk-v7, stairs-velocity or toys-velocity" >&2; exit 2 ;;
             esac
         fi
     fi
     case "$task" in
         doctor|install|probe) exec python3 -I "$root/tools/t1_lab31.py" "$task" "$@" ;;
-        eval-precision|preview-precision|play-precision|export-precision|probe-precision|probe-risk|audit-precision)
+        eval-precision|preview-precision|play-precision|export-precision|probe-precision|probe-risk|probe-footholds|audit-precision)
             # CPU-only analysis. No GPU probe, allocation or robot connection.
             python="${T1_LAB31_VENV:-$root/.venv-t1-lab31}/bin/python"
             if [[ ! -x "$python" ]]; then echo "Run ./t1.sh lab install first" >&2; exit 2; fi
             export CUDA_VISIBLE_DEVICES="" PYTHONPATH="$root"
+            if [[ "$task" == probe-footholds ]]; then
+                exec "$python" -m forget_me_not.t1.foothold_probe_v7 "$@"
+            fi
             if [[ "$task" == probe-risk ]]; then
                 exec "$python" -m forget_me_not.t1.probe_collision "$@"
             fi
@@ -53,7 +56,7 @@ if [[ "$command" == lab ]]; then
             python="${T1_LAB31_VENV:-$root/.venv-t1-lab31}/bin/python"
             if [[ ! -x "$python" ]]; then echo "Run ./t1.sh lab install first" >&2; exit 2; fi
             exec "$python" -I "$root/tools/t1_tof_bench.py" "$@" ;;
-        precision-walk|precision-walk-v2|precision-walk-v3|precision-walk-v4|precision-walk-v5|precision-walk-v6)
+        precision-walk|precision-walk-v2|precision-walk-v3|precision-walk-v4|precision-walk-v5|precision-walk-v6|precision-walk-v7)
             course=(--fmn-toys "--$task") ;;
         toys-fmn) course=(--fmn-toys) ;;
         toys-velocity) course=(--challenge toys --direct-velocity) ;;
@@ -61,7 +64,7 @@ if [[ "$command" == lab ]]; then
         toys|bridge) course=(--challenge "$task" --waypoint) ;;
         stones) course=() ;;
         *)
-            echo "Usage: $0 lab {doctor|install [--experimental-580]|probe|bench|preview-precision|eval-precision|play-precision|export-precision|probe-precision|probe-risk|audit-precision|smoke [bridge|toys|toys-fmn|precision-walk|precision-walk-v2|precision-walk-v3|precision-walk-v4|precision-walk-v5|precision-walk-v6]|toys-fmn|precision-walk|precision-walk-v2|precision-walk-v3|precision-walk-v4|precision-walk-v5|precision-walk-v6|stairs-velocity|toys-velocity|bridge|toys|stones} [options]"
+            echo "Usage: $0 lab {doctor|install [--experimental-580]|probe|bench|preview-precision|eval-precision|play-precision|export-precision|probe-precision|probe-risk|probe-footholds|audit-precision|smoke [bridge|toys|toys-fmn|precision-walk|precision-walk-v2|precision-walk-v3|precision-walk-v4|precision-walk-v5|precision-walk-v6|precision-walk-v7]|toys-fmn|precision-walk|precision-walk-v2|precision-walk-v3|precision-walk-v4|precision-walk-v5|precision-walk-v6|precision-walk-v7|stairs-velocity|toys-velocity|bridge|toys|stones} [options]"
             case "$task" in help|-h|--help) exit 0 ;; *) exit 2 ;; esac ;;
     esac
     export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"

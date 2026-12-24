@@ -204,7 +204,11 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, schedule=Non
         if prior is None:
             raise ValueError("V6 replay requires recorded risk memory")
         local = torch.cat((p, encoded_command), -1)[schedule.frame_t, schedule.rows]
-        latent, risk_logits, motion_logits = model.risk_features(latent, feet, prior[:frames].transpose(0, 1), local)
+        tracks = batch.get("track_frames")
+        if tracks is not None:
+            tracks = tracks[:frames].transpose(0, 1)
+        latent, risk_logits, motion_logits = model.risk_features(
+            latent, feet, prior[:frames].transpose(0, 1), local, tracks)
     held_features = schedule.hold(model.policy_vision(vision), model.policy_vision(latent))
     features = torch.cat((p, encoded_command, held_features), -1)
     readout = _memory_readout(a, memory, features, schedule, batch["choice"], motion)

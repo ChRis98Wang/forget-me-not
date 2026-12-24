@@ -71,3 +71,67 @@ def contact_diagnostics(prob, valid, target):
     result = dict(contact200_candidates=total, contact200_invalid=valid.sum()*4-total)
     result.update(_channel("contact200", p, live, target, total))
     return result
+
+
+@torch.no_grad()
+def dynamic_diagnostics(batch, schedule, fixed):
+    """Compare V7 and fixed query coverage on the same actual contacts.
+
+    Query before action t, score the post-action sites at t+4..t+8
+    (100..180 ms). Exclude goal switches, faults and reset boundaries.
+    """
+    idx = schedule.frame_t, schedule.rows
+    gaps = batch["sweep_clearance"][idx]
+    target = gaps < .01
+    p = batch["sweep_frames"].transpose(0, 1)
+    live = schedule.valid[..., None] & (p >= 0.) & (p <= 1.) & gaps.isfinite()
+    total = live.sum()
+    out = _channel("wheel_sweep", p, live, target, total)
+    out.update(wheel_sweep_queries=total, wheel_sweep_candidates=total,
+               wheel_sweep_invalid=schedule.valid.sum()*14-total)
+    tracks = batch["track_frames"].transpose(0, 1)
+    centres = tracks[..., :8].unflatten(-1, (4, 2))
+    path = tracks[..., 8:28].unflatten(-1, (2, 5, 2))
+    t = schedule.frame_t
+    n = len(batch["done"])
+    end = t[..., None] + torch.arange(4, 9, device=t.device)
+    rows = schedule.rows[..., None]
+    sample = end.clamp_max(n-1)
+    boundary = batch["segment_done"] | batch["done"] | batch["numeric_reset"]
+    before = boundary.long().cumsum(0) - boundary.long()
+    # Forecast before action t, first contact during actions t+5..t+9.
+    # Attribute the warning to the same limb and segment only. A sustained
+    # touch cannot add any further positives within this leg.
+    when = (end + 1).clamp_max(n-1)
+    eligible = (schedule.valid[..., None] & (end+1 < n)
+                & (before[when, rows] == before[idx][..., None]) & ~batch["numeric_reset"][when, rows])
+    first = (batch["first_limb_touch"][when, rows] & eligible[..., None]).any(-2)
+    warned = batch["contact_frames"].transpose(0, 1) >= .5
+    out.update(first_warning_events=first.sum(), first_warning_hits=(warned & first).sum())
+    valid = (schedule.valid[..., None] & (end < n)
+             & (before[sample, rows] == before[idx][..., None]) & ~batch["numeric_reset"][sample, rows])
+    support = batch["query_support"][sample, rows] & valid[..., None]
+    pose = batch["pose"][idx]
+    xy = batch["query_actual_xy"][sample, rows] - pose[..., None, None, :2]
+    angle = pose[..., 3, None, None]
+    c, s = angle.cos(), angle.sin()
+    x, y = xy.unbind(-1)
+    local = torch.stack((c*x+s*y, -s*x+c*y), -1)
+    inside = (local - centres[..., None, :, :]).abs().amax(-1) <= .06
+    baseline = (local - fixed).abs().amax(-1) <= .06
+    returning = batch["query_return"][idx][..., None, None]
+    for direction, mask in (("out", ~returning), ("back", returning)):
+        for part, limbs in (("front", slice(0, 2)), ("rear", slice(2, 4))):
+            prefix = "grid_" + direction + "_" + part
+            cohort = support[..., limbs] & mask
+            out[prefix+"_samples"] = cohort.sum()
+            out[prefix+"_hits"] = (inside[..., limbs] & cohort).sum()
+            out[prefix+"_fixed"] = (baseline[..., limbs] & cohort).sum()
+    # Linear interpolation at 100,120,140,160,180 ms between forecast knots.
+    time = torch.arange(5, device=t.device)*.4 + 2.
+    knots = time.long()
+    path = path.transpose(-3, -2)
+    estimate = torch.lerp(path[..., knots, :, :], path[..., knots+1, :, :], (time-knots)[:, None, None])
+    within = (local[..., 2:, :] - estimate).abs().amax(-1) <= .06
+    out["grid_wheel_path_hits"] = (within & support[..., 2:]).sum()
+    return out

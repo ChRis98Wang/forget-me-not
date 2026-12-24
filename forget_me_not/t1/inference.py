@@ -209,8 +209,14 @@ class T1Controller:
         timing = {}
         if fresh and getattr(self.policy, "foothold_memory", False):
             timing["depth_age"] = torch.tensor([round((time_s-stamp)/gait.DT)], device=self.device)
+        proprio = torch.as_tensor(x[None], device=self.device)
+        if fresh and getattr(self.policy, "dynamic_footholds", False):
+            from .dynamic_footholds import query_geometry
+            twist = torch.as_tensor([next_state.twist], dtype=torch.float32, device=self.device)
+            centres, path = query_geometry(proprio, twist, self.frequency, self.duty)
+            timing["query_geometry"] = torch.cat((centres.flatten(1), path.flatten(1)), -1)
         mean, memory, _ = self.policy.act(
-            torch.as_tensor(x[None], device=self.device),
+            proprio,
             torch.as_tensor(command[None], dtype=torch.float32, device=self.device),
             depth, torch.tensor([fresh], device=self.device), self.memory, **timing,
         )

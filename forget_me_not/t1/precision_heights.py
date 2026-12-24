@@ -56,6 +56,33 @@ if wp is not None:
         out[world, i] = wp.max(gap, -0.06)
 
     @wp.kernel(enable_backward=False)
+    def _dynamic_gap(points: wp.array3d[float], half: wp.array3d[float],
+                     maps: wp.array4d[float], ids: wp.array[wp.int64], out: wp.array2d[float]):
+        # A fast approach can put a candidate outside the current collision
+        # window. Read the full periodic field rather than clipping its label.
+        b, i = wp.tid()
+        lane = int(ids[b])
+        x, y = points[b, i, 0], points[b, i, 1]
+        hx, hy = half[b, i, 0], half[b, i, 1]
+        if not (wp.isfinite(x) and wp.isfinite(y) and wp.isfinite(hx) and wp.isfinite(hy)):
+            out[b, i] = wp.NAN
+            return
+        gap = float(0.06)
+        for ix in range(int(wp.floor((x-hx-.061)/_CELL)), int(wp.floor((x+hx+.061)/_CELL))+1):
+            wx = ((ix % _N) + _N) % _N
+            px = x - float(ix-wx)*_CELL
+            for iy in range(int(wp.floor((y-hy-.061)/_CELL)), int(wp.floor((y+hy+.061)/_CELL))+1):
+                wy = ((iy % _N) + _N) % _N
+                py = y - float(iy-wy)*_CELL
+                cell = wx*_N + wy
+                for k in range(_PARTS):
+                    if maps[lane, cell, k, 4] > 0.:
+                        dx = wp.abs(px-maps[lane, cell, k, 0]) - maps[lane, cell, k, 2] - hx
+                        dy = wp.abs(py-maps[lane, cell, k, 1]) - maps[lane, cell, k, 3] - hy
+                        gap = wp.min(gap, wp.max(dx, dy))
+        out[b, i] = wp.max(gap, -0.06)
+
+    @wp.kernel(enable_backward=False)
     def _heights(xyz: wp.array2d[float], cosines: wp.array[float], sines: wp.array[float],
                  maps: wp.array4d[float], out: wp.array2d[float]):
         b, i, j = wp.tid()
@@ -149,3 +176,35 @@ def foot_clearance(task, xyz, yaw, layout, ids, previous=None):
                   inputs=[wp.from_torch(t) for t in (points, rx, ry, layout, ids)],
                   outputs=[wp.from_torch(out)])
     return out
+
+
+def dynamic_clearance(task, pose, maps, ids, centres, path, turn_rate):
+    """Label 196 static placements and 2 x 7 hypothetical swept wheel corridors."""
+    from .dynamic_footholds import wheel_tracks
+    yaw = pose[:, 3]
+    c, s = yaw.cos(), yaw.sin()
+    basis = torch.stack((c, s, -s, c), -1).view(-1, 2, 2)
+    grid = centres[:, :, None] + task.query_offsets
+    placements = grid.flatten(1, 2) @ basis
+    rx, ry = extents(task, yaw)
+    radii = torch.stack((rx, ry), -1).repeat_interleave(49, 1)
+
+    # Enclose each 50 ms segment, including motion between endpoints.
+    # Bound the change of projected half-extents by radius * yaw excursion.
+    track = (wheel_tracks(path).flatten(1, 3) @ basis).view(-1, 14, 5, 2)
+    mids = .5*(track[:, :, 1:] + track[:, :, :-1])
+    travel = .5*(track[:, :, 1:] - track[:, :, :-1]).abs()
+    times = torch.arange(4, device=pose.device)*.05 + .025
+    angle = yaw[:, None] + turn_rate[:, None]*times
+    co, sn = angle.cos().abs(), angle.sin().abs()
+    wheel = torch.stack((.070*co+.015*sn, .070*sn+.015*co), -1)
+    wheel = wheel + .072*.025*turn_rate.abs()[:, None, None]
+    intervals = travel + wheel[:, None]
+    points = torch.cat((placements, mids.flatten(1, 2)), 1) + pose[:, None, :2]
+    half = torch.cat((radii, intervals.flatten(1, 2)), 1)
+    out = pose.new_empty(points.shape[:2])
+    stream = wp.stream_from_torch(torch.cuda.current_stream(pose.device)) if pose.is_cuda else None
+    wp.launch(_dynamic_gap, dim=out.shape, device=str(pose.device), stream=stream,
+              inputs=[wp.from_torch(t) for t in (points, half, maps, ids)],
+              outputs=[wp.from_torch(out)])
+    return out[:, :196], out[:, 196:].reshape(-1, 14, 4).amin(-1)

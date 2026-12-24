@@ -157,6 +157,17 @@ class LabSmoke(unittest.TestCase):
         self.assertEqual((args.level_floor, tiny.cuda_budget_gib, args.cuda_budget_gib), (0, 20, 20))
         self.assertAlmostEqual(args.lr, .00003)
 
+    def test_v7_launch_and_smoke_match(self):
+        args, cfg = self.launch("precision-walk-v7", "--fresh")
+        tiny, short = self.launch("smoke", "precision-walk-v7")
+        self.assertEqual(cfg, short)
+        self.assertTrue(args.dynamic_footholds and tiny.dynamic_footholds and cfg["walk_reward_v7"])
+        self.assertTrue(args.collision_probability and args.foothold_memory and args.spatial_toys)
+        self.assertEqual(args.out, Path("runs/t1_lab31_precision-walk-v7"))
+        self.assertEqual((args.profile, args.num_envs, args.steps, args.epochs, args.minibatches),
+                         ("paper", 256, 64, 4, 2))
+        self.assertEqual((args.level_floor, tiny.cuda_budget_gib, args.cuda_budget_gib), (0, 20, 20))
+
     def test_original_probe_and_graph_override(self):
         a, cfg = self.launch("smoke", "--no-lab-graph")
         self.assertFalse(a.lab_graph)
@@ -168,7 +179,8 @@ class LabSmoke(unittest.TestCase):
 
     def test_check_uses_training_config_and_both_metric_rows(self):
         for task in ("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2",
-                     "precision-walk-v3", "precision-walk-v4", "precision-walk-v5", "precision-walk-v6"):
+                     "precision-walk-v3", "precision-walk-v4", "precision-walk-v5", "precision-walk-v6",
+                     "precision-walk-v7"):
             a, cfg = self.launch("smoke", task)
             manifest = dict(vars(a), env=cfg, tof_sampling=depth.sampling_info(cfg["camera"]))
             if a.fmn_toys:
@@ -183,6 +195,8 @@ class LabSmoke(unittest.TestCase):
                 manifest.update(risk_version=1, margin_threshold_m=.01, collision_threshold_m=0.,
                                 collision_loss_weight=.2, contact_horizon_ticks=10,
                                 contact_threshold_n=.5, contact_loss_weight=.1)
+            if a.dynamic_footholds:
+                manifest["toy_objective"] = "omni_footprint_v7"
             (a.out / "config_0.json").write_text(json.dumps(manifest, default=str))
             rows = [dict(iteration=i, total_samples=i*64, loss=1., camera_frames=12,
                          numeric_reset=0, ppo_steps=1, waypoint_hits=0) for i in (1, 2)]
@@ -208,6 +222,10 @@ class LabSmoke(unittest.TestCase):
                         row.update(collision_brier=.04, margin_brier=.05, collision_candidates=196*12,
                                    collision_invalid=0, contact200_candidates=32, contact200_invalid=0,
                                    contact200_brier=.08, contact200_loss=.2)
+                    if a.dynamic_footholds:
+                        row.update(return_steps=0, return_dirty_arrivals=0, return_timeouts=0, return_falls=0,
+                                   return_outside=0, wheel_sweep_loss=.1, wheel_sweep_brier=.02,
+                                   wheel_sweep_queries=14*12)
 
             def check():
                 (a.out / "metrics.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
@@ -219,6 +237,16 @@ class LabSmoke(unittest.TestCase):
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"PASS T1 Lab | {task} | waypoint", result.stdout)
+            if a.dynamic_footholds:
+                for key in ("return_steps", "wheel_sweep_queries", "wheel_sweep_brier", "wheel_sweep_loss"):
+                    value = rows[1].pop(key)
+                    self.assertNotEqual(check().returncode, 0)
+                    rows[1][key] = value
+                for wrong in (dict(dynamic_footholds=False), dict(env=dict(cfg, walk_reward_v7=False)),
+                              dict(toy_objective="omni_footprint_v4")):
+                    (a.out / "config_0.json").write_text(json.dumps(dict(manifest, **wrong), default=str))
+                    self.assertNotEqual(check().returncode, 0)
+                (a.out / "config_0.json").write_text(json.dumps(manifest, default=str))
             if a.collision_probability:
                 rows[0].pop("collision_brier")
                 self.assertNotEqual(check().returncode, 0)

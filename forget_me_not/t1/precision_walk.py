@@ -20,7 +20,8 @@ def init(task, device, seed):
     task.anchors = torch.tensor([[.18, .16615], [.18, -.16615], [-.18, .134065], [-.18, -.134365]],
                                 device=device)
     offsets = torch.arange(-3, 4, device=device)*.02
-    task.candidates = (task.anchors[:, None] + torch.cartesian_prod(offsets, offsets)).reshape(-1, 2)
+    task.query_offsets = torch.cartesian_prod(offsets, offsets)
+    task.candidates = (task.anchors[:, None] + task.query_offsets).reshape(-1, 2)
     task.half_x = torch.tensor([.022, .022, .070, .070], device=device)
     task.half_y = torch.tensor([.022, .022, .015, .015], device=device)
 
@@ -64,6 +65,12 @@ def reset(task, s, ids, starts, level, randomized):
             # The route can refer back to a recorded UWB fix or mission
             # waypoint, never a saved ground-truth pose at the switch.
             s["leg_origin"][ids] = fix
+            if getattr(task, "walk_reward_v7", False):
+                from . import precision_reward_v7
+                if "trail_tip" not in s:
+                    s["trail_tip"] = torch.empty_like(s["leg_origin"])
+                s["trail_tip"][ids] = fix
+                precision_reward_v7.reset(s, ids)
         s["prev_soles"][ids] = 0
         s["adjust_ticks"][ids] = 0
     else:
@@ -80,6 +87,9 @@ def reset(task, s, ids, starts, level, randomized):
 def command(task, s, xyz, yaw, reset=False):
     if task.walk_reward_v3:
         xy, heading = task.uwb.observe(xyz[:, :2], yaw, reset=reset)
+        if getattr(task, "walk_reward_v7", False):
+            # Preserve the delivered fix even if the simulator reuses qpos.
+            s["uwb_xy"], s["uwb_heading"] = xy.clone(), heading
         # Debug outputs are attached to the metrics, never the observation.
         s["uwb_age_ms"] = task.uwb.age_s * 1000.
         s["uwb_error_mm"] = (xy - xyz[:, :2]).norm(dim=-1) * 1000.
@@ -189,6 +199,7 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
     # Actual landings retain their exact planar separation for the 1 cm gate.
     touch = s["toy_touch"]
     spatial = getattr(task, "walk_reward_v4", False)
+    dynamic = getattr(task, "walk_reward_v7", False)
     if task.walk_reward_v3:
         from . import precision_reward_v3 as v3
         ref = None
@@ -247,6 +258,10 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
         foot_reward = foot_reward + correction - shuffle
         movement = movement - rush
         gate = success.float()*1.5
+        if dynamic:
+            from .precision_reward_v7 import wheel_bonus
+            sweep_bonus = wheel_bonus(s, xy, ref, rx, ry, stance, contacts, collision, novel)
+            foot_reward = foot_reward + sweep_bonus
     clean_bonus = success.float()*6.
     reward = (movement + .95*tracking + .35*angular + .45*sync + foot_reward
               - 6.*height_error.mean(-1) - 2.5*(1.-r[:, 2, 2]) - 15.*(xyz[:, 2]-.37).square()
@@ -275,14 +290,27 @@ def finish(task, data, state, action, phase, speed, stance, lift, contacts, befo
                        uwb_age_ms=s["uwb_age_ms"], uwb_error_mm=s["uwb_error_mm"])
     sampled = goals(task, pos, yaw, s["cap"], level)
     if spatial:
-        from .precision_memory_legs import choose
-        next_goal, angle, length, seconds, blind, returning = choose(
-            level, s, hit & ~done, pos, yaw, sampled, task.speed, task.return_rng)
+        from . import precision_memory_legs as legs
+        if dynamic:
+            from .precision_practice import select_path
+            *sampled, returning = legs.choose_v7(level, s, success & ~done, pos, sampled,
+                                                 task.speed, task.return_rng)
+            practice = select_path(task, s, level, hit & ~done & ~returning, pos, yaw, sampled)
+            next_goal, angle, length, seconds, blind = sampled
+            origin = s["uwb_xy"]
+            s["trail_tip"] = torch.where(hit[:, None], origin, s["trail_tip"])
+            metrics.update(legs.return_metrics(s["return_leg"], vx, cmd[:, 0], hit, dirty,
+                                               timeout, fall, outside))
+            metrics["toy_wheel_sweep_bonus"] = sweep_bonus
+        else:
+            next_goal, angle, length, seconds, blind, returning = legs.choose(
+                level, s, hit & ~done, pos, yaw, sampled, task.speed, task.return_rng)
+            origin, practice = goal, False
         metrics.update(toy_adjustment=correction, toy_rush_cost=rush, toy_shuffle_cost=shuffle,
                        practice_segments=segment & s["practice_leg"], practice_wins=success & s["practice_leg"],
                        return_segments=segment & s["return_leg"], return_wins=success & s["return_leg"])
-        s.update(leg_origin=torch.where(hit[:, None], goal, s["leg_origin"]),
-                 practice_leg=s["practice_leg"] & ~hit,
+        s.update(leg_origin=torch.where(hit[:, None], origin, s["leg_origin"]),
+                 practice_leg=(s["practice_leg"] & ~hit) | practice,
                  return_leg=torch.where(hit, returning, s["return_leg"]))
     else:
         next_goal, angle, length, seconds, blind = sampled

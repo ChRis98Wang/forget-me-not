@@ -96,6 +96,8 @@ class T1Policy(nn.Module):
         nn.init.zeros_(a.module[-1].bias)
         self.depth_dim = cfg.observation_encoders["camera_depth"][-1]
         self.collision_probability = False
+        self.dynamic_footholds = False
+        self.track_dim = 0
         self.risk_mode = "full"
         self.contact_dim = 0
         self.risk_dim = 0  # size of one of two raw probability maps
@@ -189,7 +191,7 @@ class T1Policy(nn.Module):
             encoder[0] = wide
 
     @torch.no_grad()
-    def enable_collision_probability(self):
+    def enable_collision_probability(self, *, dynamic_footholds=False):
         """V6. Predict before attention, then write the same output to the new slot."""
         from . import collision_risk as risk
         if self.collision_probability or not self.foothold_memory:
@@ -197,10 +199,15 @@ class T1Policy(nn.Module):
         self.collision_probability = True
         self.risk_dim = risk.RISK_DIM
         self.contact_dim = 4
-        self.risk_head = risk.RiskHead(self.depth_dim).to(self.scale.device)
+        self.dynamic_footholds = dynamic_footholds
+        self.risk_head = risk.RiskHead(self.depth_dim, dynamic=dynamic_footholds).to(self.scale.device)
+        if dynamic_footholds:
+            self.track_dim = 28 + 70 + 14  # coords, observed tracks, sweep predictions
+            self.patch_dim += (8 + 14) * self.actor.memory_length
+            self.depth_dim += self.track_dim
         # PPO trains this embedding. Only the proper scoring loss trains
         # the forecast head, preventing reward from shaping its probability.
-        self.risk_embedding = nn.Sequential(nn.Linear(risk.POINTS*5+self.contact_dim, risk.EMBED, bias=False),
+        self.risk_embedding = nn.Sequential(nn.Linear(risk.POINTS*5+self.contact_dim+self.track_dim, risk.EMBED, bias=False),
                                             nn.ELU()).to(self.scale.device)
         self.patch_dim += self.actor.memory_length * (risk.POINTS+self.contact_dim)
         # Hold raw probabilities for recording alongside the token features.
@@ -217,7 +224,7 @@ class T1Policy(nn.Module):
 
     @property
     def recorded_dim(self):
-        return 2*self.risk_dim + self.contact_dim + self.foothold_dim + self.relief_dim
+        return 2*self.risk_dim + self.contact_dim + self.track_dim + self.foothold_dim + self.relief_dim
 
     def _risk_map(self, state, index):
         if not self.collision_probability:
@@ -240,7 +247,16 @@ class T1Policy(nn.Module):
         start = state.shape[-1] - self.recorded_dim + 2*self.risk_dim
         return state[:, start:start+self.contact_dim]
 
-    def risk_features(self, base, feet, prior, local):
+    def held_tracks(self, state):
+        """V7 centres, passive wheel paths, measured scores and predicted swept risk."""
+        if not self.dynamic_footholds:
+            raise ValueError("Expected a V7 actor")
+        start = state.shape[-1] - self.recorded_dim + 2*self.risk_dim + self.contact_dim
+        raw = state[:, start:start+self.track_dim]
+        return (raw[:, :8].reshape(-1, 4, 2), raw[:, 8:28].reshape(-1, 2, 5, 2),
+                raw[:, 28:98].reshape(-1, 2, 7, 5), raw[:, 98:].reshape(-1, 2, 7))
+
+    def risk_features(self, base, feet, prior, local, tracks=None):
         """Predict once per new frame. History is a separate actor cue.
 
         Keep past predictions out of the forecast model itself, so revisiting
@@ -249,20 +265,30 @@ class T1Policy(nn.Module):
         from .collision_risk import probabilities
         if prior is None:
             raise ValueError("V6 needs aligned prior risk maps for replay")
-        logits = self.risk_head(base, feet)
+        visual = base
+        if self.dynamic_footholds:
+            if tracks is None or tracks.shape[-1] != 98:
+                raise ValueError("V7 requires the recorded query coordinates and wheel observations")
+            visual = torch.cat((base, tracks), -1)
+        logits = self.risk_head(visual, feet)
         prob = probabilities(logits.detach())
-        motion = self.risk_head.motion(torch.cat((base, local, prob.flatten(-2)), -1))
+        motion = self.risk_head.motion(torch.cat((visual, local, prob.flatten(-2)), -1))
         contact = motion.detach().float().sigmoid()
+        extra = ()
+        if self.dynamic_footholds:
+            sweep = self.risk_head.sweep(visual)
+            motion = torch.cat((motion, sweep), -1)
+            extra = (tracks, sweep.detach().float().sigmoid())
         if self.risk_mode != "full":
             prior = torch.full_like(prior, -1.)
         present = (prior[..., :1] >= 0.).float()
         evidence = torch.cat((prob, prior.clamp_min(0.), present), -1)
-        embedded = self.risk_embedding(torch.cat((evidence.flatten(-2), contact), -1))
+        embedded = self.risk_embedding(torch.cat((evidence.flatten(-2), contact, *extra), -1))
         if self.risk_mode == "off":
             embedded = torch.zeros_like(embedded)
         split = base.shape[-1] - self.foothold_dim - self.relief_dim
         return torch.cat((base[..., :split], embedded, prob.flatten(-2), prior.flatten(-2),
-                          contact, base[..., split:]), -1), logits, motion
+                          contact, *extra, base[..., split:]), -1), logits, motion
 
     def policy_vision(self, vision):
         """Omit the two raw maps from the network once their embedding is present."""
@@ -297,6 +323,12 @@ class T1Policy(nn.Module):
 
     def load_deployment(self, ckpt):
         """Never construct or run a privileged memory critic for evaluation."""
+        training = ckpt.get("training", {})
+        dynamic = training.get("dynamic_footholds", False)
+        if (dynamic != ckpt.get("env", {}).get("walk_reward_v7", False)
+                or dynamic and not training.get("collision_probability")
+                or "deployment" in ckpt and dynamic != (ckpt["deployment"] == "t1_precision_dynamic_v1")):
+            raise ValueError("Inconsistent V7 deployment schema")
         if ckpt.get("training", {}).get("spatial_toys"):
             self.enable_spatial_toys(ckpt["env"].get("mount"))
         if ckpt.get("training", {}).get("foothold_memory"):
@@ -305,7 +337,7 @@ class T1Policy(nn.Module):
             from .collision_risk import COLLISION_METADATA
             if any(ckpt["training"].get(k) != v for k, v in COLLISION_METADATA.items()):
                 raise ValueError("Invalid V6 probability schema")
-            self.enable_collision_probability()
+            self.enable_collision_probability(dynamic_footholds=dynamic)
         weights = ckpt["model"]
         if ckpt.get("training", {}).get("fmn_toys"):
             self.critic = None
@@ -372,7 +404,7 @@ class T1Policy(nn.Module):
         state = torch.cat((*hidden.chunk(2), total, torch.ones_like(started)), -1)
         return increments, state[None]
 
-    def _tick_features(self, proprio, command, depth, fresh, state, fresh_ids, *, inplace=False, depth_age=None):
+    def _tick_features(self, proprio, command, depth, fresh, state, fresh_ids, *, inplace=False, depth_age=None, query_geometry=None):
         """Compute all 50 Hz features together and encode only newly delivered frames."""
         a = self.actor
         n = a.state_dim - a.odometer_side_state_dim
@@ -410,9 +442,17 @@ class T1Policy(nn.Module):
                 offset = None if depth_age is None else fm.exposure_pose(next_history, depth_age, None if full else ids)
                 relief, scores = spatial_tof.foothold_grids(image, mount_xy=self.relief_mount, exposure_pose=offset)
                 captured = fm.encode(scores)
-                geometry = self.foot_centres, self.foot_offsets, self.foot_channels
+                centres = tracks = None
+                if self.dynamic_footholds:
+                    from .dynamic_footholds import wheel_tracks
+                    if query_geometry is None:
+                        raise ValueError("V7 requires live gait query coordinates on fresh frames")
+                    query = query_geometry if full else query_geometry.index_select(0, ids)
+                    centres = query[:, :8].view(count, 4, 2)
+                    tracks = wheel_tracks(query[:, 8:].reshape(count, 2, 5, 2))
+                geometry = (self.foot_centres if centres is None else centres, self.foot_offsets, self.foot_channels)
                 feet, bonus, *past = fm.lookup(a, memory, self.patch_bank(state), increments[:, :3],
-                                               None if full else ids, geometry, risk=self.collision_probability)
+                                               None if full else ids, geometry, risk=self.collision_probability, tracks=tracks)
                 if self.foothold_mode != "full":
                     bonus = None  # use original attention-only ranking
                     if self.foothold_mode == "off":
@@ -423,9 +463,14 @@ class T1Policy(nn.Module):
                     local = torch.cat((p, encoded_command), -1)
                     if not full:
                         local = local.index_select(0, ids)
-                    latent, _, _ = self.risk_features(latent, feet, past[0], local)
+                    evidence = None
+                    if self.dynamic_footholds:
+                        observed = past[1] if self.foothold_mode != "off" else torch.zeros_like(past[1])
+                        evidence = torch.cat((query, observed), -1)
+                    latent, _, _ = self.risk_features(latent, feet, past[0], local, evidence)
+                    sweep = self.held_tracks(latent)[-1] if self.dynamic_footholds else None
                     captured = store(captured, self.held_risk(latent).flatten(1, 3), feet,
-                                     self.held_contact_risk(latent))
+                                     self.held_contact_risk(latent), centres, sweep)
             else:
                 latent = self.visual_features(image)
             if inplace:
@@ -445,7 +490,7 @@ class T1Policy(nn.Module):
         return memory, next_odo, vision, increments, residual, token, ids, captured, bonus, next_history
 
     @torch.no_grad()
-    def sample_inplace(self, proprio, command, depth, fresh, state, fresh_ids=None, *, kv=None, depth_age=None):
+    def sample_inplace(self, proprio, command, depth, fresh, state, fresh_ids=None, *, kv=None, depth_age=None, query_geometry=None):
         """Sample a rollout tick in the caller's live state. Snapshot before collection.
 
         The caller resets finished rows. As in act(), fresh_ids, if supplied,
@@ -453,7 +498,8 @@ class T1Policy(nn.Module):
         """
         a = self.actor
         memory, _, _, increments, residual, token, ids, captured, bonus, _ = self._tick_features(
-            proprio, command, depth, fresh, state, fresh_ids, inplace=True, depth_age=depth_age)
+            proprio, command, depth, fresh, state, fresh_ids, inplace=True, depth_age=depth_age,
+            query_geometry=query_geometry)
         step = increments[:, :3]
         count = len(ids)
         full = count == len(state)
@@ -497,7 +543,8 @@ class T1Policy(nn.Module):
         combined = a._combine_memory(a._memory_features(readout), residual)
         return a.module(a._with_estimate(combined, increments)), state, choice
 
-    def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None, depth_age=None):
+    def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None, depth_age=None,
+            query_geometry=None):
         """Process one 20 ms tick. Inputs are batched; depth is optical Z in metres.
 
         During replay pass each tick's original aux['choice']. Reset done rows to
@@ -510,7 +557,7 @@ class T1Policy(nn.Module):
         """
         a = self.actor
         memory, next_odo, vision, increments, residual, token, ids, captured, bonus, history = self._tick_features(
-            proprio, command, depth, fresh, state, fresh_ids, depth_age=depth_age)
+            proprio, command, depth, fresh, state, fresh_ids, depth_age=depth_age, query_geometry=query_geometry)
         step = increments[:, :3]
         count = len(ids)
         full = count > 0 and count == len(state)
