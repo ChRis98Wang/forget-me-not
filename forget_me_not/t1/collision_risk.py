@@ -24,7 +24,7 @@ class RiskHead(nn.Module):
     Channels are shared across the four windows. The global term is
     leg-specific and can distinguish front feet from elongated rear wheels.
     """
-    def __init__(self, visual_dim, *, dynamic=False):
+    def __init__(self, visual_dim, *, dynamic=False, first_risk_dim=0):
         super().__init__()
         if dynamic:
             # 4 centres + 2 x 5 wheel centres, then the signed evidence
@@ -38,8 +38,10 @@ class RiskHead(nn.Module):
                                    nn.Conv2d(16, 3, 1))
         # Current proprioception includes gait phase and the previous action.
         # This event depends on motion, unlike hypothetical ground placements.
+        # V8 also outputs all four conditional first-hit scores in parallel.
+        # A sampled innovation bin is a loss selector only, never an input.
         self.motion = nn.Sequential(nn.Linear(visual_dim + 44 + 5 + RISK_DIM, 96), nn.ELU(),
-                                    nn.Linear(96, 4))
+                                    nn.Linear(96, 4 + first_risk_dim))
         # Sparse-class initialization only. Train all three bins with ordinary
         # categorical likelihood, without class weighting or focal re-scaling.
         with torch.no_grad():

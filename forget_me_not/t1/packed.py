@@ -200,18 +200,19 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, schedule=Non
     latent = model.visual_features(image, relief, feet)
     encoded_command = model.encode_command(batch["command"])
     if model.collision_probability:
-        prior = batch.get("risk_memory_frames")
-        if prior is None:
-            raise ValueError("V6 replay requires recorded risk memory")
+        prior = None
+        if not model.risk_warmup:
+            if "risk_memory_frames" not in batch:
+                raise ValueError("V6 replay requires recorded risk memory")
+            prior = batch["risk_memory_frames"][:frames].transpose(0, 1)
         local = torch.cat((p, encoded_command), -1)[schedule.frame_t, schedule.rows]
         tracks = batch.get("track_frames")
         if tracks is not None:
             tracks = tracks[:frames].transpose(0, 1)
-        latent, risk_logits, motion_logits = model.risk_features(
-            latent, feet, prior[:frames].transpose(0, 1), local, tracks)
+        latent, risk_logits, motion_logits = model.risk_features(latent, feet, prior, local, tracks)
     held_features = schedule.hold(model.policy_vision(vision), model.policy_vision(latent))
     features = torch.cat((p, encoded_command, held_features), -1)
-    readout = _memory_readout(a, memory, features, schedule, batch["choice"], motion)
+    readout = _memory_readout(a, memory, model.memory_inputs(features), schedule, batch["choice"], motion)
     hidden = a._head_input(readout, a.residual_encoder(features))
     # The T1 head explicitly masks the integrated odometry estimate.
     head = torch.cat((hidden, hidden.new_zeros(steps, count, a.odometer_width)), -1)

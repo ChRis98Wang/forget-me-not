@@ -36,6 +36,8 @@ COURSE = ("level", "promotion_threshold", "promotion_streak", "last_window_rate"
           "last_window_level", "window_episodes", "window_wins", "stair_height_cm",
           "toy_count", "window_size")
 LATEST = ("total_samples", "peak_cuda_mib", "device_used_mib", "vision_ramp")
+RISK_GATE = ("risk_alpha", "risk_alpha_next", "risk_gate_streak", "risk_gate_ready",
+             "risk_gate_windows", "risk_gate_progress", "risk_gate_level", "risk_gate_block", "risk_gate_envs")
 WALK_OBJECTIVES = ("omni_footprint_v1", "omni_footprint_v2", "omni_footprint_v3", "omni_footprint_v4",
                    "omni_footprint_v7")
 SETUP_CHOICES = {"engine": ("mujoco", "mjx-warp", "isaaclab"), "lab_tof": ("v25", "enhanced"),
@@ -120,12 +122,12 @@ def _toy_trips(rows):
     return result
 
 
-def _risk_metrics(rows):
+def _risk_metrics(rows, *, readback=True):
     """Pool candidate probabilities, never averaging per-update ECE values."""
     # Keep the readback cohort independent. A new frame can make a
     # prediction without a single matching historical placement.
     out = {}
-    recalled = [r for r in rows if all(number(r.get(k)) for k in
+    recalled = [r for r in rows if readback and all(number(r.get(k)) for k in
                 ("risk_memory_known", "collision_candidates", "risk_memory_error_sum"))
                 and 0 <= r["risk_memory_error_sum"] <= r["risk_memory_known"] <= r["collision_candidates"]]
     if recalled:
@@ -138,6 +140,9 @@ def _risk_metrics(rows):
     # label need not have ten future control ticks in the rollout.
     out.update(_forecast_metrics(rows, ("collision", "margin"), bins=10))
     out.update(_forecast_metrics(rows, ("contact200",)))
+    # Whole-robot first contacts count once per eligible new frame, regardless
+    # of how many limbs touched or how soon the segment ended.
+    out.update(_forecast_metrics(rows, ("first200",)))
     out.update(_forecast_metrics(rows, ("wheel_sweep",)))
     return out
 
@@ -175,7 +180,14 @@ def _forecast_metrics(rows, channels, bins=0):
             for field in means:
                 key = f"{name}_{field}"
                 out[key] = _weighted_mean(paired, key, count)
+            # Only report the action contrast on the very same eligible
+            # cohort. A partial TensorBoard flush must not change the baseline.
+            if name == "first200" and all(number(r.get("first200_pooled_brier")) for r in paired if r[count]):
+                pooled = _weighted_mean(paired, "first200_pooled_brier", count)
+                out.update(first200_pooled_brier=pooled, first200_action_gain=pooled-out["first200_brier"])
             tp, predicted, positives = (int(sum(r[f"{name}_{k}"] for r in paired)) for k in counts)
+            out[name + "_tp"] = tp
+            out[name + "_predicted"] = predicted
             out[name + "_positives"] = positives
             rate = out[name + "_prevalence"] = positives / n
             # On sparse terrain a model predicting only the base rate may
@@ -223,9 +235,13 @@ def _dynamic_metrics(rows):
     return out
 
 
-def _precision_metrics(rows):
+def _precision_metrics(rows, *, warmup=False):
     """Pool contact exposures, including rollouts with no finished segment."""
-    result = _risk_metrics(rows)
+    result = _risk_metrics(rows, readback=not warmup)
+    # The V8 gate is an end-of-rollout decision, separate from the curriculum.
+    # Never average it or borrow a stale tag from a previous TensorBoard step.
+    if warmup and rows:
+        result.update({k: rows[-1][k] for k in RISK_GATE if number(rows[-1].get(k))})
     result.update(_dynamic_metrics(rows))
     # No fabricated zero precision if all legs abstain.
     for rate, hits, total in (
@@ -468,7 +484,8 @@ def _setup(config):
     env = config.get("env") or {}
     result = {}
     flags = ("adaptive_speed", "fmn_toys", "toy_corridor", "tf32", "route_guard",
-             "precision_walk", "spatial_toys", "foothold_memory", "collision_probability", "dynamic_footholds")
+             "precision_walk", "spatial_toys", "foothold_memory", "collision_probability", "dynamic_footholds",
+             "risk_warmup")
     for key in (*SETUP_CHOICES, "steps", "epochs", "minibatches", "seed", "target_kl",
                 "speed", "lr", "level_floor", "waypoint_forward_cap", *flags):
         value = config.get(key)
@@ -520,6 +537,12 @@ def summarize(rows, config, fallback_target=None):
     terrain, mode = _task(config)
     course = config.get("course") or {}
     setup = _setup(config)
+    if "risk_warmup" not in setup and any(
+            "risk_alpha" in rows[k] and "risk_gate_windows" in rows[k] for k in steps[-10:]):
+        setup["risk_warmup"] = True
+    warmup = setup.get("risk_warmup", False)
+    if warmup:
+        setup["dynamic_footholds"] = True
     # Some old or copied logs only carry the objective, course or walk counters.
     # Generic toy waypoints and the unrelated footprint_v3 remain round trips.
     if (setup.get("precision_walk") or setup.get("dynamic_footholds") or setup.get("collision_probability")
@@ -537,7 +560,7 @@ def summarize(rows, config, fallback_target=None):
         current = [rows[k] for k in current_steps]
         stats = _window(current, [rows[k] for k in previous_steps])
         if setup.get("precision_walk"):
-            stats.update(_precision_metrics(current))
+            stats.update(_precision_metrics(current, warmup=warmup))
         if current:
             stats.update(_ppo_health(current, config, current_steps[0]))
         stats.update(first_step=current_steps[0] if current_steps else None,
@@ -565,7 +588,7 @@ def summarize(rows, config, fallback_target=None):
         cutoff.update({k: row[k] for k in FAST_SPEEDS if k in row})
     cutoff.update(_benchmark([row]))
     if setup.get("precision_walk"):
-        cutoff.update(_precision_metrics([row]))
+        cutoff.update(_precision_metrics([row], warmup=warmup))
         if "toy_first_hits" in row:
             cutoff["toy_first_hits"] = row["toy_first_hits"]
     cutoff.update(_toy_trips([row]))

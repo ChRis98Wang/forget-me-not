@@ -97,10 +97,14 @@ class T1Policy(nn.Module):
         self.depth_dim = cfg.observation_encoders["camera_depth"][-1]
         self.collision_probability = False
         self.dynamic_footholds = False
+        self.risk_warmup = False
+        self.risk_alpha = 1.
+        self.residual_only_dim = 0
         self.track_dim = 0
         self.risk_mode = "full"
         self.contact_dim = 0
-        self.risk_dim = 0  # size of one of two raw probability maps
+        self.first_risk_dim = 0
+        self.risk_dim = 0  # size of one raw probability map
         self.foothold_memory = False
         self.foothold_mode = "full"  # only changed by offline paired evaluation
         self.patch_dim = self.foothold_dim = self.history_dim = 0
@@ -191,40 +195,59 @@ class T1Policy(nn.Module):
             encoder[0] = wide
 
     @torch.no_grad()
-    def enable_collision_probability(self, *, dynamic_footholds=False):
-        """V6. Predict before attention, then write the same output to the new slot."""
+    def enable_collision_probability(self, *, dynamic_footholds=False, risk_warmup=False):
+        """V6/V7 write forecasts to FMN. V8 routes them only to the action branch."""
         from . import collision_risk as risk
         if self.collision_probability or not self.foothold_memory:
             raise ValueError("Collision probability requires the V5 actor and one setup call")
+        if risk_warmup and not dynamic_footholds:
+            raise ValueError("V8 requires dynamic footholds")
         self.collision_probability = True
         self.risk_dim = risk.RISK_DIM
         self.contact_dim = 4
         self.dynamic_footholds = dynamic_footholds
-        self.risk_head = risk.RiskHead(self.depth_dim, dynamic=dynamic_footholds).to(self.scale.device)
+        self.risk_warmup = risk_warmup
+        self.risk_alpha = 0. if risk_warmup else 1.
+        self.first_risk_dim = 4 if risk_warmup else 0
+        self.risk_head = risk.RiskHead(self.depth_dim, dynamic=dynamic_footholds,
+                                       first_risk_dim=self.first_risk_dim).to(self.scale.device)
         if dynamic_footholds:
             self.track_dim = 28 + 70 + 14  # coords, observed tracks, sweep predictions
-            self.patch_dim += (8 + 14) * self.actor.memory_length
-            self.depth_dim += self.track_dim
         # PPO trains this embedding. Only the proper scoring loss trains
         # the forecast head, preventing reward from shaping its probability.
-        self.risk_embedding = nn.Sequential(nn.Linear(risk.POINTS*5+self.contact_dim+self.track_dim, risk.EMBED, bias=False),
-                                            nn.ELU()).to(self.scale.device)
-        self.patch_dim += self.actor.memory_length * (risk.POINTS+self.contact_dim)
-        # Hold raw probabilities for recording alongside the token features.
-        self.depth_dim += risk.EMBED + 2*self.risk_dim + self.contact_dim
-        for encoder in (self.actor.memory_encoder, self.actor.residual_encoder):
+        fields = risk.POINTS*(2 if risk_warmup else 5) + self.motion_dim + self.track_dim
+        self.risk_embedding = nn.Sequential(nn.Linear(fields, risk.EMBED, bias=False), nn.ELU()).to(self.scale.device)
+        if risk_warmup:
+            # The transient camera cache keeps one raw prediction for diagnostics.
+            # The persistent patch bank and Transformer have exactly the V5 layout.
+            self.residual_only_dim = risk.EMBED
+            encoders = (self.actor.residual_encoder,)
+        else:
+            extra = 8 + 14 if dynamic_footholds else 0
+            self.patch_dim += self.actor.memory_length * (risk.POINTS+self.contact_dim+extra)
+            encoders = (self.actor.memory_encoder, self.actor.residual_encoder)
+        self.depth_dim += risk.EMBED + self.risk_recorded_dim + self.motion_dim + self.track_dim
+        for encoder in encoders:
             old = encoder[0]
             wide = nn.Linear(old.in_features+risk.EMBED, old.out_features,
                              device=old.weight.device, dtype=old.weight.dtype)
-            split = old.in_features - self.foothold_dim - self.relief_dim
+            split = old.in_features if risk_warmup else old.in_features - self.foothold_dim - self.relief_dim
             wide.weight[:, :split].copy_(old.weight[:, :split])
             wide.weight[:, split+risk.EMBED:].copy_(old.weight[:, split:])
             wide.bias.copy_(old.bias)
             encoder[0] = wide
 
     @property
+    def motion_dim(self):
+        return self.contact_dim + self.first_risk_dim
+
+    @property
+    def risk_recorded_dim(self):
+        return self.risk_dim if self.risk_warmup else 2*self.risk_dim
+
+    @property
     def recorded_dim(self):
-        return 2*self.risk_dim + self.contact_dim + self.track_dim + self.foothold_dim + self.relief_dim
+        return self.risk_recorded_dim + self.motion_dim + self.track_dim + self.foothold_dim + self.relief_dim
 
     def _risk_map(self, state, index):
         if not self.collision_probability:
@@ -238,20 +261,29 @@ class T1Policy(nn.Module):
 
     def held_risk_memory(self, state):
         """Probability pair read from *prior* slots. A missing pair is (-1, -1)."""
+        if self.risk_warmup:
+            raise ValueError("V8 does not retain historical forecasts")
         return self._risk_map(state, 1)
 
     def held_contact_risk(self, state):
         """Probability of force above threshold at each limb within the next 200 ms."""
         if not self.collision_probability:
             raise ValueError("Expected a V6 actor")
-        start = state.shape[-1] - self.recorded_dim + 2*self.risk_dim
+        start = state.shape[-1] - self.recorded_dim + self.risk_recorded_dim
         return state[:, start:start+self.contact_dim]
+
+    def held_first_risk(self, state):
+        """V8 first toy hit in the next 200 ms by FL/FR hip-roll innovation sign."""
+        if not self.risk_warmup:
+            raise ValueError("Expected a V8 actor")
+        start = state.shape[-1] - self.recorded_dim + self.risk_recorded_dim + self.contact_dim
+        return state[:, start:start+self.first_risk_dim]
 
     def held_tracks(self, state):
         """V7 centres, passive wheel paths, measured scores and predicted swept risk."""
         if not self.dynamic_footholds:
             raise ValueError("Expected a V7 actor")
-        start = state.shape[-1] - self.recorded_dim + 2*self.risk_dim + self.contact_dim
+        start = state.shape[-1] - self.recorded_dim + self.risk_recorded_dim + self.motion_dim
         raw = state[:, start:start+self.track_dim]
         return (raw[:, :8].reshape(-1, 4, 2), raw[:, 8:28].reshape(-1, 2, 5, 2),
                 raw[:, 28:98].reshape(-1, 2, 7, 5), raw[:, 98:].reshape(-1, 2, 7))
@@ -263,39 +295,65 @@ class T1Policy(nn.Module):
         a location cannot recursively turn a guess into a confident label.
         """
         from .collision_risk import probabilities
-        if prior is None:
+        if prior is None and not self.risk_warmup:
             raise ValueError("V6 needs aligned prior risk maps for replay")
         visual = base
         if self.dynamic_footholds:
             if tracks is None or tracks.shape[-1] != 98:
                 raise ValueError("V7 requires the recorded query coordinates and wheel observations")
             visual = torch.cat((base, tracks), -1)
+        if self.risk_warmup:
+            # Neither the auxiliary losses nor their labels update the backbone.
+            visual = visual.detach()
         logits = self.risk_head(visual, feet)
         prob = probabilities(logits.detach())
         motion = self.risk_head.motion(torch.cat((visual, local, prob.flatten(-2)), -1))
-        contact = motion.detach().float().sigmoid()
+        forecasts = motion.detach().float().sigmoid()
         extra = ()
         if self.dynamic_footholds:
             sweep = self.risk_head.sweep(visual)
             motion = torch.cat((motion, sweep), -1)
             extra = (tracks, sweep.detach().float().sigmoid())
-        if self.risk_mode != "full":
-            prior = torch.full_like(prior, -1.)
-        present = (prior[..., :1] >= 0.).float()
-        evidence = torch.cat((prob, prior.clamp_min(0.), present), -1)
-        embedded = self.risk_embedding(torch.cat((evidence.flatten(-2), contact, *extra), -1))
+        evidence, history = prob, ()
+        if not self.risk_warmup:
+            if self.risk_mode != "full":
+                prior = torch.full_like(prior, -1.)
+            present = (prior[..., :1] >= 0.).float()
+            evidence = torch.cat((prob, prior.clamp_min(0.), present), -1)
+            history = (prior.flatten(-2),)
+        action_forecasts = forecasts
+        if self.risk_warmup and self.risk_mode == "pooled":
+            # Matched evaluation: retain overall first-hit probability but
+            # remove the sign contrast. Keep the logged raw forecasts intact.
+            limbs, first = forecasts.split((self.contact_dim, self.first_risk_dim), dim=-1)
+            action_forecasts = torch.cat((limbs, first.mean(-1, keepdim=True).expand_as(first)), -1)
+        embedded = self.risk_embedding(torch.cat((evidence.flatten(-2), action_forecasts, *extra), -1))
         if self.risk_mode == "off":
             embedded = torch.zeros_like(embedded)
         split = base.shape[-1] - self.foothold_dim - self.relief_dim
-        return torch.cat((base[..., :split], embedded, prob.flatten(-2), prior.flatten(-2),
-                          contact, *extra, base[..., split:]), -1), logits, motion
+        return torch.cat((base[..., :split], embedded, prob.flatten(-2), *history,
+                          forecasts, *extra, base[..., split:]), -1), logits, motion
 
     def policy_vision(self, vision):
-        """Omit the two raw maps from the network once their embedding is present."""
+        """Omit raw maps. V8 applies the current rollout gate even to held frames."""
         if not self.collision_probability:
             return vision
+        if self.risk_warmup:
+            end = vision.shape[-1] - self.recorded_dim
+            start = end - self.residual_only_dim
+            embedded = vision[..., start:end]
+            if self.risk_alpha == 0. or self.risk_mode == "off":
+                embedded = torch.zeros_like(embedded)
+            else:
+                embedded = self.risk_alpha * embedded
+            return torch.cat((vision[..., :start], vision[..., -(self.foothold_dim+self.relief_dim):],
+                              embedded), -1)
         return torch.cat((vision[..., :-self.recorded_dim],
                           vision[..., -(self.foothold_dim+self.relief_dim):]), -1)
+
+    def memory_inputs(self, features):
+        """The V8 gate has no path into the Transformer, even at full strength."""
+        return features[..., :-self.residual_only_dim] if self.residual_only_dim else features
 
     def held_footholds(self, state):
         """Signed FL/FR/RL/RR scores supplied to both actor paths on this control tick."""
@@ -325,10 +383,20 @@ class T1Policy(nn.Module):
         """Never construct or run a privileged memory critic for evaluation."""
         training = ckpt.get("training", {})
         dynamic = training.get("dynamic_footholds", False)
+        warmup = training.get("risk_warmup", False)
+        if warmup:
+            alpha = training.get("risk_alpha")
+            if (warmup is not True or dynamic is not True or training.get("first_risk_version") != 1
+                    or type(alpha) not in (int, float) or not 0. <= alpha <= 1.):
+                raise ValueError("V8 requires dynamic footholds, first_risk_version=1 and risk_alpha in [0, 1]")
         if (dynamic != ckpt.get("env", {}).get("walk_reward_v7", False)
-                or dynamic and not training.get("collision_probability")
-                or "deployment" in ckpt and dynamic != (ckpt["deployment"] == "t1_precision_dynamic_v1")):
-            raise ValueError("Inconsistent V7 deployment schema")
+                or dynamic and not training.get("collision_probability")):
+            raise ValueError("Inconsistent V7/V8 dynamic foothold metadata")
+        if "deployment" in ckpt:
+            if warmup != (ckpt["deployment"] == "t1_precision_warmup_v1"):
+                raise ValueError("Inconsistent V8 deployment schema")
+            if (dynamic and not warmup) != (ckpt["deployment"] == "t1_precision_dynamic_v1"):
+                raise ValueError("Inconsistent V7 deployment schema")
         if ckpt.get("training", {}).get("spatial_toys"):
             self.enable_spatial_toys(ckpt["env"].get("mount"))
         if ckpt.get("training", {}).get("foothold_memory"):
@@ -337,7 +405,9 @@ class T1Policy(nn.Module):
             from .collision_risk import COLLISION_METADATA
             if any(ckpt["training"].get(k) != v for k, v in COLLISION_METADATA.items()):
                 raise ValueError("Invalid V6 probability schema")
-            self.enable_collision_probability(dynamic_footholds=dynamic)
+            self.enable_collision_probability(dynamic_footholds=dynamic, risk_warmup=warmup)
+            if warmup:
+                self.risk_alpha = float(alpha)
         weights = ckpt["model"]
         if ckpt.get("training", {}).get("fmn_toys"):
             self.critic = None
@@ -451,8 +521,9 @@ class T1Policy(nn.Module):
                     centres = query[:, :8].view(count, 4, 2)
                     tracks = wheel_tracks(query[:, 8:].reshape(count, 2, 5, 2))
                 geometry = (self.foot_centres if centres is None else centres, self.foot_offsets, self.foot_channels)
+                remember = self.collision_probability and not self.risk_warmup
                 feet, bonus, *past = fm.lookup(a, memory, self.patch_bank(state), increments[:, :3],
-                                               None if full else ids, geometry, risk=self.collision_probability, tracks=tracks)
+                                               None if full else ids, geometry, risk=remember, tracks=tracks)
                 if self.foothold_mode != "full":
                     bonus = None  # use original attention-only ranking
                     if self.foothold_mode == "off":
@@ -468,9 +539,10 @@ class T1Policy(nn.Module):
                         observed = past[1] if self.foothold_mode != "off" else torch.zeros_like(past[1])
                         evidence = torch.cat((query, observed), -1)
                     latent, _, _ = self.risk_features(latent, feet, past[0], local, evidence)
-                    sweep = self.held_tracks(latent)[-1] if self.dynamic_footholds else None
-                    captured = store(captured, self.held_risk(latent).flatten(1, 3), feet,
-                                     self.held_contact_risk(latent), centres, sweep)
+                    if remember:
+                        sweep = self.held_tracks(latent)[-1] if self.dynamic_footholds else None
+                        captured = store(captured, self.held_risk(latent).flatten(1, 3), feet,
+                                         self.held_contact_risk(latent), centres, sweep)
             else:
                 latent = self.visual_features(image)
             if inplace:
@@ -484,7 +556,8 @@ class T1Policy(nn.Module):
         residual = a.residual_encoder(features)
         token = None
         if count:
-            token = a.memory_encoder(features if full else features.index_select(0, ids))
+            inputs = self.memory_inputs(features)
+            token = a.memory_encoder(inputs if full else inputs.index_select(0, ids))
         if inplace:
             odo.copy_(next_odo[0])
         return memory, next_odo, vision, increments, residual, token, ids, captured, bonus, next_history

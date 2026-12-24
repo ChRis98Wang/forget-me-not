@@ -67,6 +67,8 @@ def parser(server):
                    help="V5 memory with candidate collision probabilities. Start from scratch or resume V6")
     p.add_argument("--precision-walk-v7", dest="dynamic_footholds", action="store_true",
                    help="V7 dynamic landing grids, rear-wheel path risk and progressive reverse goals")
+    p.add_argument("--precision-walk-v8", dest="risk_warmup", action="store_true",
+                   help="V8 action-conditioned first-hit risk with delayed, residual-only feedback")
     p.add_argument("--fmn-toys", action="store_true",
                    help="Toy waypoint training with a single FMN actor, supervised readout and independent memory critic")
     p.add_argument("--toy-corridor", action=argparse.BooleanOptionalAction, default=None,
@@ -159,12 +161,25 @@ def configure(args, ckpt, server):
     old_walk = args.precision_walk or args.precision_walk_v2 or args.precision_walk_v3 or args.spatial_toys
     collision_source = training.get("collision_probability", False)
     dynamic_source = training.get("dynamic_footholds", False)
+    warm_source = training.get("risk_warmup", False)
+    if args.risk_warmup and args.dynamic_footholds:
+        raise ValueError("Choose a single precision walk version")
+    args.dynamic_footholds |= args.risk_warmup
     requested_risk = args.dynamic_footholds or args.collision_probability
     if requested_risk and (old_walk or args.foothold_memory
                            or (args.dynamic_footholds and args.collision_probability)):
         raise ValueError("Choose a single precision walk version")
     if args.init_from and (requested_risk or collision_source):
-        raise ValueError("V6 and V7 do not use --init-from. Use --fresh or resume the same version")
+        raise ValueError("V6 and V7 (also V8) do not use --init-from. Use --fresh or resume the same version")
+    if args.resume:
+        if (requested_risk or old_walk or args.foothold_memory) and args.risk_warmup != warm_source:
+            raise ValueError("Cannot switch between V8 and earlier risk models on resume. Use --fresh")
+        if warm_source:
+            from .risk_warmup import RiskGate
+            if not dynamic_source:
+                raise ValueError("Invalid V8 checkpoint without dynamic footholds")
+            RiskGate.restore(ckpt)
+        args.risk_warmup = warm_source
     if (ckpt.get("env", {}).get("walk_reward_v7", False) != dynamic_source
             or (dynamic_source and not collision_source)):
         raise ValueError("Invalid V7 checkpoint. Expected matching dynamic footholds, risk and reward")
@@ -724,8 +739,8 @@ class _BatchTuner:
 def run(args, server=False):
     # Reject transfers before opening any source. configure() also guards
     # against loading V6 or V7 through a different task's transfer flag.
-    if (args.dynamic_footholds or args.collision_probability) and args.init_from:
-        raise ValueError("V6 and V7 do not use --init-from. Use --fresh or resume the same version")
+    if (args.dynamic_footholds or args.collision_probability or args.risk_warmup) and args.init_from:
+        raise ValueError("V6 and V7 (also V8) do not use --init-from. Use --fresh or resume the same version")
     if (args.stair_velocity or args.fmn_toys) and args.fresh and args.init_from is not None:
         raise ValueError("Use --fresh for a random start or --init-from for weight transfer")
     if args.fresh or args.init_from is not None:
@@ -736,6 +751,8 @@ def run(args, server=False):
     latest = args.out / "latest.pt"
     if server and args.resume is None and latest.exists():
         args.resume = latest
+    if args.risk_warmup and not args.resume and not args.fresh:
+        raise ValueError("Start V8 with --fresh in an empty directory or resume a V8 checkpoint")
     if args.dynamic_footholds and not args.resume and not args.fresh:
         raise ValueError("Start V7 with --fresh in an empty directory or resume a V7 checkpoint")
     if latest.exists() and (not args.resume or args.resume.resolve() != latest.resolve()):
@@ -800,7 +817,12 @@ def run(args, server=False):
         # decoders. Widen only the actor inputs before creating the optimizer.
         model.enable_foothold_memory(preserve=bool(args.init_from))
     if args.collision_probability:
-        model.enable_collision_probability(dynamic_footholds=args.dynamic_footholds)
+        model.enable_collision_probability(dynamic_footholds=args.dynamic_footholds, risk_warmup=args.risk_warmup)
+    gate = None
+    if args.risk_warmup:
+        from .risk_warmup import RiskGate
+        gate = RiskGate.restore(ckpt) if args.resume else RiskGate()
+        model.risk_alpha = gate.alpha
     model = model.to(args.device)
     # Use CUDA fused Adam on new budgeted runs. Loading a checkpoint restores
     # its optimizer and its step-tensor placement, including on legacy resumes.
@@ -818,6 +840,9 @@ def run(args, server=False):
     vision_steps = env.get("vision_steps", 0)
     del ckpt
     training = {k: getattr(args, k) for k in ("num_envs", "steps", "epochs", "minibatches", "seed", "lr", "batch_envs", "replay", "engine", "target_kl")}
+    if gate is not None:
+        from .risk_warmup import SETTINGS
+        training.update(risk_warmup=True, first_risk_version=1, risk_alpha=gate.alpha, risk_schedule=SETTINGS)
     training["tof_sampling"] = depth.sampling_info(env["camera"])
     tuner = None
     if args.auto_batch_envs:
@@ -873,6 +898,8 @@ def run(args, server=False):
                torch=str(torch.__version__), **randomization,
                runtime=launch_metadata(args.device, torch.cuda),
                course=course.state() if course else None)
+    if not args.risk_warmup:
+        cfg.pop("risk_warmup")
     if not args.foothold_memory:
         cfg.pop("foothold_memory")
     if not args.collision_probability:
@@ -885,7 +912,8 @@ def run(args, server=False):
         mode = f"resume={args.resume}" if args.resume else (
             f"init={args.init_from}" if args.init_from else "fresh")
         limit = f"{budget.effective_bytes / 2**30:.2f} GiB" if budget is not None else "off"
-        features = ("V7 dynamic footholds and wheel path risk | " if args.dynamic_footholds
+        features = ("V8 first-hit risk with gated action feedback | " if args.risk_warmup
+                    else "V7 dynamic footholds and wheel path risk | " if args.dynamic_footholds
                     else "V6 ToF foothold collision probability | " if args.collision_probability
                     else "V5 ToF foothold memory | " if args.foothold_memory
                     else "V4 ToF 3x9 | " if args.spatial_toys else "")
@@ -924,6 +952,12 @@ def run(args, server=False):
             wall_begin = time.perf_counter()
             if args.engine != "mujoco":
                 stream.envs.iteration = iteration
+            # Freeze alpha through collection and all replay epochs, including OOM retries.
+            if gate is not None:
+                # A successful segment can keep its old field until a physical
+                # reset. Track lanes at rollout start, before step_arrays mutates them.
+                generation = course.generation
+                current = stream.tracker.generation == generation
             planned_width = args.batch_envs
             stable_batch = iteration > start + 1 and (tuner is None or tuner.finished)
             try:
@@ -961,6 +995,12 @@ def run(args, server=False):
                 # Adam has consumed the gradients. Do not carry them into the next
                 # rollout or hide their size inside the next PPO baseline.
                 optimizer.zero_grad(set_to_none=True)
+            if gate is not None:
+                same = generation == course.generation and current.any()
+                subset = {}
+                if same and not current.all() and course.level >= 1 and iteration > SETTINGS["warmup"]:
+                    from .risk_warmup import current_cohort
+                    subset = current_cohort(batch, current)
             del initial, batch  # Free rollout storage before collecting the next one.
             finish = time.perf_counter()
             samples += args.num_envs * args.steps
@@ -1003,6 +1043,10 @@ def run(args, server=False):
             if args.vision_dr == "v25":
                 vision_steps += args.steps
                 metrics.update(vision_control_steps=vision_steps, vision_ramp=vision_dr.v25_progress(vision_steps))
+            if gate is not None:
+                metrics["risk_gate_envs"] = int(current.sum()) if same else 0
+                metrics.update(gate.update(iteration, course.level if same else None, {**metrics, **subset}))
+                model.risk_alpha = training["risk_alpha"] = gate.alpha
             # Validate before touching a good checkpoint.
             line = json.dumps(dict(iteration=iteration, **metrics), allow_nan=False)
             archive = args.archive_every and iteration % args.archive_every == 0
@@ -1016,6 +1060,8 @@ def run(args, server=False):
                 pending = dict(iteration=iteration, profile=model.profile, training=training, env=saved_env,
                                total_samples=samples, curriculum=course.state() if course else None,
                                **randomization)
+                if gate is not None:
+                    pending["risk_gate"] = gate.snapshot()
                 if due:
                     state = checkpoint(pending)
                     pending = None
@@ -1053,10 +1099,10 @@ def main(argv=None):
                          "deploy and V25, 50000 updates.")
     args = p.parse_args(argv)
     if (args.precision_walk or args.precision_walk_v2 or args.precision_walk_v3
-            or args.spatial_toys or args.foothold_memory or args.collision_probability or args.dynamic_footholds):
+            or args.spatial_toys or args.foothold_memory or args.collision_probability or args.dynamic_footholds or args.risk_warmup):
         args.fmn_toys = True
         if args.out == p.get_default("out"):
-            suffix = ("-v7" if args.dynamic_footholds else "-v6" if args.collision_probability
+            suffix = ("-v8" if args.risk_warmup else "-v7" if args.dynamic_footholds else "-v6" if args.collision_probability
                       else "-v5" if args.foothold_memory
                       else "-v4" if args.spatial_toys
                       else "-v3" if args.precision_walk_v3

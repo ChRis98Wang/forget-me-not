@@ -2,6 +2,8 @@
 
 ## 全向精准落足 · 本地 4090
 
+V8 用 `precision-walk-v8` 从零启动，保留 V7 奖励、动态网格、轮迹和倒走课程。按[首碰风险与慢启动](PRECISION_WALK.md)检查新帧上的整机首碰预测、接入窗口和同权重消融。只恢复同版存档，保留已有训练。后轮轴仍为被动阻尼，配对干预仅用于离线 MuJoCo。
+
 V7 独立入口 `precision-walk-v7`。按[动态落足和倒走课程](PRECISION_WALK.md)先做 `lab smoke precision-walk-v7`，再从空目录用 `--fresh`、L0、256 × 64、20 GiB 软预算验证实际规模，续训只用同版存档。V5、V6 原样保留。用 `eval-precision --audit-footholds` 在同一轨迹比较固定与动态覆盖，分开报告覆盖率、首碰前预警与双程无碰通过率。后轮轴保持被动阻尼。
 
 V6 用 `precision-walk-v6` 从零训练。独立空目录，首次 `--fresh`，L0、256 × 64、20 GiB 软预算。只续训本次 V6 存档。按[精准落足说明](PRECISION_WALK.md)核对几何概率、历史回查、200 ms 物理接触预测与真实无碰成功率，分开报告。保留已有 V3–V5。

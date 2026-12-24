@@ -334,6 +334,10 @@ class T1Env:
         limb_touch = getattr(self, "limb_toy_touch", None)
         if limb_touch is not None:
             limb_touch.fill(False)
+        # Optional counterfactual simulation audit. FL, FR, RL, RR, then all other links.
+        peaks = getattr(self, "tick_toy_peaks", None)
+        if peaks is not None:
+            peaks.fill(0.)
         if self.dr is None:
             d.ctrl[:] = issued
         else:
@@ -363,6 +367,9 @@ class T1Env:
                     index = self._toys[terrain]
                     magnitude = np.linalg.norm(force[:3])
                     toy_forces[index] = max(toy_forces[index], magnitude)
+                    if peaks is not None:
+                        group = self._foot.get(limb, 4)
+                        peaks[group] = max(peaks[group], magnitude)
                     if limb_touch is not None and limb in self._foot and magnitude > challenges.TOY_THRESHOLD:
                         limb_touch[self._foot[limb]] = True
                 elif limb in self._foot:

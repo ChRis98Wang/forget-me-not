@@ -26,6 +26,8 @@ TRACK_FIELDS = ("query_centres_xy_m", "wheel_path_xy_m", "wheel_track_scores", "
 def _track_metadata(metadata, offsets):
     frame = "base heading at query_time_s, +X forward and +Y left"
     for key in ("foothold_scores", "risk_probability", "risk_memory"):
+        if key not in metadata:
+            continue
         spec = metadata[key]
         spec["nominal_anchors_xy_m"] = spec.pop("anchors_xy_m")
         spec.update(centres_key="query_centres_xy_m", frame=frame)
@@ -123,11 +125,16 @@ class Recorder:
                 # decision, before any new environment step or slot change.
                 policy, state = self.controller.policy, self.controller.memory
                 self.risk = policy.held_risk(state)[0].detach().cpu().numpy().copy()
-                self.risk_memory = policy.held_risk_memory(state)[0].detach().cpu().numpy().copy()
+                if not getattr(policy, "risk_warmup", False):
+                    self.risk_memory = policy.held_risk_memory(state)[0].detach().cpu().numpy().copy()
                 self.contact = policy.held_contact_risk(state)[0].detach().cpu().numpy().copy()
                 if self.args.data:
                     self.rows["risk_probability"].append(self.risk)
-                    self.rows["risk_memory"].append(self.risk_memory)
+                    if getattr(policy, "risk_warmup", False):
+                        first = policy.held_first_risk(state)[0].detach().cpu().numpy().copy()
+                        self.rows["first_risk_probability"].append(first)
+                    if self.risk_memory is not None:
+                        self.rows["risk_memory"].append(self.risk_memory)
                     self.rows["contact_probability"].append(self.contact)
                 if getattr(policy, "dynamic_footholds", False):
                     # Save the decision pose once. Held frames keep their original world locations.
@@ -207,7 +214,18 @@ class Recorder:
                                 channels=["P(planar clearance <= 0 m)", "P(planar clearance < 0.01 m)"],
                                 target="candidate footprint vs toy geometry", display_channel=0)
                     metadata["risk_probability"] = dict(grid, source="held_actor_prediction")
-                    metadata["risk_memory"] = dict(grid, source="aligned_prior_slots", unknown=-1.)
+                    if getattr(controller.policy, "risk_warmup", False):
+                        metadata.update(risk_warmup=True, risk_alpha=controller.policy.risk_alpha)
+                        metadata["risk_probability"]["display_channel"] = [0, 1]
+                        metadata["first_risk_probability"] = dict(
+                            axes=["frame_index", "bin"], source="held_actor_prediction", range=[0., 1.],
+                            bins=["--", "-+", "+-", "++"], signs="FL, FR hip roll PPO innovations before clipping",
+                            target="first whole-robot toy hit by min(horizon, segment end)", calibrated=False,
+                            validity="only at segment starts or on still collision-free segments",
+                            assignment="training-only stochastic policy; deterministic play selects no bin",
+                            horizon_ticks=COLLISION_METADATA["contact_horizon_ticks"])
+                    else:
+                        metadata["risk_memory"] = dict(grid, source="aligned_prior_slots", unknown=-1.)
                     metadata["contact_probability"] = dict(
                         axes=["frame_index", "leg"], legs=gait.LEGS, range=[0., 1.],
                         source="held_actor_prediction", target="any sole or wheel contact with a toy",
@@ -270,9 +288,11 @@ def main(argv=None):
         args.level = (ckpt.get("curriculum") or {}).get("level")
     levels = ev.V3_LEVELS if config.get("walk_reward_v3") else ev.LEVELS
     if not config.get("precision_walk") or config.get("camera") != "tof_v25" or args.level not in levels:
-        p.error("Expected V25 precision walk with L4..9 or V3-V7 with L0..9")
+        p.error("Expected V25 precision walk with L4..9 or V3-V8 with L0..9")
     args.localization = ev.localization_mode(args.localization, config, args.dr_preset)
     controller = ev.T1Controller.from_checkpoint(args.checkpoint)
+    if controller.policy.risk_warmup:
+        args.risk_alpha = controller.policy.risk_alpha
     for path in (args.video, args.data):
         if path:
             path.parent.mkdir(parents=True, exist_ok=True)

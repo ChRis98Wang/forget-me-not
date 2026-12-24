@@ -125,26 +125,28 @@ def _footholds(draw, scores):
         draw.text((x+11, 695), title, font=_font(12), fill=INK, anchor="lm")
 
 
-def _risk_panel(draw, current, memory, contact):
-    """Compare channel 0 at identical candidate positions. Up is +X and left is +Y."""
+def _risk_panel(draw, current, memory, contact, alpha=None):
+    """V8 shows current overlap and clearance. Older actors compare overlap over time."""
     draw.line((1280, 52, 1280, 796), fill="#284354")
 
     def text(x, y, label, size=14, color=INK, anchor="lm"):
         draw.text((x, y), label, font=_font(size), fill=color, anchor=anchor)
 
     text(1296, 26, "03   Foothold risk", 19, MINT)
-    text(1296, 62, "P(footprint overlap)", 16)
+    text(1296, 62, "P(footprint overlap)" if alpha is None else f"V8 risk gate   {alpha:.1%}", 16)
     text(1465, 62, "2 cm", 15, SUB)
     draw.polygon([(1514, 54), (1509, 62), (1519, 62)], fill=INK)
     draw.line((1514, 61, 1514, 68), fill=INK, width=2)
     unknown = "#384956"
     draw.rectangle((1298, 81, 1310, 93), fill=unknown, outline=SUB)
-    text(1317, 87, "No history", 14, SUB)
+    text(1317, 87, "No history" if alpha is None else "Unknown", 14, SUB)
     draw.rectangle((1419, 81, 1431, 93), outline=INK, width=2)
     text(1438, 87, "Center", 14, SUB)
     # Shared linear scale. A missing history entry is distinct from 0% risk.
-    for start, title, data in ((105, "Current", current), (390, "FMN history", memory)):
-        tiles = data[:, ::-1, ::-1, 0]
+    panels = ((105, "Current", current, 0), (390, "FMN history", memory, 0)) if alpha is None else (
+        (105, "Overlap", current, 0), (390, "Gap < 1 cm", current, 1))
+    for start, title, data, channel in panels:
+        tiles = data[:, ::-1, ::-1, channel]
         known = (tiles >= 0.) & (tiles <= 1.)
         draw.rounded_rectangle((1296, start, 1520, start+272), radius=8, fill="#102635")
         text(1310, start+19, title, 16, MINT)
@@ -179,13 +181,13 @@ def _risk_panel(draw, current, memory, contact):
         text(x, 775, value, 13, INK, "mm")
 
 
-def _track_panel(draw, tracks, now):
+def _track_panel(draw, tracks, now, version="V7"):
     """All plan views are in the held query frame, with +Y on the left."""
     def text(x, y, label, size=14, color=INK, anchor="lm"):
         draw.text((x, y), label, font=_font(size), fill=color, anchor=anchor)
 
     draw.line((1536, 52, 1536, 796), fill="#284354")
-    text(1552, 26, "04   Motion preview   /   V7", 19, MINT)
+    text(1552, 26, f"04   Motion preview   /   {version}", 19, MINT)
     text(1552, 62, "Dynamic grids", 16)
     age_ms = (now - tracks["query_time_s"])*1000
     text(1904, 62, f"Query age   {age_ms:.0f} ms", 14, SUB, "rm")
@@ -340,9 +342,9 @@ class Canvas:
         if footholds is not None:
             _footholds(draw, footholds)
         if risk is not None:
-            _risk_panel(draw, risk, risk_memory, contact)
+            _risk_panel(draw, risk, risk_memory, contact, getattr(args, "risk_alpha", None))
         if tracks is not None:
-            _track_panel(draw, tracks, now)
+            _track_panel(draw, tracks, now, "V8" if hasattr(args, "risk_alpha") else "V7")
         text(20, 747, f"WAYPOINT    {error:.2f} m    /    {math.degrees(bearing):+.1f} deg", MINT, 19)
         text(421, 747, f"Goal radius {RADIUS:.2f} m", SUB)
         text(643, 747, "Arrow = goal yaw", GOLD)

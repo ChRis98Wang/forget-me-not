@@ -206,6 +206,7 @@ class Stream:
 @torch.no_grad()
 def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
     """In compact mode return depth_frames [frames, env, H, W] instead of dense depth."""
+    warmup = getattr(model, "risk_warmup", False)
     initial = stream.state.detach()
     data, time_limits = [], []
     cfg = stream.tracker.config
@@ -282,6 +283,9 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
         raw = dist.sample()
         # Keep the pre-clipping Gaussian variable for likelihood ratios.
         action = raw.clamp(-1, 1)
+        if warmup:
+            # Training labels only. Snapshot before a segment can end/reset.
+            clean = ~stream.envs.state["dirty"]
         if timer:
             timer.mark("policy")
         if stream.engine != "mujoco":
@@ -330,6 +334,8 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
             stream.obs = _device_obs(rows, device)
         data.append(dict(**obs, raw=raw, choice=choice, old_logp=dist.log_prob(raw).sum(-1),
                          target_step=target_step, **info))
+        if warmup:
+            data[-1].update(clean_start=clean, roll_mean=mean[:, :6:3])
         if model.fmn_toys:
             data[-1].update(value=v, critic_choice=critic_choice)
             if done.any():
@@ -373,12 +379,21 @@ def collect(model, stream, steps, *, compact=False, kv_budget=None, timer=None):
             if model.collision_probability:
                 # Score the actual forecasts collected before this PPO update.
                 # Only prior observations need to be replayed across epochs.
-                pair = measured[..., :2*model.risk_dim].unflatten(-1, (2, model.foothold_dim, 2))
-                batch["risk_frames"], batch["risk_memory_frames"] = pair.unbind(-3)
-                start = 2*model.risk_dim
+                start = model.risk_recorded_dim
+                if warmup:
+                    from . import first_hit
+                    batch["risk_frames"] = measured[..., :start].unflatten(-1, (model.foothold_dim, 2))
+                    batch["first_frames"] = measured[..., start+model.contact_dim:start+model.motion_dim]
+                    batch["first_bin"] = first_hit.assignment(batch["raw"], batch.pop("roll_mean"))
+                    batch["first_target"], batch["first_valid"] = first_hit.targets(
+                        batch.pop("clean_start"), batch["toy_first_hit"],
+                        batch["segment_done"] | batch["done"], batch["numeric_reset"])
+                else:
+                    pair = measured[..., :start].unflatten(-1, (2, model.foothold_dim, 2))
+                    batch["risk_frames"], batch["risk_memory_frames"] = pair.unbind(-3)
                 batch["contact_frames"] = measured[..., start:start+model.contact_dim]
                 if model.dynamic_footholds:
-                    start += model.contact_dim
+                    start += model.motion_dim
                     tracks = measured[..., start:start+model.track_dim]
                     batch["track_frames"] = tracks[..., :-14]
                     batch["sweep_frames"] = tracks[..., -14:]
@@ -594,7 +609,13 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
                 valid = schedule.valid & batch["contact_valid"][idx]
                 motion = out["motion_logits"]
                 if model.dynamic_footholds:
-                    motion, sweep = motion.split((4, 14), dim=-1)
+                    motion, sweep = motion.split((model.motion_dim, 14), dim=-1)
+                    if model.risk_warmup:
+                        from . import first_hit
+                        motion, first = motion.split((model.contact_dim, model.first_risk_dim), dim=-1)
+                        first_loss = first_hit.loss(first, batch, schedule)
+                        loss = loss + .1*first_loss
+                        stats["first200_loss"] = first_loss
                     # Geometric sweep, including inter-sample motion. These
                     # labels exist even when the rollout ends on this frame.
                     target = batch["sweep_clearance"][idx] < .01
@@ -612,6 +633,7 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
 _REPLAY_KEYS = ("fresh", "done", "proprio", "command", "height", "velocity", "pose",
                 "target_step", "depth_frames", "relief_frames", "foothold_frames", "risk_memory_frames",
                 "track_frames", "sweep_clearance", "contact_target", "contact_valid", "depth", "choice", "critic_choice",
+                "first_bin", "first_target", "first_valid",
                 "critic_initial", "raw", "adv", "returns", "old_logp", "toy_events", "clearance")
 
 
@@ -778,13 +800,17 @@ def update(model, optimizer, initial, batch, epochs, batch_envs=None, *, packed=
         if model.collision_probability:
             from . import risk_metrics
             stats.update(risk_metrics.diagnostics(batch["risk_frames"].transpose(0, 1), schedule.valid, labels))
-            prior = batch["risk_memory_frames"].transpose(0, 1)
-            available = (prior[..., 0] >= 0.) & schedule.valid[..., None] & labels.isfinite()
-            stats["risk_memory_known"] = available.sum()
-            stats["risk_memory_coverage"] = available.sum() / stats["collision_candidates"].clamp_min(1)
-            err = prior[..., 0] - (labels <= 0.).float()
-            stats["risk_memory_error_sum"] = torch.where(available, err.square(), 0.).sum()
-            stats["risk_memory_brier"] = stats["risk_memory_error_sum"] / available.sum().clamp_min(1)
+            if model.risk_warmup:
+                from . import first_hit
+                stats.update(first_hit.diagnostics(batch, schedule))
+            else:
+                prior = batch["risk_memory_frames"].transpose(0, 1)
+                available = (prior[..., 0] >= 0.) & schedule.valid[..., None] & labels.isfinite()
+                stats["risk_memory_known"] = available.sum()
+                stats["risk_memory_coverage"] = available.sum() / stats["collision_candidates"].clamp_min(1)
+                err = prior[..., 0] - (labels <= 0.).float()
+                stats["risk_memory_error_sum"] = torch.where(available, err.square(), 0.).sum()
+                stats["risk_memory_brier"] = stats["risk_memory_error_sum"] / available.sum().clamp_min(1)
             idx = schedule.frame_t, schedule.rows
             if model.dynamic_footholds:
                 stats.update(risk_metrics.dynamic_diagnostics(batch, schedule, model.foot_centres))

@@ -145,9 +145,10 @@ def lookup(actor, memory, bank, step, rows, geometry, *, risk=False, tracks=None
     reliability = (valid & (quality > 0.)) * torch.exp2(-age/160.)
     result = (read(bank, rows, poses, reliability, geometry),
               retention(quality, poses, valid, age, actor.long_term_length))
-    if risk:
+    if risk or tracks is not None:
         from .collision_risk import recall
-        prior = recall(bank, rows, poses, valid, age, geometry)
+        # V8 needs the measured wheel samples, but has no forecast fields in a slot.
+        prior = recall(bank, rows, poses, valid, age, geometry) if risk else None
         if tracks is not None:
             return (*result, prior, read(bank, rows, poses, reliability, geometry, tracks=tracks))
         return (*result, prior)

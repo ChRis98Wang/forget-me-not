@@ -169,12 +169,15 @@ def check_smoke(task, out):
     if (cfg["engine"], env["terrain"], env["command_mode"], env["camera"], env["vision_dr"]) != (
             "isaaclab", terrain, mode, "tof_v25", "v25"):
         raise ValueError(f"Unexpected environment for {task} in {out}")
-    v7 = task == "precision-walk-v7"
+    v8 = task == "precision-walk-v8"
+    v7 = v8 or task == "precision-walk-v7"
     v6 = v7 or task == "precision-walk-v6"
     v5 = v6 or task == "precision-walk-v5"
     v4 = v5 or task == "precision-walk-v4"
     v3 = v4 or task == "precision-walk-v3"
     walk = v3 or task in ("precision-walk", "precision-walk-v2")
+    if cfg.get("risk_warmup", False) != v8:
+        raise ValueError(f"Unexpected risk warmup setting for {task} in {out}")
     if cfg.get("dynamic_footholds", False) != v7 or env.get("walk_reward_v7", False) != v7:
         raise ValueError(f"Unexpected dynamic foothold settings for {task} in {out}")
     if cfg.get("collision_probability", False) != v6:
@@ -221,6 +224,15 @@ def check_smoke(task, out):
     if len(rows) != 2 or not checkpoint.is_file() or not checkpoint.stat().st_size:
         raise ValueError(f"Incomplete two-update smoke run in {out}")
     for i, row in enumerate(rows, 1):
+        if v8:
+            if row.get("risk_alpha") != 0. or row.get("risk_memory_known", 0) != 0:
+                raise ValueError(f"Expected risk warmup without risk readback at update {i} in {out}")
+            bins = [row.get(f"first200_bin{k}_n", -1) for k in range(4)]
+            if (row.get("first200_invalid") != 0 or min(bins) < 0 or sum(bins) != row.get("first200_candidates")
+                    or not 0 < sum(bins) <= row["camera_frames"]
+                    or not 0. <= row.get("first200_brier", -1.) <= 1.
+                    or not 0. <= row.get("first200_loss", -1.) < math.inf):
+                raise ValueError(f"Expected factual first-hit predictions at update {i} in {out}")
         if v7:
             required = ("return_steps", "return_dirty_arrivals", "return_timeouts", "return_falls",
                         "return_outside", "wheel_sweep_loss")
@@ -276,7 +288,8 @@ def main():
     check = commands.add_parser("check-smoke", help="validate an isolated T1 smoke run")
     check.add_argument("task", choices=("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2",
                                         "precision-walk-v3", "precision-walk-v4", "precision-walk-v5",
-                                        "precision-walk-v6", "precision-walk-v7", "stairs-velocity", "toys-velocity"))
+                                        "precision-walk-v6", "precision-walk-v7", "precision-walk-v8",
+                                        "stairs-velocity", "toys-velocity"))
     check.add_argument("out", type=Path)
     args = parser.parse_args()
     if args.command == "check-smoke":

@@ -293,11 +293,11 @@ def main(argv=None):
     p.add_argument("--level", type=int, choices=V3_LEVELS)
     p.add_argument("--localization", choices=("auto", "uwb", "ideal"), default="auto")
     p.add_argument("--audit-footholds", action="store_true",
-                   help="Pair fixed and V7 grid coverage on the same trajectory without changing actions")
+                   help="Pair fixed and V7/V8 grid coverage on the same trajectory without changing actions")
     p.add_argument("--foothold-mode", choices=("full", "attention", "off"), default="full",
-                   help="V5-V7. attention removes the retention bonus, off also masks foothold and track scores")
-    p.add_argument("--risk-mode", choices=("full", "current", "off"), default="full",
-                   help="V6/V7. current masks spatial risk readback. off masks all risk embeddings")
+                   help="V5-V8. attention removes the retention bonus, off also masks foothold and track scores")
+    p.add_argument("--risk-mode", choices=("full", "current", "pooled", "off"), default="full",
+                   help="V6-V8. current masks spatial readback, pooled averages V8 action groups, off masks the risk embedding")
     p.add_argument("--depth-mode", choices=("normal", "far"), default="normal",
                    help="far replaces every frame with no-return depth, preserving its timing")
     p.add_argument("--dr-preset", choices=domain.PRESETS, default="deploy", help="Physical and localization DR")
@@ -313,14 +313,16 @@ def main(argv=None):
     level = args.level if args.level is not None else (ckpt.get("curriculum") or {}).get("level")
     levels = V3_LEVELS if env.get("walk_reward_v3") else LEVELS
     if not env.get("precision_walk") or env.get("camera") != "tof_v25" or level not in levels:
-        p.error("Expected V25 precision walk with L4..9 or V3-V7 with L0..9")
+        p.error("Expected V25 precision walk with L4..9 or V3-V8 with L0..9")
     mode = localization_mode(args.localization, env, args.dr_preset)
     controller = T1Controller.from_checkpoint(args.checkpoint)
     if args.foothold_mode != "full" and not controller.policy.foothold_memory:
-        p.error("--foothold-mode ablations require a V5, V6 or V7 checkpoint")
+        p.error("--foothold-mode ablations require a V5-V8 checkpoint")
     controller.policy.foothold_mode = args.foothold_mode
     if args.risk_mode != "full" and not controller.policy.collision_probability:
-        p.error("--risk-mode ablations require a V6 or V7 checkpoint")
+        p.error("--risk-mode ablations require a V6-V8 checkpoint")
+    if args.risk_mode == "pooled" and not controller.policy.risk_warmup:
+        p.error("--risk-mode pooled requires a V8 checkpoint")
     controller.policy.risk_mode = args.risk_mode
     import warp as wp
     if hasattr(wp, "LOG_WARNING"):
@@ -336,6 +338,7 @@ def main(argv=None):
                         speed_mps=.2, radius_m=RADIUS, physics="native_mujoco_cpu",
                         camera="warp_cpu_v25_full_ramp", enhanced=controller.enhanced_tof,
                         risk_mode=args.risk_mode if controller.policy.collision_probability else None,
+                        risk_alpha=controller.policy.risk_alpha if controller.policy.risk_warmup else None,
                         foothold_mode=args.foothold_mode if controller.policy.foothold_memory else None,
                         localization=mode, depth_mode=args.depth_mode, round_trip=args.round_trip,
                         audit_footholds=args.audit_footholds))

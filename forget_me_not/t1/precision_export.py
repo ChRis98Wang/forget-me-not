@@ -63,6 +63,9 @@ def export(checkpoint, out):
     if training.get("dynamic_footholds"):
         payload["deployment"] = "t1_precision_dynamic_v1"
         payload["training"]["dynamic_footholds"] = True
+    if controller.policy.risk_warmup:
+        payload["deployment"] = "t1_precision_warmup_v1"
+        payload["training"].update(risk_warmup=True, risk_alpha=controller.policy.risk_alpha, first_risk_version=1)
     if "toy_objective" in training:
         payload["training"]["toy_objective"] = training["toy_objective"]
     out.parent.mkdir(parents=True, exist_ok=True)

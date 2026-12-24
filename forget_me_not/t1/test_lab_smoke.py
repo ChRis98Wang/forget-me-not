@@ -168,6 +168,39 @@ class LabSmoke(unittest.TestCase):
                          ("paper", 256, 64, 4, 2))
         self.assertEqual((args.level_floor, tiny.cuda_budget_gib, args.cuda_budget_gib), (0, 20, 20))
 
+    def test_v8_uses_v7_task_with_separate_warmup_run(self):
+        args, cfg = self.launch("precision-walk-v8", "--fresh")
+        tiny, short = self.launch("smoke", "precision-walk-v8")
+        old, previous = self.launch("precision-walk-v7", "--fresh")
+        self.assertEqual(cfg, short)
+        self.assertEqual(cfg, previous)
+        self.assertFalse(old.risk_warmup)
+        self.assertTrue(args.risk_warmup and tiny.risk_warmup and args.dynamic_footholds)
+        self.assertTrue(args.collision_probability and args.foothold_memory and args.spatial_toys)
+        self.assertEqual(args.out, Path("runs/t1_lab31_precision-walk-v8"))
+        self.assertEqual((args.profile, args.num_envs, args.steps, args.epochs, args.minibatches),
+                         ("paper", 256, 64, 4, 2))
+        self.assertEqual((args.level_floor, tiny.cuda_budget_gib, args.cuda_budget_gib), (0, 20, 20))
+
+    def test_v8_version_guards(self):
+        from .collision_risk import COLLISION_METADATA
+        from .test_foothold_launch import configure
+
+        v7, v8 = "--precision-walk-v7", "--precision-walk-v8"
+        old = dict(training=dict(foothold_memory=True, dynamic_footholds=True, **COLLISION_METADATA),
+                   env=dict(walk_reward_v7=True))
+        new = dict(old, training=dict(old["training"], risk_warmup=True, risk_alpha=0.))
+        with self.assertRaisesRegex(ValueError, "single"):
+            configure(v7, v8)
+        for flag, saved in ((v7, new), (v8, old)):
+            with self.assertRaisesRegex(ValueError, "V8"):
+                configure(flag, "--resume", "other.pt", saved=saved)
+            with self.assertRaisesRegex(ValueError, "init-from"):
+                configure(flag, "--init-from", "other.pt", saved=saved)
+        args = runner.parser(True).parse_args([v8, "--out", str(self.root)])
+        with self.assertRaisesRegex(ValueError, "fresh"):
+            runner.run(args, server=True)
+
     def test_original_probe_and_graph_override(self):
         a, cfg = self.launch("smoke", "--no-lab-graph")
         self.assertFalse(a.lab_graph)
@@ -180,7 +213,7 @@ class LabSmoke(unittest.TestCase):
     def test_check_uses_training_config_and_both_metric_rows(self):
         for task in ("bridge", "toys", "toys-fmn", "precision-walk", "precision-walk-v2",
                      "precision-walk-v3", "precision-walk-v4", "precision-walk-v5", "precision-walk-v6",
-                     "precision-walk-v7"):
+                     "precision-walk-v7", "precision-walk-v8"):
             a, cfg = self.launch("smoke", task)
             manifest = dict(vars(a), env=cfg, tof_sampling=depth.sampling_info(cfg["camera"]))
             if a.fmn_toys:
@@ -222,6 +255,10 @@ class LabSmoke(unittest.TestCase):
                         row.update(collision_brier=.04, margin_brier=.05, collision_candidates=196*12,
                                    collision_invalid=0, contact200_candidates=32, contact200_invalid=0,
                                    contact200_brier=.08, contact200_loss=.2)
+                    if a.risk_warmup:
+                        row.update(risk_alpha=0., first200_invalid=0, first200_candidates=8,
+                                   first200_brier=.03, first200_loss=.15,
+                                   **{f"first200_bin{k}_n": 2 for k in range(4)})
                     if a.dynamic_footholds:
                         row.update(return_steps=0, return_dirty_arrivals=0, return_timeouts=0, return_falls=0,
                                    return_outside=0, wheel_sweep_loss=.1, wheel_sweep_brier=.02,
@@ -237,6 +274,21 @@ class LabSmoke(unittest.TestCase):
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f"PASS T1 Lab | {task} | waypoint", result.stdout)
+            if a.risk_warmup:
+                rows[1].pop("risk_alpha")
+                self.assertNotEqual(check().returncode, 0)
+                rows[1]["risk_alpha"] = 1.
+                self.assertNotEqual(check().returncode, 0)
+                rows[1]["risk_alpha"] = 0.
+                rows[1]["risk_memory_known"] = 1
+                self.assertNotEqual(check().returncode, 0)
+                rows[1].pop("risk_memory_known")
+                rows[1]["first200_bin2_n"] = 0
+                self.assertNotEqual(check().returncode, 0)
+                rows[1]["first200_bin2_n"] = 2
+                (a.out / "config_0.json").write_text(json.dumps(dict(manifest, risk_warmup=False), default=str))
+                self.assertNotEqual(check().returncode, 0)
+                (a.out / "config_0.json").write_text(json.dumps(manifest, default=str))
             if a.dynamic_footholds:
                 for key in ("return_steps", "wheel_sweep_queries", "wheel_sweep_brier", "wheel_sweep_loss"):
                     value = rows[1].pop(key)
