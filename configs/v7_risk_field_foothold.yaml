@@ -1,0 +1,43 @@
+# feat/v7-risk-field-foothold configuration (ChRis98Wang/forget-me-not)
+branch: "feat/v7-risk-field-foothold"
+base_architecture: "fmn_v7_pruned"
+
+pruning:
+  enable_v8_hip_roll_head: false
+  enable_v8_seven_gate_alpha: false
+  enable_hard_4x7x7_footprint_safe: false
+  enable_4_veto_tof_compression: false
+  fmn_recent_slots: 16
+  fmn_long_slots: 16
+
+risk_field:
+  x_bounds_m: [-0.36, 0.92]
+  y_bounds_m: [-0.48, 0.48]
+  resolution_m: 0.04
+  shape: [32, 24]
+  edt_r0_m: 0.015
+  edt_sigma_m: 0.035
+  evidence_ttl_s: 2.4
+  front_foot_kernel: [3, 3]
+  rear_wheel_kernel: [5, 3]
+  rear_sweep_horizons_s: [0.04, 0.12]
+  loss_weight_soft_bce: 0.02
+  detach_for_policy: true
+  zero_init_residual: true
+  perception_warmup_iters: 200
+
+curriculum:
+  toy_counts: [4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96]
+  goal_x_m: 3.27
+  arrival_x_m: 3.12
+  progressive_dr: true
+  deploy_physical_dr: true
+  v25_visual_dr: true
+
+evaluation:
+  eval_seeds: [780001, 780002, 780003]
+  drift_levels_m: [0.0, 0.02, 0.05]
+  collision_force_threshold_n: 0.5
+  collision_debounce_s: 0.020
+  light_touch_max_events: 2
+  light_touch_max_peak_n: 60.0
