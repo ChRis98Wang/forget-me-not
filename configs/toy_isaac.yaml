@@ -1,0 +1,163 @@
+# LoNG-Risk-Foothold configuration (ChRis98Wang/forget-me-not -> feat/long-risk-foothold)
+branch: "feat/long-risk-foothold"
+
+task:
+  id: "LoNG-Toy-T1-v0"
+  mode: "fan_oneway"
+  goal_x_m: 3.27
+  arrival_x_m: 3.12
+  fan_fov_deg: 112.0
+  zone_x_min_m: 0.45
+  zone_x_max_m: 3.05
+  zone_y_half_m: 0.55
+  max_toy_boxes: 96
+  toy_height_min_m: 0.025
+  toy_height_max_m: 0.067
+  toy_half_xy_min_m: 0.035
+  toy_half_xy_max_m: 0.095
+  start_clear_radius_m: 0.55
+  goal_clear_radius_m: 0.55
+
+scene:
+  name: "curriculum"
+  layout_seed: 2026
+  lane_spacing_m: 16.0
+  physics_hz: 400
+  backend: "newton_mjwarp"
+  njmax: 400
+  camera_name: "tof_main"
+  depth_mode: "axial"
+
+grid:
+  shape: [40, 30]
+  resolution_m: 0.03
+  x_bounds_m: [-0.36, 0.84]
+  y_bounds_m: [-0.45, 0.45]
+
+decoder:
+  dual_channel_risk_field: true
+  edge_threshold_m: 0.015
+  hazard_threshold_m: 0.030
+  edt_r0_m: 0.015
+  edt_sigma_m: 0.035
+  risk_field_loss_weight: 1.0
+  front_foot_kernel: [3, 3]
+  rear_wheel_kernel: [5, 3]
+  actor_12d_risk_grad_injection: true
+  detach_for_actor: true
+  zero_init_residual: true
+
+curriculum:
+  toy_counts: [4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96]
+  start_level: 0
+  min_window_episodes: 2048
+  consecutive_windows_promote: 2
+  consecutive_windows_demote: 2
+  demote_rate_threshold: 0.20
+  progressive_timeout: true
+  fixed_timeout_s: 18.0
+  strict_zero_collision: false
+
+domain_randomization:
+  progressive_dr: true
+  vision_seed_mode: "layout"
+  physical:
+    profile: "deploy"
+    weak_scale: 0.20
+    sliding_friction: [0.30, 1.50]
+    rolling_friction: [0.005, 0.030]
+    contact_damping_ratio: [0.75, 1.10]
+    link_mass_scale: [0.90, 1.10]
+    link_inertia_scale: [0.90, 1.10]
+    base_added_mass_kg: [-0.50, 1.00]
+    base_com_offset_m: [-0.005, 0.005]
+    kp_base: 80.0
+    kd_base: 4.0
+    effort_limit_nm: 32.0
+    kp_scale: [0.80, 1.20]
+    kd_scale: [0.80, 1.20]
+    motor_strength_scale: [0.90, 1.20]
+    pd_pos_bias_rad: [-0.01, 0.01]
+    armature_scale: [0.80, 1.20]
+    joint_damping: [0.0, 0.04]
+    joint_friction: [0.0, 0.08]
+    init_joint_offset_rad: [-0.07, 0.07]
+    init_wheel_vel_rad_s: [-2.0, 2.0]
+    action_delay_ms: [0, 8, 12, 16, 20]
+    feedback_delay_ms: [0, 20]
+    gyro_bias_rad_s: 0.015
+    gyro_noise_rad_s: 0.025
+    gravity_xy_bias: 0.010
+    gravity_xy_noise: 0.006
+    joint_pos_bias_rad: 0.005
+    joint_pos_noise_rad: 0.005
+    joint_vel_noise_rad_s: 0.10
+    waypoint_xy_bias_m: 0.02
+    waypoint_yaw_bias_deg: 2.0
+    push_first_s: [1.0, 2.0]
+    push_interval_s: 3.0
+    push_duration_s: 0.10
+    push_force_xy_n: 15.0
+    push_force_z_n: [0.0, 25.0]
+    push_torque_xyz_nm: [2.5, 2.5, 1.5]
+  visual:
+    profile: "v25"
+    ramp_control_steps: 30000
+    extrinsic_xyz_m: 0.003
+    extrinsic_rpy_deg: [2.0, 3.0, 2.0]
+    light:
+      depth_scale_err: 0.01
+      range_noise_max_m: 0.030
+      drop_prob_max: 0.015
+      hole_area_max: 0.020
+      delay_ms: [40, 60]
+    heavy:
+      depth_scale_err: 0.02
+      range_noise_max_m: 0.050
+      drop_prob_max: 0.030
+      hole_area_max: 0.040
+      delay_ms: [40, 60, 80, 100, 120]
+
+reward:
+  collision_force_threshold_n: 0.5
+  collision_debounce_s: 0.020
+  light_touch_max_events: 2
+  light_touch_max_peak_n: 60.0
+  collision_event_penalty: 0.25
+  collision_log_peak_weight: 0.20
+  collision_duration_weight: 0.50
+  proximity_warn_dist_m: 0.24
+  proximity_peak_dist_m: 0.06
+  proximity_weight: 0.60
+  foothold_edt_shaping_weight: 0.35
+  light_touch_bonus: 2.0
+  zero_collision_bonus: 20.0
+  route_guard_enabled: true
+  route_guard_free_half_m: 0.14
+  route_guard_clip: 0.12
+  terminate_on_toy_contact: false
+
+ppo:
+  gamma_stab: 0.95
+  lam_stab: 0.95
+  gamma_nav: 0.997
+  lam_nav: 0.97
+  epochs: 5
+  minibatches: 4
+  clip: 0.2
+  value_clip: 0.5
+  entropy: 0.015
+  reconstruction: 2.8
+  symmetry: 0.5
+  max_grad_norm: 1.0
+  target_kl: 0.03
+
+evaluation:
+  eval_seeds: [780001, 780002, 780003]
+  drift_levels_m: [0.0, 0.02, 0.05]
+
+train:
+  device: "cuda:0"
+  num_envs: 1024
+  rollout_steps: 64
+  seed: 2026
