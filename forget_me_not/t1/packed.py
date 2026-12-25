@@ -224,7 +224,12 @@ def packed_replay(model, initial, batch, frames=None, cuts=None, *, schedule=Non
         out["motion_logits"] = motion_logits
     if model.fmn_toys:
         # Supervise h_k alone, never the 50 Hz bypass or the privileged critic.
-        memory_features = a._memory_features(readout)
+        memory_features = a._memory_features(readout
+        if getattr(model, "risk_field_v7", False):
+            from .risk_field_v7 import anisotropic_dilate_and_sample_12d
+            rf_logits = model.risk_field_head(memory_features)
+            out["risk_field_logits"] = rf_logits
+            out["mean"] = out["mean"] + model.risk_field_residual(anisotropic_dilate_and_sample_12d(rf_logits)))
         out["toy_logits"] = model.toy_occ(memory_features)
         if model.precision_walk:
             # Keep the 196-wide prediction at camera rate. Padded slots for
