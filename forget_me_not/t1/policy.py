@@ -97,6 +97,7 @@ class T1Policy(nn.Module):
         self.depth_dim = cfg.observation_encoders["camera_depth"][-1]
         self.collision_probability = False
         self.dynamic_footholds = False
+        self.risk_field_v7 = False
         self.risk_warmup = False
         self.risk_alpha = 1.
         self.residual_only_dim = 0
@@ -236,6 +237,20 @@ class T1Policy(nn.Module):
             wide.weight[:, split+risk.EMBED:].copy_(old.weight[:, split:])
             wide.bias.copy_(old.bias)
             encoder[0] = wide
+
+    @torch.no_grad()
+    def enable_risk_field_v7(self):
+        """Attach proprio+ToF-only 2D continuous risk field head + zero-init 12D action residual."""
+        from .risk_field_v7 import RiskFieldV7Head, ZeroInitRiskFieldResidual
+        if getattr(self, "risk_field_v7", False):
+            return
+        if not self.dynamic_footholds:
+            raise ValueError("RiskField V7 requires dynamic_footholds (V7)")
+        dev = self.scale.device
+        mem_dim = self.actor._memory_features(torch.zeros(1, self.actor.memory_dim, device=dev)).shape[-1]
+        self.risk_field_v7 = True
+        self.risk_field_head = RiskFieldV7Head(mem_dim).to(dev)
+        self.risk_field_residual = ZeroInitRiskFieldResidual(12, self.log_std.numel()).to(dev)
 
     @property
     def motion_dim(self):
@@ -613,8 +628,14 @@ class T1Policy(nn.Module):
 
         # Skip the auxiliary training decoders. Keep the same action head.
         readout = memory[:, a.cache_state_dim:a.cache_state_dim + a.memory_dim]
-        combined = a._combine_memory(a._memory_features(readout), residual)
-        return a.module(a._with_estimate(combined, increments)), state, choice
+        mem_feat = a._memory_features(readout)
+        combined = a._combine_memory(mem_feat, residual)
+        mean = a.module(a._with_estimate(combined, increments))
+        if getattr(self, "risk_field_v7", False):
+            from .risk_field_v7 import anisotropic_dilate_and_sample_12d
+            rf_logits = self.risk_field_head(mem_feat)
+            mean = mean + self.risk_field_residual(anisotropic_dilate_and_sample_12d(rf_logits))
+        return mean, state, choice
 
     def act(self, proprio, command, depth, fresh, state, *, replay_choice=None, fresh_ids=None, depth_age=None,
             query_geometry=None):
@@ -670,6 +691,13 @@ class T1Policy(nn.Module):
             readout = readout.clone()
         head = a._with_estimate(a._head_input(readout, residual), increments)
         mean = a.module(head)
+        rf_logits = None
+        if getattr(self, "risk_field_v7", False):
+            from .risk_field_v7 import anisotropic_dilate_and_sample_12d
+            rf_logits = self.risk_field_head(a._memory_features(readout))
+            mean = mean + self.risk_field_residual(anisotropic_dilate_and_sample_12d(rf_logits))
         aux = dict(height=a.aux_terrain_prediction, velocity=a.aux_odometry_prediction,
                    stationary=a.aux_stationary_logit, step=step, choice=choice)
+        if rf_logits is not None:
+            aux["risk_field_logits"] = rf_logits
         return mean, updated, aux
