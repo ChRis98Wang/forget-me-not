@@ -15,7 +15,7 @@ if [[ "$command" == lab ]]; then
         task=toys-velocity  # Preserve the original no-argument probe.
         if [[ $# -gt 0 && "$1" != -* ]]; then
             case "$1" in
-                bridge|toys|toys-fmn|precision-walk|precision-walk-v[2-8]|toys-velocity|stairs-velocity) task="$1"; shift ;;
+                bridge|toys|toys-fmn|precision-walk|precision-walk-v[2-8]|precision-walk-v7-risk|toys-velocity|stairs-velocity) task="$1"; shift ;;
                 *) echo "Expected smoke bridge, toys, toys-fmn, precision-walk, precision-walk-v2, precision-walk-v3, precision-walk-v4, precision-walk-v5, precision-walk-v6, precision-walk-v7, precision-walk-v8, stairs-velocity or toys-velocity" >&2; exit 2 ;;
             esac
         fi
@@ -59,7 +59,7 @@ if [[ "$command" == lab ]]; then
             python="${T1_LAB31_VENV:-$root/.venv-t1-lab31}/bin/python"
             if [[ ! -x "$python" ]]; then echo "Run ./t1.sh lab install first" >&2; exit 2; fi
             exec "$python" -I "$root/tools/t1_tof_bench.py" "$@" ;;
-        precision-walk|precision-walk-v[2-8])
+        precision-walk|precision-walk-v[2-8]|precision-walk-v7-risk)
             course=(--fmn-toys "--$task") ;;
         toys-fmn) course=(--fmn-toys) ;;
         toys-velocity) course=(--challenge toys --direct-velocity) ;;
