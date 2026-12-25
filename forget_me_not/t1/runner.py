@@ -69,6 +69,8 @@ def parser(server):
                    help="V7 dynamic landing grids, rear-wheel path risk and progressive reverse goals")
     p.add_argument("--precision-walk-v8", dest="risk_warmup", action="store_true",
                    help="V8 action-conditioned first-hit risk with delayed, residual-only feedback")
+    p.add_argument("--precision-walk-v7-risk", dest="risk_field_v7", action="store_true",
+                   help="V7 pruned + GPU-native proprio/ToF 2D continuous risk field and zero-init 12D foothold residual")
     p.add_argument("--fmn-toys", action="store_true",
                    help="Toy waypoint training with a single FMN actor, supervised readout and independent memory critic")
     p.add_argument("--toy-corridor", action=argparse.BooleanOptionalAction, default=None,
@@ -162,9 +164,11 @@ def configure(args, ckpt, server):
     collision_source = training.get("collision_probability", False)
     dynamic_source = training.get("dynamic_footholds", False)
     warm_source = training.get("risk_warmup", False)
-    if args.risk_warmup and args.dynamic_footholds:
+    risk_field_source = training.get("risk_field_v7", False)
+    if args.risk_warmup and (args.dynamic_footholds or args.risk_field_v7):
         raise ValueError("Choose a single precision walk version")
     args.dynamic_footholds |= args.risk_warmup
+    args.dynamic_footholds |= args.risk_field_v7
     requested_risk = args.dynamic_footholds or args.collision_probability
     if requested_risk and (old_walk or args.foothold_memory
                            or (args.dynamic_footholds and args.collision_probability)):
@@ -193,6 +197,7 @@ def configure(args, ckpt, server):
                 or (collision_source and (old_walk or args.foothold_memory))):
             raise ValueError("Cannot switch V6 or V7 risk models on resume. Use --fresh in an empty directory")
         args.dynamic_footholds = dynamic_source
+        args.risk_field_v7 = risk_field_source
         args.collision_probability = collision_source
     else:
         args.collision_probability = requested_risk
@@ -818,6 +823,8 @@ def run(args, server=False):
         model.enable_foothold_memory(preserve=bool(args.init_from))
     if args.collision_probability:
         model.enable_collision_probability(dynamic_footholds=args.dynamic_footholds, risk_warmup=args.risk_warmup)
+    if args.risk_field_v7:
+        model.enable_risk_field_v7()
     gate = None
     if args.risk_warmup:
         from .risk_warmup import RiskGate
@@ -883,6 +890,8 @@ def run(args, server=False):
                     from .precision_memory_legs import V7_RETURN_PROBABILITY, V7_RETURN_SPACING_M
                     training.update(dynamic_footholds=True, return_probability=V7_RETURN_PROBABILITY,
                                     return_spacing_m=V7_RETURN_SPACING_M)
+                if args.risk_field_v7:
+                    training.update(risk_field_v7=True)
             waypoint_dr = uwb.profile()
         else:
             waypoint_dr = dict(xy_bias_m=.015, yaw_bias_rad=.015, pose_delay_ms=[0, 20, 40])
