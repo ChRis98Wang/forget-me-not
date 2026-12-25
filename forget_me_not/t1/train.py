@@ -625,6 +625,13 @@ def _loss(model, initial, batch, *, frames=None, cuts=None):
                 ce = collision_risk.contact_loss(motion, valid, batch["contact_target"][idx])
                 loss = loss + collision_risk.COLLISION_METADATA["contact_loss_weight"]*ce
                 stats.update(collision_loss=nll, contact200_loss=ce, loss=loss)
+                if getattr(model, "risk_field_v7", False) and "risk_field_logits" in out:
+                    from .risk_field_v7 import risk_field_v7_loss
+                    rf_loss, rf_brier = risk_field_v7_loss(
+                        out["risk_field_logits"], batch["height"], batch["pose"][..., 2:3]
+                    )
+                    loss = loss + 0.25 * rf_loss
+                    stats.update(risk_field_loss=rf_loss, risk_field_brier=rf_brier, loss=loss)
     return loss, {k: v.detach() for k, v in stats.items()}
 
 
@@ -929,7 +936,7 @@ def make_optimizer(model, lr, *, fused=None):
         groups["spatial"] = []
     for name, param in model.named_parameters():
         key = "critic" if name.startswith("critic.") else "odo" if name.startswith("actor.odo_") else "actor"
-        if "spatial" in groups and name.startswith(("toy_occ.", "toy_clearance.", "risk_head.")):
+        if "spatial" in groups and name.startswith(("toy_occ.", "toy_clearance.", "risk_head.", "risk_field_head.")):
             key = "spatial"
         groups[key].append(param)
     specs = [{"params": params, "lr": SPATIAL_HEAD_LR if name == "spatial" else lr}
