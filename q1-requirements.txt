@@ -1,0 +1,4 @@
+# Python 3.11/3.12. Choose your torch build before installing, see Q1.md.
+numpy>=1.26,<3
+mujoco>=3.8,<4
+torch>=2.4

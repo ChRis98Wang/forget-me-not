@@ -7,6 +7,12 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 [Paper](https://arxiv.org/abs/2612.12774) / [Project page](https://forget-me-not-rl.github.io/)
 
+## Q1 分支 · QYRO Q1 V3 人形踏石往返
+
+[安装、训练、评估与只读回放](q1_fmn/Q1.md) · [外部模型与来源](q1_core/SOURCES.md) · [双足步态、传感接口和随机化](q1_core/README.md)
+
+`python -m q1_fmn` 提供独立的 PyTorch + MuJoCo 入口，使用 G1 普通踏石任务的前行与遮挡倒退回程设计。22 关节、50 Hz 控制、10 Hz 深度。仅完成 CPU 接口和短更新验证，未提供已训练策略。
+
 ## QYRO T1-V2 四足版
 
 [T1 运行说明、训练与评测](T1.md) · [上游演示](https://github.com/amazon-far/forget-me-not/blob/b67573abc67d362c0c9d98946bd89760e75906ff/assets/teaser.gif)
