@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Q1 V3 · FMN | Isaac Lab 3.1 技术报告</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#183248;font:16px/1.72 system-ui,"Noto Sans CJK SC",sans-serif}main{max-width:1130px;margin:auto;background:white;padding:0 5% 56px}
+header{padding:44px 0 25px;border-bottom:4px solid #167969}header p{margin:0;color:#436275}h1{font-size:clamp(32px,5vw,55px);letter-spacing:-.04em;line-height:1.24;margin:14px 0}h2{margin:40px 0 15px;font-size:26px;line-height:1.3}h3{margin-top:25px;color:#15665a}p{max-width:82ch}small,figcaption,caption{color:#526879}.eyebrow{font-size:13px;color:#16645c;letter-spacing:.1em;font-weight:bold}nav{display:flex;gap:10px 24px;flex-wrap:wrap;margin-top:16px}a{color:#155b9a;text-underline-offset:4px}code,pre{font-family:ui-monospace,monospace;font-size:.92em}code{color:#114e7c}pre{white-space:pre;overflow:auto;padding:18px;background:#102e43;color:#e0f7f5;border-radius:8px}.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:15px;padding:20px 0}.summary div{background:#ecf6f4;padding:14px 18px;border-radius:6px}.summary b{display:block;font-size:25px;color:#10564c}aside{background:#fff6e5;border-left:4px solid #b1660b;padding:12px 20px}figure,.netfigure,.scroll{margin:18px 0;overflow-x:auto}svg{display:block;width:100%;min-width:790px;height:auto}figure{padding:8px;border:1px solid #e1e8ec;border-radius:7px}figcaption{padding:10px}table{width:100%;min-width:690px;border-collapse:collapse;font-size:.92em}th,td{border-bottom:1px solid #d5e0e5;text-align:left;padding:10px 12px;vertical-align:top}th{background:#163950;color:#fff}tbody tr:nth-child(even){background:#f1f6f9}td:first-child{min-width:140px}footer{border-top:1px solid #beced6;margin-top:35px;padding-top:17px;font-size:13px;overflow-wrap:anywhere}@media print{body,main{background:white;padding:0}figure,tr,pre{break-inside:avoid}svg,table{min-width:0}pre{white-space:pre-wrap}h2{break-after:avoid}}
+</style></head><body><main><header>
+<div class="eyebrow">QYRO Q1 V3　 /　 ISAAC LAB 3.1.0　 /　 2026.12.26</div>
+<h1>FMN · 长时视觉记忆与遮挡返回</h1><p>原生 ManagerBasedRLEnv　·　Newton / MJWarp　·　Gymnasium</p>
+<nav><a href="#pipeline">闭环</a><a href="#fmn-network">网络</a><a href="#tasks">任务表</a><a href="#dr">随机域</a><a href="#proof">验证</a><a href="#run">运行</a></nav></header>
+<div class="summary"><div><b>16 / 16</b>逐任务 CPU 验证</div><div><b>22 DOF</b>全身位置残差</div><div><b>500 / 50 / 10</b>物理、控制、深度 Hz</div><div><b>288 × 190</b>默认光轴 Z 深度</div></div>
+<aside>本报告覆盖有限步物理测试、策略梯度和检查点恢复。没有生产训练、GPU 性能、可视化窗口或实机验证。短评估全部超时，无法用这些回合估计长期成功率。</aside>
+<h2 id="pipeline">从曝光到动作再到下一帧</h2>
+<figure><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 305" role="img" aria-label="机载传感器输入策略，动作驱动十次物理求解，接触和地形只流向训练端">
+<defs><marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path fill="#1a6258" d="M0 0L8 4 0 8Z"/></marker></defs>
+<g fill="#eff6fa" stroke="#96bfd5"><rect x="15" y="40" width="230" height="106" rx="8"/><rect x="289" y="40" width="170" height="106" rx="8"/><rect x="506" y="40" width="190" height="106" rx="8"/></g>
+<rect x="741" y="40" width="244" height="106" rx="8" fill="#e4f6ef" stroke="#74b6a6"/>
+<rect x="290" y="208" width="694" height="72" rx="8" fill="#fff6e1" stroke="#d6a555"/>
+<g stroke="#1a6258" stroke-width="2" fill="none" marker-end="url(#arr)"><path d="M245 93H283"/><path d="M459 93H500"/><path d="M696 93H735"/><path d="M865 40V16H130V34"/><path d="M865 146V202"/></g>
+<g font-family="sans-serif" text-anchor="middle" font-size="16" fill="#153653">
+<g font-weight="bold" font-size="19"><text x="130" y="72">机载观测</text><text x="374" y="72">FMN Actor</text><text x="601" y="72">22 路 PD 目标</text><text x="863" y="72">原生 Newton 物理</text></g>
+<text x="130" y="101">IMU · 编码器 · 上一动作</text><text x="130" y="126">ToF · 帧龄 · 相对指令</text><text x="374" y="101">策略与历史</text><text x="374" y="126">50 Hz</text><text x="601" y="101">[B,22] · ±1</text><text x="601" y="126">机械限位与限矩</text><text x="863" y="101">10 × 2 ms / 动作</text><text x="863" y="126">地形碰撞 · 关节动力学</text>
+<text x="637" y="236" font-weight="bold" fill="#8b4f04">训练专用　接触历史 · 地形 · 位姿增量 · 物理参数</text><text x="637" y="262">奖励和终止 → 课程窗口　 /　 价值估计与辅助监督 → PPO 更新</text></g>
+</svg><figcaption>每个策略周期仅构造一次快照。自动重置前保留 final_obs，超时从末帧估值，真终止关闭 bootstrap。每路独立清空观测缓存和策略记忆。</figcaption></figure>
+<p>配置工厂构建场景、Articulation、接触传感器和 NewtonRaycastSensor。EventManager 放置机器人并重采样动态参数。CommandManager 维护路线、步态和传感历史，ActionManager 应用残差。TerminationManager 在重置前更新快照，RewardManager 读取两列奖励。CurriculumManager 只处理刚结束的回合。十次物理步使用官方 IdealPDActuator，逐子步刷新接触，保持批量张量运算。</p>
+<h3>机载输入合同 · q1-sensors-v1</h3>
+<div class="scroll"><table><thead><tr><th>字段</th><th>单路形状</th><th>来源与坐标约定</th></tr></thead><tbody>
+<tr><td>imu</td><td>6</td><td>机身角速度 rad/s 与归一化重力，机身前左上为正，静立重力指向 −Z。模拟用姿态合成重力，部署需要 IMU 姿态估计。</td></tr>
+<tr><td>q / dq / action</td><td>各 22</td><td>左腿 6、右腿 6、腰 2、左臂 4、右臂 4。关节位置 rad、速度 rad/s 与上次执行的归一化残差。加载时核对关节名顺序。</td></tr>
+<tr><td>command / goal / gait</td><td>3 / 2 / 3</td><td>局部前左速度与转率、相对目标 XY、相位正余弦与支撑占空比。用户提供起点局部路线或速度程序，指令器用 IMU 与关节正运动学估计位姿。</td></tr>
+<tr><td>depth / valid / age</td><td>190×288 / 1 / 1</td><td>射线距离除以未归一化射线长度得到光轴 Z，单位 m。无效像素为 0。10 Hz 曝光，50 Hz 持帧，帧龄从曝光时刻起算，单位 s。</td></tr></tbody></table></div>
+<p>默认外参相对骨盆为 (0.085, 0, 0.39) m、向下俯仰 1.10 rad。焦距为图宽的 0.60 倍，主点在图像中心，量程 0.15–5 m。这是仿真假设，尚无厂商实测标定。可由 JSON 覆盖内外参。原生射线返回碰撞表面首交，可能包含自身遮挡表面。机载策略不访问世界坐标、地形、接触力、域随机参数或真值位姿。</p>
+<h2 id="fmn-network">FMN 网络与序列训练</h2>
+<p>设 <code>B</code> 为并行环境数，<code>T</code> 为 rollout 控制步数，<code>H×W</code> 为深度图尺寸。每个环境持有独立的相机时钟、里程计和记忆。控制执行 50 Hz，相机计划曝光 10 Hz，图中按默认 Q1 模型标注形状。</p>
+<figure class="netfigure" style="max-width:1000px;margin:1.3rem auto 1.6rem">
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 522" width="100%" role="img" aria-labelledby="fmn-net-title fmn-net-desc">
+    <title id="fmn-net-title">Q1 FMN 的机载 actor、视觉记忆和训练监督</title>
+    <desc id="fmn-net-desc">机载传感器经过卷积编码、镜像 GRU 里程计及 Transformer-XL 记忆，以 50 Hz 输出 22 维残差。仿真特权观测仅用于价值、辅助标签及独立里程计损失。</desc>
+    <defs>
+      <marker id="fmn-blue-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#1b58a0"/></marker>
+      <marker id="fmn-green-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10Z" fill="#087e73"/></marker>
+    </defs>
+    <style>
+      .fmn-text { font-family:system-ui,"Noto Sans CJK SC","Microsoft YaHei",sans-serif; fill:#142e50; font-size:15px }
+      .fmn-label { font-size:18px; font-weight:700 }
+      .fmn-title { font-size:24px; font-weight:700 }
+      .fmn-link { fill:none;stroke:#1b58a0;stroke-width:2;marker-end:url(#fmn-blue-arrow) }
+      .fmn-pose { fill:none;stroke:#087e73;stroke-width:2;stroke-dasharray:5 4;marker-end:url(#fmn-green-arrow) }
+    </style>
+    <rect x="1" y="1" width="998" height="520" rx="16" fill="#fff" stroke="#b9cde1" stroke-width="2"/>
+    <g class="fmn-text">
+      <text class="fmn-title" x="28" y="46">曝光时钟与控制时钟</text>
+      <rect x="666" y="25" width="135" height="29" rx="14" fill="#e9f3ff"/><text x="733" y="45" text-anchor="middle">机载推理</text>
+      <rect x="817" y="25" width="151" height="29" rx="14" fill="#fff1cf"/><text x="892" y="45" text-anchor="middle">训练监督</text>
+      <path class="fmn-link" d="M224 124H276"/><path class="fmn-link" d="M224 239H276"/>
+      <path class="fmn-link" d="M224 298H250V352H276"/>
+      <path class="fmn-link" d="M361 165V187"/><path class="fmn-link" d="M449 239H496"/>
+      <path class="fmn-pose" d="M449 352H474V281H496"/>
+      <path class="fmn-pose" d="M449 379H769V306H796"/>
+      <path class="fmn-link" d="M449 210H465V75H775V152H796"/>
+      <path class="fmn-link" d="M731 200H796"/>
+
+      <rect x="28" y="86" width="196" height="229" rx="12" fill="#eef5ff" stroke="#a5c5e8"/>
+      <text class="fmn-label" x="43" y="113">机载观测</text>
+      <text x="43" y="140">光轴深度 [B,H,W]</text><text x="43" y="163">帧龄、有效标记各 [B,1]</text>
+      <path d="M43 181H204" stroke="#b8d0e8"/>
+      <text x="43" y="211">IMU [B,6]，步态 [B,3]</text><text x="43" y="234">q、dq、上一动作各 [B,22]</text>
+      <text x="43" y="257">指令 [B,3]，目标 [B,2]</text><text x="43" y="292" fill="#087269">本体字段进入侧路里程计</text>
+
+      <rect x="276" y="86" width="173" height="79" rx="12" fill="#eef5ff" stroke="#a5c5e8"/>
+      <text class="fmn-label" x="290" y="115">深度 CNN</text><text x="290" y="141">新曝光才编码 [B,32]</text>
+      <rect x="276" y="187" width="173" height="89" rx="12" fill="#eef5ff" stroke="#a5c5e8"/>
+      <text class="fmn-label" x="290" y="216">观测拼接</text><text x="290" y="241">向量 82 + 深度 32</text><text x="290" y="261">特征 [B,114]</text>
+      <rect x="276" y="316" width="173" height="91" rx="12" fill="#e8f7f2" stroke="#94cebb"/>
+      <text class="fmn-label" x="290" y="343">镜像 GRU 里程计</text><text x="290" y="368">状态 [B,2,64] · 50 Hz</text><text x="290" y="389">SE(2) 增量 [B,3]</text>
+
+      <rect x="496" y="86" width="235" height="229" rx="12" fill="#e8f7f2" stroke="#94cebb"/>
+      <text class="fmn-label" x="512" y="116">Transformer-XL</text><text x="512" y="142">3 层 × 4 头 · 宽度 64</text>
+      <text x="512" y="167">40 近期 FIFO + 160 长期槽</text><text x="512" y="192">缓存 [B,200,3,64]</text>
+      <text x="512" y="217">真实帧龄 + 相对 SE(2)</text><text x="512" y="242">长槽按衰减注意力竞争</text>
+      <text x="512" y="269">新帧或间隔 100 ms 查询</text><text x="512" y="293">读出 [B,64]</text>
+
+      <rect x="796" y="124" width="172" height="203" rx="12" fill="#eef5ff" stroke="#a5c5e8"/>
+      <text class="fmn-label" x="811" y="156">Actor MLP</text><text x="811" y="184">特征 114 + 读出 64</text>
+      <text x="811" y="208">+ 位姿编码 4</text><text x="811" y="240">对角高斯 → tanh</text>
+      <text x="811" y="265">残差 [B,22] · 50 Hz</text><text x="811" y="301" fill="#087269">虚线表示位姿停止梯度</text>
+
+      <rect x="28" y="433" width="940" height="58" rx="11" fill="#fff3d6" stroke="#e6bf68"/>
+      <text class="fmn-label" x="44" y="459">训练监督</text><text x="152" y="459">特权向量 [B,12] → 标量价值　·　记忆读出 → 地形、速度、静止</text>
+      <text x="152" y="480">仿真 ΔSE(2) [B,3] → GRU 增量损失和分段积分位姿损失</text>
+    </g>
+  </svg>
+  <figcaption>蓝色为机载观测与动作，绿色为记忆或位姿路径，橙色为训练专用监督。各形状首维均为环境维。</figcaption>
+</figure>
+
+<h3>读写与梯度</h3>
+<p>新曝光按 <code>采集时刻 = 当前时刻 − 帧龄</code> 去重。独立的本体 GRU 对原始和镜像输入共享参数，再将预测反射回同一坐标系取平均。它在 64 控制步的历史中插值估计曝光位姿。每次查询把当前位姿逆变换与缓存位姿组合为相对 SE(2)，把真实年龄分别编码为近龄正弦项和远龄对数项。相对位姿作用于注意力分数和加权读出。近期首槽在新帧写入时出队，按衰减注意力分数竞争长期槽。默认 132 秒用于分数衰减尺度，长期槽会保护唯一达到高龄阈值的条目。视觉遮挡后依然按查询时钟检索缓存。</p>
+<p>Actor 的 PPO 梯度和地形、速度、静止辅助损失可经本次 replay 的记忆内容回传至相应曝光的深度编码。离散槽索引、注意力累计分数和输入 actor 的里程位姿停止梯度。里程计由仿真 SE(2) 增量及分段积分误差训练，推理使用 IMU、关节编码器、上一动作和步态。指令与机载相对目标经过观测向量分支。</p>
+
+<h3>PPO 重放、checkpoint 与边界</h3>
+<p>采样保存原始观测、潜变量、带 <code>tanh</code> 雅可比修正的 log-prob、回合重置和实际槽位决定。两列奖励相加后计算单路 GAE（γ＝0.99、λ＝0.95）。真终止的 bootstrap 为零，超时可从复位前的最终观测估值。更新按环境分组，每组保持完整时间顺序，每轮累积各组梯度后更新一次。每轮固定使用原采样的槽选择，首轮报告重放 log-prob 与采样 log-prob 的最大差值。</p>
+<p>原生 checkpoint 封装 actor、价值与辅助头、Adam、相机标定、训练设置、迭代号及 Torch 随机数状态。恢复从新回合开始，缓存和 GRU 状态重新初始化。40/160 是容量，实际可检索时长随曝光、淘汰和里程计漂移变化。短 rollout 可验证梯度和分行重置，长期盲返与实机表现需要独立测量。</p>
+
+
+<h2 id="tasks">任务、奖励和课程</h2>
+<p>共用地形采样器按任务、种子、训练或留出集、难度、布局序号生成固定场景库。每档每种布局是一条平行通道，重置时在当前档内随机抽取。可设 <code>--variants</code> 增加布局。训练使用有限布局，增大数量会增加启动时间和碰撞几何。坡道用倾斜刚体，横坡进出段和随机起伏用分片平面近似。碰撞和深度射线使用同一物理场景，监督高度查询使用同一批图元的顶面。</p>
+<p>双脚相差半个周期，支撑占空比 0.56–0.64，保留双支撑。周期频率随速度在 1.18–1.62 Hz 之间变化。静止指令双脚支撑。额定步行速度抽取 0.24–0.51 m/s，楼梯和高台乘 0.68。稳定奖励跟踪机身速度、左右相位、实际承重分配和直立，鼓励摆动足约 5.3 cm 峰值净空，惩罚足尖拖地、支撑滑移、载荷突变、动作抖动及小碎步。步幅仅按运动方向和速度软约束，无指定落足点。</p>
+<p>每只脚的五个球形碰撞体来自已核验的 Q1 近似模型。十次子步平均法向载荷超过 3 N 判为支撑。足跟与足尖的标记结合负重和对应球体净空推断，没有独立的足底压力阵列。足底多边形分片积分得到覆盖率，仅用作日志和触地软代价。通行奖励使用骨盆沿路线的进展、穿越截面、稳站和达成目标。常规通行要求双腿分别完成有对侧支撑的摆动，平均承重滑移低于 0.22 m/s，并在终点稳站 50 拍。一般终点半径 0.20 m，原踏石任务为 0.12 m，均以机身计量。</p>
+<p>身体倾倒、跌沟、偏离路线或非法身体碰撞会终止。撞击侧向法向力超过 35 N 计入事件，连续 10 拍、第二次独立事件或单次超过 180 N 会失败。训练只统计当前档的非原地站立回合。最近 20 个合格回合的成功率达到 75% 升级，不高于 25% 降级。 可用固定档复现实验。</p>
+<h3>高台课程</h3><p>0.10、0.20、0.30、0.40、0.50 m 五档。平台长宽各 1.10 m。名义骨盆高 0.419 m，后两档已接近或超过该高度。仅扩展可用关节屈伸范围，保留机械限位和额定力矩。腕、膝原始碰撞体在台面附近、主要承受上向反力时可借力，无手指抓握。必须双足足跟与前掌均在台上负重，躯干及全身质心进入台面内部，连续 50 个控制步无辅助站稳。只到边缘、只抬起机身或提前离开均不算登顶。人工放置姿态可验证判据，不能推断动态攀爬可行性。</p>
+<div class="scroll"><table><caption>每项均以实际 Gym 环境运行。碰撞体为两路场景的地形总数，梯度为一次短 PPO 更新的报告值。</caption>
+<thead><tr><th>任务与 CLI 名称</th><th>级别</th><th>主要判据或场景约束</th><th>碰撞体</th><th>梯度范数</th></tr></thead><tbody><tr><td><b>踏石往返与遮挡倒退</b><br><code>round_trip</code></td><td>0–3</td><td>到达远端站稳 10 拍，再通过机载估计触发盲返，回到起点站稳。回程目标相对屋内起点，保持原朝向。</td><td>20</td><td>15.271</td></tr>
+<tr><td><b>平地行走与站稳</b><br><code>flat</code></td><td>0–3</td><td>起步并到终点站稳。训练初级可抽到原地双支撑 3 秒。</td><td>2</td><td>15.061</td></tr>
+<tr><td><b>起步、途中停稳、再起步</b><br><code>start_stop</code></td><td>0–3</td><td>起步前等待 0.5 秒，中途停稳至少 0.5 秒，再出发到终点。</td><td>2</td><td>16.491</td></tr>
+<tr><td><b>全向速度与转向跟踪</b><br><code>velocity</code></td><td>0–3</td><td>前进、侧移、后退、转向、斜行后停车。五段平均跟踪分至少 0.55，单段至少 0.30。</td><td>2</td><td>16.544</td></tr>
+<tr><td><b>跨门槛</b><br><code>threshold</code></td><td>0–3</td><td>骨盆通过门槛横截面，鼓励摆动脚清障，监测迎面撞击。</td><td>4</td><td>15.068</td></tr>
+<tr><td><b>连续矮障碍</b><br><code>hurdles</code></td><td>0–3</td><td>依次越过全部低障碍，连续撞击终止。</td><td>8</td><td>15.255</td></tr>
+<tr><td><b>窄走廊通行</b><br><code>corridor</code></td><td>0–3</td><td>通过两面墙之间的三个截面，走外侧不计通行。</td><td>6</td><td>15.377</td></tr>
+<tr><td><b>绕过家具与箱子</b><br><code>furniture</code></td><td>0–3</td><td>遵循箱体两侧的相对导航路线，依次通过中间区域。</td><td>6</td><td>16.060</td></tr>
+<tr><td><b>纵向斜坡</b><br><code>ramp</code></td><td>0–3</td><td>坡面至少有一次负重，两脚到达末端平面。</td><td>8</td><td>15.370</td></tr>
+<tr><td><b>横坡通行</b><br><code>cross_slope</code></td><td>0–3</td><td>经过横倾支撑面并实际负重，考查横向平衡。</td><td>50</td><td>15.375</td></tr>
+<tr><td><b>连续起伏地面</b><br><code>rough</code></td><td>0–3</td><td>随机起伏分片表面需有负重，同时通过三处宽截面。</td><td>110</td><td>15.353</td></tr>
+<tr><td><b>碎石路</b><br><code>rubble</code></td><td>0–3</td><td>在随机高度和尺寸的碎块路通过三个宽截面。</td><td>40</td><td>15.388</td></tr>
+<tr><td><b>上楼站稳</b><br><code>stairs_up</code></td><td>0–3</td><td>逐级上行，最终双脚都到达高处平台。</td><td>10</td><td>14.918</td></tr>
+<tr><td><b>下楼站稳</b><br><code>stairs_down</code></td><td>0–3</td><td>从顶部生成，逐级下降，双脚在下层停稳。</td><td>10</td><td>14.951</td></tr>
+<tr><td><b>上独立高台后站稳</b><br><code>climb</code></td><td>0–4</td><td>双脚负重在台面内，骨盆、躯干、双肩和质心越过边缘，脱离腕膝辅助并站稳 1 秒。</td><td>4</td><td>15.064</td></tr>
+<tr><td><b>上台站稳后从另一侧下台</b><br><code>climb_down</code></td><td>0–4</td><td>先完成登顶站稳，再从另一侧下台，双脚离开平台范围并在地面终点站稳。</td><td>4</td><td>15.090</td></tr>
+</tbody></table></div>
+<h2 id="dr">随机域与传感延迟</h2>
+<div class="scroll"><table><thead><tr><th>时机</th><th>范围</th><th>生效路径</th></tr></thead><tbody>
+<tr><td>模型导入</td><td>16.917288 kg，26 连杆，22 转动关节</td><td>核验外部 V3 XML 的 SHA-256。逐连杆核对质量、COM、惯量及正运动学，转换为本机 USD。无头部网格碰撞，保留原始腕膝碰撞近似。</td></tr>
+<tr><td>每路 reset</td><td>总质量 16.92 ± 3 kg，摩擦 0.3–1.5</td><td>从标称值等比缩放各连杆质量与惯量，骨盆质心 XY 各 ±8 mm、Z ±5 mm。机器人碰撞材料按环境更新，地面系数 0.3。</td></tr>
+<tr><td>每路 reset</td><td>Kp、Kd 各 80–120%，力矩 75–100%</td><td>每关节独立采样，更新实际 PD 增益、执行器限幅与关节力矩上限。复位不累乘。</td></tr>
+<tr><td>每路 reset 与采样</td><td>IMU、q、dq、深度各独立延迟 0–2 拍</td><td>角速度、重力、q、dq 高斯噪声标准差为 0.012、0.006、0.002、0.045。曝光加 4 mm 深度噪声及 1.5% 像素丢失。首帧前深度无效。</td></tr>
+<tr><td>每隔 90–200 拍</td><td>水平外力 8–24 N</td><td>骨盆随机方向受力 4 拍。每路复位独立清除外力并重采样时间。</td></tr>
+</tbody></table></div>
+<h2 id="proof">实际验证与限制</h2>
+<p>CPU 隔离运行，CUDA 设备不可见。使用官方 3.1.0 源码、现有 Python 3.12 和本机缓存中的 Newton 1.9.0、Warp 1.20.1、MuJoCo Warp 4.1.0。初测采用源码与本地缓存组合。随后移除额外 PYTHONPATH，在官方 .venv 的 Torch 2.11.0+cu130 环境复测。CUDA 始终隐藏。验证包括官方 parse_env_cfg 和 Gym 注册、分组形状、四元数方向、正向足底载荷和多子步历史、持帧与刷新、动作不被改写、部分 reset、超时末帧、奖励分解与有限梯度。</p>
+<p>逐任务场景测试使用 seed 27、level 1、两路、6 拍超时并错开一拍。初测 48×32，随后用官方 .venv 逐项复测 288×190。全部 16 项均通过两轮检查。官方环境下另以全分辨率打开 DR 运行 climb_down 的 2×6 步 smoke，包含单路超时与重载，结果通过。另一轮每个任务以 DR 开启的 2×3 控制步检查更新和重载，留出 seed 9919 各 2×4 步评估。下表为默认 288×190 的独立 CLI 结果。train 与 resume 各 2×8 步，课程窗口恢复成功。eval 用留出 seed 12033，play 用 12034。smoke 强制首路提前超时，随后比较重载预测。</p>
+<div class="scroll"><table><thead><tr><th>入口</th><th>场景</th><th>总环境步</th><th>PPO loss</th><th>梯度范数</th></tr></thead><tbody><tr><td>train</td><td>round_trip</td><td>16</td><td>0.00483</td><td>3.13596</td></tr><tr><td>resume</td><td>round_trip</td><td>16</td><td>-0.01422</td><td>7.39230</td></tr><tr><td>eval</td><td>stairs_down</td><td>20</td><td colspan="2">无梯度 · 成功 0/2</td></tr><tr><td>play</td><td>velocity</td><td>6</td><td colspan="2">无梯度 · 成功 0/1</td></tr><tr><td>smoke</td><td>climb_down</td><td>12</td><td>0.11575</td><td>10.23817</td></tr></tbody></table></div>
+<p>独立测试构造了已停稳、缺少步态周期和倒置的姿态，验证成功、未完成与跌倒分支。三路随机化测试中未重置环境的参数不变，外扰产生的动量增量与力积分最大误差约 1.3×10⁻⁵ N·s。离线 shadow 以合成机载记录验证两路重置和 22 维目标输出。旧 MuJoCo 对照测试 49 项通过。</p>
+<aside>尚未测量 GPU 速度、显存上限、长时记忆漂移、自然步行收敛、真实碰撞风险或实机安全性。短窗口覆盖的是工程链路。单设备训练示例仅适用于独立且依赖满足要求的环境，未实现多卡同步。</aside>
+<h2 id="run">命令与版本</h2>
+<p>从 README 进入安装步骤。在官方 v3.1.0 环境中设置外部 <code>Q1_MODEL</code> 后，以下命令从本仓根目录执行。表内每个任务都可替换 <code>task</code>。仿真基线在 <code>q1_fmn</code> 的旧入口保留。原生检查点格式为 <code>q1-isaaclab-3.1-v1</code>。旧检查点用原入口加载。恢复时重开回合，保留同任务同设置的课程统计。</p>
+<pre>python -m q1_lab list
+CUDA_VISIBLE_DEVICES="" python -m q1_lab.verify
+CUDA_VISIBLE_DEVICES="" python -m q1_lab smoke --task climb_down --level 4 --steps 6
+task=round_trip
+out="$HOME/q1-runs/fmn-$task"
+python -m q1_lab train --task "$task" --device cuda:0 --num-envs 8 --level curriculum --variants 2 --iterations 100 --out "$out"
+python -m q1_lab train --device cuda:0 --resume "$out" --out "$out" --iterations 100
+python -m q1_lab eval --device cpu --checkpoint "$out" --level 1 --seed 12033 --steps 3000 --trace "$out/eval.jsonl"
+python -m q1_lab play --device cpu --checkpoint "$out" --level 1 --headless --steps 600
+python -m q1_lab.shadow --checkpoint "$out" --input sensors.npz --out predictions.jsonl</pre>
+<p>shadow 只读无 pickle 的 NPZ，允许 <code>imu q dq action command goal gait valid age depth</code> 十个 float32 数组及可选布尔 <code>reset</code>，形状前缀为 [T] 或 [T,B]。输出预测动作与 rad 关节目标，不发送电机命令。硬件接入还需要实测标定、同步、限位和独立安全保护。</p>
+<footer>Q1 基线 <code>74480d8436922886345df5099626fa47e6c366ab</code><br>Isaac Lab v3.1.0 · <code>ea68a5be7af4e4bc6d8f9d8d24f51c2a189af278</code><br>QYRO 外部 V3 · <code>9657817ba375f41b0e5d2b62d8d6b72b757cdf4f</code>　<a href="q1_core/SOURCES.md">资产来源</a>　<a href="README.md">主文档</a></footer>
+</main></body></html>
