@@ -1,1 +1,1 @@
-"""Q1 stepping-stones Forget-Me-Not policy and CPU MuJoCo runner."""
+"""Q1 Forget-Me-Not policy and MuJoCo task runner."""

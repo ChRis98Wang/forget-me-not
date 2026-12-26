@@ -13,17 +13,21 @@ import numpy as np
 import torch
 
 from q1_core import Camera, action_target
+from q1_core.registry import INPUT_VERSION, TASKS, task_spec
 
 from .policy import ACTION_DIM, ACTOR_KEYS, ForgetMeNotPolicy, PolicyConfig
 from .ppo import EnvironmentCursor, TrainingHeads, collect, load_checkpoint, save_checkpoint, update
-from .task import LEVELS, Curriculum
+from .task import LEGACY_TASK, Curriculum, episode_seed, task_metadata, task_status
 
 if TYPE_CHECKING:
     from q1_core import Q1Env
 
 
+DEFAULT_TRAIN_SEED = 42
+
+
 def log(record: dict) -> None:
-    print(json.dumps(record, allow_nan=False), flush=True)
+    print(json.dumps(record, ensure_ascii=False, allow_nan=False), flush=True)
 
 
 def camera_for(args, saved: dict | None = None, *, smoke: bool = False) -> Camera:
@@ -35,24 +39,40 @@ def camera_for(args, saved: dict | None = None, *, smoke: bool = False) -> Camer
     return Camera(width=40, height=28) if smoke else Camera()
 
 
-def make_env(args, camera: Camera, *, seed: int | None = None) -> Q1Env:
+def make_env(args, camera: Camera, *, task_id: str, level: int, seed: int | None = None) -> Q1Env:
     from q1_core import Q1Env
 
     return Q1Env(args.model, task="fmn", seed=args.seed if seed is None else seed,
-                 level=args.level, dr=args.dr, max_steps=args.max_steps, camera=camera)
+                 task_id=task_id, level=level, dr=args.dr, max_steps=args.max_steps, camera=camera)
+
+
+def list_tasks(_args) -> None:
+    log({"default_task": LEGACY_TASK, "task_input_version": INPUT_VERSION, "tasks": [
+        {"id": spec.id, "title": spec.title, "scene": spec.scene, "mode": spec.mode, "levels": spec.levels}
+        for spec in TASKS["fmn"].values()
+    ]})
 
 
 def train(args) -> None:
     device = torch.device(args.device)
     if args.out.exists() and (args.resume is None or args.resume.resolve() != args.out.resolve()):
         raise FileExistsError(f"choose a new --out or resume the existing {args.out}")
+    root_seed = DEFAULT_TRAIN_SEED if args.seed is None else args.seed
     if args.resume is None:
+        torch.manual_seed(root_seed)
         policy = ForgetMeNotPolicy(PolicyConfig.profile(args.profile or "q1")).to(device)
         record = None
-        curriculum = Curriculum(args.level, fixed=args.fixed_level)
+        curriculum = Curriculum(args.level, fixed=args.fixed_level, task_id=args.task)
     else:
         policy, record = load_checkpoint(args.resume, device)
-        curriculum = Curriculum.from_state_dict(record["curriculum"])
+        if args.seed is None:
+            root_seed = record.get("root_seed", DEFAULT_TRAIN_SEED)
+        torch.manual_seed(root_seed)
+        if args.task is not None and args.task != record["task_id"]:
+            raise ValueError(f"FMN resume requires checkpoint task {record['task_id']}, got {args.task}")
+        curriculum = Curriculum.from_state_dict(record["curriculum"], task_id=record["task_id"])
+        if args.level not in curriculum.spec.levels:
+            raise ValueError(f"FMN task {curriculum.spec.id} supports levels {curriculum.spec.levels}, got {args.level}")
     camera = camera_for(args, None if record is None else record["camera"])
     if record is not None and asdict(camera) != record["camera"]:
         raise ValueError("FMN resume requires the checkpoint's camera calibration")
@@ -67,16 +87,18 @@ def train(args) -> None:
                 group["lr"] = args.learning_rate
         torch.set_rng_state(record["torch_rng"])
         completed_steps, completed_iterations, episode_offset = record["steps"], record["iteration"], record["episodes"]
-    env = make_env(args, camera, seed=args.seed + episode_offset)
-    cursor = EnvironmentCursor(env, curriculum, seed_offset=episode_offset)
+    spec = curriculum.spec
+    env = make_env(args, camera, task_id=spec.id, level=curriculum.level, seed=root_seed)
+    cursor = EnvironmentCursor(env, curriculum, seed_offset=episode_offset, root_seed=root_seed)
     for iteration in range(completed_iterations + 1, completed_iterations + args.updates + 1):
         rows, initial, episodes = collect(policy, heads, cursor, args.horizon)
         metrics = update(policy, heads, optimizer, rows, initial, args.epochs)
         completed_steps += len(rows)
-        log({"iteration": iteration, "steps": completed_steps, "course_level": curriculum.level,
+        log({**task_metadata(spec.id), "mode": spec.mode, "seed": root_seed,
+             "iteration": iteration, "steps": completed_steps, "course_level": curriculum.level,
              "rollout_reward": sum(row.reward for row in rows), "episodes": episodes, **metrics})
         save_checkpoint(args.out, policy, heads, optimizer, curriculum, asdict(camera), iteration=iteration,
-                        steps=completed_steps, episodes=cursor.started_episodes)
+                        steps=completed_steps, episodes=cursor.started_episodes, root_seed=root_seed)
 
 
 @torch.no_grad()
@@ -84,14 +106,15 @@ def run_evaluation(policy: ForgetMeNotPolicy, env: Q1Env, *, level: int, seed: i
                    episodes: int, stand: bool, trace=None, recording: list | None = None,
                    record_steps: int = 256) -> list[dict]:
     policy.eval()
-    cursor = EnvironmentCursor(env, Curriculum(level, fixed=True))
+    cursor = EnvironmentCursor(env, Curriculum(level, fixed=True, task_id=env.task_id))
     results = []
     for episode in range(episodes):
-        cursor.reset(seed=seed + episode, stand=stand)
+        cursor.reset(seed=episode_seed(seed, env.task_id, level, episode, stream="eval"), stand=stand)
         terminated = truncated = False
         while not (terminated or truncated):
             obs = cursor.observation
             returning = bool(cursor.info["returning"])
+            stage = cursor.info["stage"]
             if recording is not None and len(recording) < record_steps:
                 recording.append(({key: value.copy() for key, value in obs.items()}, cursor.state is None))
             result = policy(obs, cursor.state)
@@ -101,9 +124,17 @@ def run_evaluation(policy: ForgetMeNotPolicy, env: Q1Env, *, level: int, seed: i
                 bank = result.state.memory
                 info = cursor.info
                 trace.write(json.dumps({
-                    "episode": episode, "step": cursor.stats.steps, "level": level,
+                    **task_metadata(env.task_id), **task_status(info),
+                    "episode": episode, "episode_seed": cursor.stats.episode_seed,
+                    "step": cursor.stats.steps, "level": level,
+                    "previous_stage": stage, "collision": bool(info["collision"]),
+                    "task_reward": float(info["task_reward"]),
+                    "platform_load_n": info["platform_load"].tolist(),
+                    "brace_force_n": float(info["assist_force"]),
+                    "obstacle_force_n": float(info["obstacle_force"]),
+                    "task_metrics": {key: float(value) for key, value in info["task_metrics"].items()},
                     "phase_returning": returning, "next_phase_returning": bool(info["returning"]),
-                    "outbound_reached": bool(info["outbound_reached"]), "goal_error_m": float(info["goal_error_m"]),
+                    "outbound_reached": bool(info["outbound_reached"]),
                     "valid": bool(obs["valid"][0]), "sensor_age_s": float(obs["age"][0]),
                     "capture": result.decision.captured, "long_destination": result.decision.destination,
                     "recent_count": int(bank.valid[policy.config.long:].sum()),
@@ -112,11 +143,12 @@ def run_evaluation(policy: ForgetMeNotPolicy, env: Q1Env, *, level: int, seed: i
                     "imu": obs["imu"].tolist(), "q": obs["q"].tolist(), "dq": obs["dq"].tolist(),
                     "goal": obs["goal"].tolist(), "command": obs["command"].tolist(), "gait": obs["gait"].tolist(),
                     "previous_action": obs["action"].tolist(), "action": action.tolist(),
-                    "joint_target_rad": action_target(action).tolist(),
+                    "joint_target_rad": action_target(action, mode=env.spec.mode).tolist(),
                     "contact": info["contact"].tolist(), "heel": info["heel"].tolist(), "toe": info["toe"].tolist(),
                     "slip": info["slip"].tolist(), "touchdown": info["touchdown"].tolist(),
                     "double_support": bool(info["double_support"]), "success": bool(info["success"]),
                     "fell": bool(info["fell"]), "metrics": {key: float(value) for key, value in info["metrics"].items()},
+                    "terminated": terminated, "truncated": truncated,
                 }, allow_nan=False) + "\n")
         results.append(cursor.stats.summary(cursor.info, terminated, truncated))
     return results
@@ -132,10 +164,13 @@ def write_recording(path: Path, recording: list) -> None:
 
 def evaluate(args) -> None:
     policy, record = load_checkpoint(args.checkpoint, torch.device(args.device))
+    spec = task_spec("fmn", args.task or record["task_id"])
+    if args.level not in spec.levels:
+        raise ValueError(f"FMN task {spec.id} supports levels {spec.levels}, got {args.level}")
     camera = camera_for(args, record["camera"])
     if (camera.height, camera.width) != (record["camera"]["height"], record["camera"]["width"]):
         raise ValueError("FMN eval and shadow must use the checkpoint camera dimensions")
-    env = make_env(args, camera)
+    env = make_env(args, camera, task_id=spec.id, level=args.level)
     recording = [] if args.record is not None else None
     options = dict(level=args.level, seed=args.seed, episodes=args.episodes, stand=args.stand,
                    recording=recording, record_steps=args.record_steps)
@@ -147,14 +182,17 @@ def evaluate(args) -> None:
             results = run_evaluation(policy, env, trace=trace, **options)
     if recording is not None:
         write_recording(args.record, recording)
-    log({"episodes": results, "seed": args.seed, "dr": args.dr,
+    log({**task_metadata(spec.id), "checkpoint_task_id": record["task_id"], "mode": spec.mode, "level": args.level,
+         "episodes": results, "seed": args.seed, "dr": args.dr,
+         "task_success_rate": None if args.stand else sum(r["task_success"] for r in results) / len(results),
          "stand_success_rate": (sum(r["stand_success"] for r in results) / len(results) if args.stand else None),
-         "round_trip_success_rate": (None if args.stand else
-         sum(result["round_trip_success"] for result in results) / len(results))})
+         "round_trip_success_rate": (sum(r["round_trip_success"] for r in results) / len(results)
+                                     if not args.stand and spec.id == LEGACY_TASK else None)})
 
 
 @torch.no_grad()
-def read_shadow(policy: ForgetMeNotPolicy, target: Path, height: int, width: int) -> dict[str, np.ndarray]:
+def read_shadow(policy: ForgetMeNotPolicy, target: Path, height: int, width: int, *,
+                mode: str = "walk") -> dict[str, np.ndarray]:
     policy.eval()
     with np.load(target, allow_pickle=False) as archive:
         valid_names = set(ACTOR_KEYS) | {"reset"}
@@ -180,22 +218,24 @@ def read_shadow(policy: ForgetMeNotPolicy, target: Path, height: int, width: int
         captures.append(result.decision.captured)
         recent.append(int(state.memory.valid[policy.config.long:].sum()))
         long.append(int(state.memory.valid[:policy.config.long].sum()))
-    return {"action": np.stack(actions), "joint_target_rad": np.stack([action_target(a) for a in actions]),
+    return {"action": np.stack(actions), "joint_target_rad": np.stack([action_target(a, mode=mode) for a in actions]),
             "captured": np.asarray(captures),
             "recent_entries": np.asarray(recent), "long_entries": np.asarray(long)}
 
 
 def shadow(args) -> None:
     policy, record = load_checkpoint(args.checkpoint, torch.device(args.device))
+    spec = task_spec("fmn", args.task or record["task_id"])
     config = record["camera"]
-    output = read_shadow(policy, args.input, config["height"], config["width"])
+    output = read_shadow(policy, args.input, config["height"], config["width"], mode=spec.mode)
     if args.out is not None:
         if args.out.resolve() == args.input.resolve():
             raise ValueError("FMN shadow input and output paths must differ")
         args.out.parent.mkdir(parents=True, exist_ok=True)
         with args.out.open("wb") as file:
             np.savez_compressed(file, **output)
-    log({"steps": len(output["action"]), "action_shape": list(output["action"].shape),
+    log({**task_metadata(spec.id), "checkpoint_task_id": record["task_id"], "mode": spec.mode,
+         "steps": len(output["action"]), "action_shape": list(output["action"].shape),
          "captured_frames": int(output["captured"].sum()), "long_memory_peak": int(output["long_entries"].max()),
          "max_absolute_action": float(np.abs(output["action"]).max())})
 
@@ -203,12 +243,13 @@ def shadow(args) -> None:
 def smoke(args) -> None:
     policy = ForgetMeNotPolicy(PolicyConfig.profile("smoke"))
     camera = camera_for(args, smoke=True)
-    env = make_env(args, camera)
+    curriculum = Curriculum(args.level, fixed=True, task_id=args.task)
+    spec = curriculum.spec
+    env = make_env(args, camera, task_id=spec.id, level=curriculum.level)
     heads = TrainingHeads(policy.config.readout_dim)
     optimizer = torch.optim.AdamW(list(policy.parameters()) + list(heads.parameters()), lr=3e-4)
-    curriculum = Curriculum(args.level, fixed=True)
     cursor = EnvironmentCursor(env, curriculum)
-    cursor.reset(seed=args.seed, stand=True)
+    cursor.reset(seed=episode_seed(args.seed, spec.id, curriculum.level, 0, stream="smoke"), stand=args.task is None)
     weights_before = policy.actor_head[-1].weight.detach().clone()
     rows, initial, episodes = collect(policy, heads, cursor, args.steps)
     scores = update(policy, heads, optimizer, rows, initial, epochs=2)
@@ -219,8 +260,10 @@ def smoke(args) -> None:
     with tempfile.TemporaryDirectory(prefix="q1-fmn-smoke-") as temporary:
         checkpoint = Path(temporary) / "checkpoint.pt"
         save_checkpoint(checkpoint, policy, heads, optimizer, curriculum, asdict(camera),
-                        iteration=1, steps=len(rows), episodes=len(episodes))
-        restored, _ = load_checkpoint(checkpoint, torch.device("cpu"))
+                        iteration=1, steps=len(rows), episodes=cursor.started_episodes, root_seed=args.seed)
+        restored, metadata = load_checkpoint(checkpoint, torch.device("cpu"))
+        if metadata["task_id"] != spec.id or metadata["task_input_version"] != INPUT_VERSION:
+            raise AssertionError("FMN restored checkpoint task metadata changed the active task")
         first_obs = rows[0].observation
         with torch.no_grad():
             first = policy(first_obs)
@@ -236,10 +279,11 @@ def smoke(args) -> None:
         recording = [(row.observation, row.reset) for row in rows]
         archive = Path(temporary) / "actor_observations.npz"
         write_recording(archive, recording)
-        replay = read_shadow(restored, archive, camera.height, camera.width)
+        replay = read_shadow(restored, archive, camera.height, camera.width, mode=spec.mode)
         if replay["action"].shape != (args.steps, ACTION_DIM) or not np.isfinite(replay["action"]).all():
             raise AssertionError("FMN shadow actions have invalid shape or values")
-        log({"smoke": "ok", "control_steps": args.steps, "actor_shape": list(replay["action"].shape),
+        log({**task_metadata(spec.id), **task_status(cursor.info), "smoke": "ok", "level": curriculum.level,
+             "control_steps": args.steps, "actor_shape": list(replay["action"].shape), "episodes": episodes,
              "camera_shape": [camera.height, camera.width], "fresh_camera_frames": int(replay["captured"].sum()),
              "recent_memory_peak": int(replay["recent_entries"].max()),
              "long_memory_peak": int(replay["long_entries"].max()), "checkpoint_bytes": checkpoint.stat().st_size,
@@ -253,20 +297,28 @@ def positive(value: str) -> int:
     return number
 
 
-def environment_flags(parser, *, dr: bool, max_steps: int = 2400, seed: int = 42) -> None:
+def environment_flags(parser, *, dr: bool, max_steps: int = 2400, seed: int | None = 42) -> None:
     parser.add_argument("--model", required=True, type=Path, help="Q1 MuJoCo XML")
     parser.add_argument("--camera", type=Path, help="JSON keyword arguments for q1_core.Camera")
-    parser.add_argument("--level", type=int, choices=LEVELS, default=0)
-    parser.add_argument("--seed", type=int, default=seed)
+    task_flag(parser)
+    parser.add_argument("--level", type=int, default=0, help="difficulty level for the selected task")
+    parser.add_argument("--seed", type=int, default=seed, help="root seed for episode sampling")
     parser.add_argument("--max-steps", type=positive, default=max_steps)
     parser.add_argument("--dr", action=argparse.BooleanOptionalAction, default=dr)
+
+
+def task_flag(parser) -> None:
+    parser.add_argument("--task", choices=TASKS["fmn"],
+                        help="task ID (defaults to the checkpoint's task or round_trip)")
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
+    listing = commands.add_parser("tasks", help="list FMN tasks, scenes, and difficulty levels")
+    listing.set_defaults(run=list_tasks)
     training = commands.add_parser("train", help="collect and update recurrent PPO")
-    environment_flags(training, dr=True)
+    environment_flags(training, dr=True, seed=None)
     training.add_argument("--device", default="cpu")
     training.add_argument("--profile", choices=("q1", "paper", "smoke"))
     training.add_argument("--fixed-level", action="store_true")
@@ -278,7 +330,7 @@ def main(argv: list[str] | None = None) -> None:
     training.add_argument("--resume", type=Path)
     training.set_defaults(run=train)
 
-    evaluation = commands.add_parser("eval", help="evaluate completed standing or round-trip episodes")
+    evaluation = commands.add_parser("eval", help="evaluate completed task or standing episodes")
     environment_flags(evaluation, dr=False, seed=314159)
     evaluation.add_argument("--device", default="cpu")
     evaluation.add_argument("--checkpoint", required=True, type=Path)
@@ -290,6 +342,7 @@ def main(argv: list[str] | None = None) -> None:
     evaluation.set_defaults(run=evaluate)
 
     shadows = commands.add_parser("shadow", help="run on recorded actor packets without a simulator or motor")
+    task_flag(shadows)
     shadows.add_argument("--device", default="cpu")
     shadows.add_argument("--checkpoint", required=True, type=Path)
     shadows.add_argument("--input", required=True, type=Path)
@@ -302,13 +355,14 @@ def main(argv: list[str] | None = None) -> None:
     probe.set_defaults(run=smoke, device="cpu")
 
     args = parser.parse_args(argv)
-    if getattr(args, "seed", 0) < 0:
+    seed = getattr(args, "seed", None)
+    if seed is not None and seed < 0:
         parser.error("--seed must be nonnegative")
     if getattr(args, "learning_rate", None) is not None and not 0.0 < args.learning_rate < float("inf"):
         parser.error("--learning-rate must be finite and positive")
-    if args.device == "cpu":
+    if getattr(args, "device", None) == "cpu":
         torch.set_num_threads(1)
-    torch.manual_seed(getattr(args, "seed", 0))
+    torch.manual_seed(0 if seed is None else seed)
     args.run(args)
 
 

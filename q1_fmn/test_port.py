@@ -1,8 +1,11 @@
 """Regression checks for FMN selection, timestamps, and deployment boundaries."""
 
+import io
+import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,12 +13,13 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from q1_core import Camera, NOMINAL, Q1Env
+from q1_core import Camera, NOMINAL, Q1Env, action_target
 from q1_core.course import Terrain
+from q1_core.registry import DEFAULT_TASK, INPUT_VERSION, TASKS
 
-from .__main__ import read_shadow, write_recording
+from .__main__ import main, read_shadow, write_recording
 from .policy import ForgetMeNotPolicy, PolicyConfig, relative_pose_features
-from .task import Curriculum, supported_landing
+from .task import Curriculum, EpisodeStats, episode_seed, landing_support
 
 
 def packet(*, age: float = 0.0, visible: bool = True, depth_m: float = 1.0) -> dict[str, np.ndarray]:
@@ -25,6 +29,13 @@ def packet(*, age: float = 0.0, visible: bool = True, depth_m: float = 1.0) -> d
             "goal": np.array([2, 0], dtype=np.float32), "gait": np.array([0, 1, 0.6], dtype=np.float32),
             "depth": np.full((28, 40), depth_m if visible else 0.0, dtype=np.float32),
             "valid": np.array([visible], dtype=np.float32), "age": np.array([age], dtype=np.float32)}
+
+
+def run_cli(*args: str) -> list[dict]:
+    sink = io.StringIO()
+    with redirect_stdout(sink):
+        main(list(args))
+    return [json.loads(line) for line in sink.getvalue().splitlines()]
 
 
 class MemoryTests(unittest.TestCase):
@@ -143,8 +154,18 @@ class CurriculumTests(unittest.TestCase):
         env = SimpleNamespace(terrain=terrain)
         info = {"touchdown": np.array([True, True]),
                 "landing_world": np.array([[0.340, 0.100, 0.0], [0.200, 0.100, 0.0]]),
-                "landing_rotation": np.repeat(np.eye(3)[None], 2, axis=0)}
-        self.assertEqual((2, 1), supported_landing(env, info))
+                "landing_rotation": np.repeat(np.eye(3)[None], 2, axis=0),
+                "landing_surface": np.zeros(2)}
+        partial, full = landing_support(env, info)
+        self.assertGreater(partial, 0.0)
+        self.assertLess(partial, 1.0)
+        self.assertAlmostEqual(full, 1.0)
+        info.update(returning=False, outbound_reached=False, double_support=True,
+                    delta=np.zeros(3), metrics={}, task_metrics={}, task_reward=0.0)
+        stats = EpisodeStats(1, False, DEFAULT_TASK["fmn"])
+        output = SimpleNamespace(decision=SimpleNamespace(captured=False))
+        self.assertEqual(3.0, stats.step(env, packet(), packet(), 3.0, info, output))
+        self.assertEqual(1, stats.supported_touchdowns)
 
     def test_advances_on_successful_round_trips_and_excludes_stand(self):
         curriculum = Curriculum(window=4)
@@ -158,6 +179,47 @@ class CurriculumTests(unittest.TestCase):
         for _ in range(4):
             restored.observe({"level": 1, "stand": False, "round_trip_success": False})
         self.assertEqual(0, restored.level)
+
+    def test_climb_curriculum_uses_task_outcomes_and_extra_level(self):
+        curriculum = Curriculum(3, window=4, task_id="climb")
+        outcome = {"task_id": "climb", "level": 3, "stand": False, "task_success": True,
+                   "round_trip_success": False}
+        for _ in range(4):
+            curriculum.observe({**outcome, "task_id": "climb_down"})
+        self.assertEqual(3, curriculum.level)
+        for _ in range(4):
+            curriculum.observe(outcome)
+        self.assertEqual(4, curriculum.level)
+        restored = Curriculum.from_state_dict(curriculum.state_dict())
+        self.assertEqual(4, restored.level)
+        self.assertEqual("climb", restored.spec.id)
+        with self.assertRaisesRegex(ValueError, "curriculum task climb"):
+            Curriculum.from_state_dict(curriculum.state_dict(), task_id="climb_down")
+        with self.assertRaisesRegex(ValueError, "supports levels"):
+            Curriculum(4, task_id="stairs_up")
+
+    def test_task_list_exposes_registry_in_order(self):
+        result, = run_cli("tasks")
+        self.assertEqual(DEFAULT_TASK["fmn"], result["default_task"])
+        self.assertEqual(INPUT_VERSION, result["task_input_version"])
+        declared = [task["id"] for task in result["tasks"]]
+        self.assertEqual(list(TASKS["fmn"]), declared)
+        self.assertEqual([
+            "round_trip", "flat", "start_stop", "velocity", "threshold", "hurdles", "corridor", "furniture",
+            "ramp", "cross_slope", "rough", "rubble", "stairs_up", "stairs_down", "climb", "climb_down",
+        ], declared)
+
+    def test_episode_seed_namespaces_separate_tasks_levels_streams_and_indices(self):
+        legacy = DEFAULT_TASK["fmn"]
+        keys = [(root_seed, spec.id, level, index, stream)
+                for root_seed in (0, 42) for spec in TASKS["fmn"].values() if spec.id != legacy
+                for level in spec.levels for index in (0, 1) for stream in ("train", "eval")]
+        seeds = [episode_seed(root, task, level, index, stream=stream) for root, task, level, index, stream in keys]
+        self.assertEqual(len(keys), len(set(seeds)))
+        self.assertEqual(seeds, [episode_seed(root, task, level, index, stream=stream)
+                                 for root, task, level, index, stream in keys])
+        self.assertEqual([42, 43], [episode_seed(42, legacy, 2, index, stream="eval") for index in (0, 1)])
+        self.assertNotIn(episode_seed(42, legacy, 2, 0, stream="train"), (42, 43))
 
 
 @unittest.skipUnless(os.environ.get("Q1_FMN_TEST_MODEL"), "requires Q1_FMN_TEST_MODEL")
@@ -181,6 +243,133 @@ class EnvironmentTests(unittest.TestCase):
         self.assertFalse(bool(obs["valid"][0]))
         self.assertFalse(bool(obs["depth"].any()))
         self.assertGreater(float(obs["age"][0]), 0.0)
+
+    def test_registered_tasks_train_evaluate_and_smoke(self):
+        with tempfile.TemporaryDirectory(prefix="q1-fmn-tasks-test-") as temporary:
+            directory = Path(temporary)
+            camera = directory / "camera.json"
+            camera.write_text(json.dumps({"width": 40, "height": 28}))
+            common = ("--model", os.environ["Q1_FMN_TEST_MODEL"], "--max-steps", "2", "--seed", "42")
+            for spec in TASKS["fmn"].values():
+                with self.subTest(task=spec.id):
+                    level = 1 if spec.id == DEFAULT_TASK["fmn"] else spec.max_level
+                    task = ("--task", spec.id, "--level", str(level))
+                    checkpoint = str(directory / f"{spec.id}.pt")
+                    trace = directory / f"{spec.id}.jsonl"
+                    recording = str(directory / f"{spec.id}.npz")
+                    trained, = run_cli("train", *common, *task, "--camera", str(camera), "--no-dr", "--fixed-level",
+                                       "--profile", "smoke", "--horizon", "2", "--epochs", "1", "--out", checkpoint)
+                    self.assertEqual(spec.id, trained["task_id"])
+                    self.assertEqual(INPUT_VERSION, trained["task_input_version"])
+                    self.assertEqual(level, trained["course_level"])
+                    self.assertEqual(2, trained["steps"])
+                    self.assertEqual(1, len(trained["episodes"]))
+                    self.assertGreater(trained["gradient_norm"], 0.0)
+                    self.assertLess(trained["rollout_replay_log_prob_error"], 1e-4)
+
+                    evaluated, = run_cli("eval", *common, *task, "--checkpoint", checkpoint,
+                                         "--trace", str(trace), "--record", recording)
+                    result, = evaluated["episodes"]
+                    self.assertEqual(spec.id, evaluated["checkpoint_task_id"])
+                    self.assertEqual(spec.id, result["task_id"])
+                    self.assertEqual(spec.mode, result["mode"])
+                    self.assertEqual(episode_seed(42, spec.id, level, 0, stream="eval"), result["episode_seed"])
+                    self.assertNotEqual(trained["episodes"][0]["episode_seed"], result["episode_seed"])
+                    self.assertEqual(2, result["steps"])
+                    self.assertTrue(result["terminated"] or result["truncated"])
+                    self.assertNotEqual("running", result["termination"])
+                    self.assertIsInstance(result["task_success"], bool)
+                    self.assertGreater(len(result["mean_gait_metrics"]), 0)
+                    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+                    self.assertEqual(result["steps"], len(rows))
+                    self.assertEqual(result["episode_seed"], rows[-1]["episode_seed"])
+                    self.assertEqual(result["stage"], rows[-1]["stage"])
+                    self.assertEqual(result["termination"], rows[-1]["termination"])
+                    self.assertEqual(result["collisions"], rows[-1]["collisions"])
+                    self.assertEqual(result["platform_reached"], rows[-1]["platform_reached"])
+
+                    smoked, = run_cli("smoke", *common, *task, "--steps", "2")
+                    self.assertEqual(spec.id, smoked["task_id"])
+                    self.assertEqual("ok", smoked["smoke"])
+                    self.assertEqual([2, 22], smoked["actor_shape"])
+                    if spec.mode in ("climb", "traverse"):
+                        shadow_output = directory / f"{spec.id}-actions.npz"
+                        shadowed, = run_cli("shadow", "--checkpoint", checkpoint, "--input", recording,
+                                            "--out", str(shadow_output))
+                        self.assertEqual(spec.mode, shadowed["mode"])
+                        with np.load(shadow_output, allow_pickle=False) as archive:
+                            for index, row in enumerate(rows):
+                                action = np.asarray(row["action"], dtype=np.float32)
+                                target = action_target(action, mode=spec.mode)
+                                np.testing.assert_allclose(archive["action"][index], action, atol=1e-7, rtol=0)
+                                np.testing.assert_allclose(archive["joint_target_rad"][index], target, atol=1e-7, rtol=0)
+                                np.testing.assert_array_equal(row["joint_target_rad"], target)
+                                self.assertFalse(np.array_equal(target, action_target(action, mode="walk")))
+
+    def test_resume_task_and_cross_task_replay(self):
+        with tempfile.TemporaryDirectory(prefix="q1-fmn-resume-test-") as temporary:
+            directory = Path(temporary)
+            camera = directory / "camera.json"
+            camera.write_text(json.dumps({"width": 40, "height": 28}))
+            checkpoint = str(directory / "checkpoint.pt")
+            recording = str(directory / "actor_inputs.npz")
+            trace = directory / "trace.jsonl"
+            shadow_output = directory / "shadow.npz"
+            common = ("--model", os.environ["Q1_FMN_TEST_MODEL"], "--max-steps", "2")
+            train = ("train", *common, "--no-dr", "--horizon", "2", "--epochs", "1", "--out", checkpoint)
+            trained, = run_cli(*train, "--task", "climb", "--level", "4", "--fixed-level", "--profile", "smoke",
+                               "--camera", str(camera), "--seed", "26006")
+            resumed, = run_cli(*train, "--resume", checkpoint)
+            self.assertEqual("climb", resumed["task_id"])
+            self.assertEqual(4, resumed["course_level"])
+            self.assertEqual((2, 4), (resumed["iteration"], resumed["steps"]))
+            self.assertEqual(26006, resumed["seed"])
+            first, = trained["episodes"]
+            second, = resumed["episodes"]
+            self.assertEqual((0, 1), (first["episode_index"], second["episode_index"]))
+            self.assertEqual(episode_seed(26006, "climb", 4, 1, stream="train"), second["episode_seed"])
+            self.assertNotEqual(first["episode_seed"], second["episode_seed"])
+            with self.assertRaisesRegex(ValueError, "checkpoint task climb"):
+                run_cli(*train, "--resume", checkpoint, "--task", "flat")
+
+            evaluate = ("eval", *common, "--checkpoint", checkpoint)
+            default, = run_cli(*evaluate, "--level", "4")
+            self.assertEqual("climb", default["task_id"])
+            changed, = run_cli(*evaluate, "--task", "velocity", "--record", recording, "--trace", str(trace))
+            self.assertEqual("climb", changed["checkpoint_task_id"])
+            self.assertEqual("velocity", changed["task_id"])
+            shadowed, = run_cli("shadow", "--task", "velocity", "--input", recording, "--checkpoint", checkpoint,
+                                "--out", str(shadow_output))
+            self.assertEqual("velocity", shadowed["task_id"])
+            with np.load(shadow_output, allow_pickle=False) as archive:
+                expected = [json.loads(line)["joint_target_rad"] for line in trace.read_text().splitlines()]
+                np.testing.assert_allclose(archive["joint_target_rad"], expected, atol=1e-7, rtol=0)
+
+    def test_cross_task_eval_pairs_reset_observations_across_checkpoints(self):
+        with tempfile.TemporaryDirectory(prefix="q1-fmn-seed-pairing-test-") as temporary:
+            directory = Path(temporary)
+            camera = directory / "camera.json"
+            camera.write_text(json.dumps({"width": 40, "height": 28}))
+            common = ("--model", os.environ["Q1_FMN_TEST_MODEL"], "--max-steps", "2", "--seed", "2026")
+            results, recordings = [], []
+            for source in ("flat", "velocity"):
+                checkpoint = str(directory / f"{source}.pt")
+                recording = directory / f"{source}.npz"
+                run_cli("train", *common, "--task", source, "--no-dr", "--fixed-level", "--profile", "smoke",
+                        "--camera", str(camera), "--horizon", "2", "--epochs", "1", "--out", checkpoint)
+                evaluated, = run_cli("eval", *common, "--task", "climb", "--level", "4", "--episodes", "2", "--dr",
+                                     "--record", str(recording), "--checkpoint", checkpoint)
+                self.assertEqual(source, evaluated["checkpoint_task_id"])
+                results.append([episode["episode_seed"] for episode in evaluated["episodes"]])
+                recordings.append(recording)
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(2, len(set(results[0])))
+            with np.load(recordings[0], allow_pickle=False) as first, np.load(recordings[1], allow_pickle=False) as second:
+                self.assertEqual(first["reset"].sum(), 2)
+                self.assertEqual(second["reset"].sum(), 2)
+                for field in first.files:
+                    np.testing.assert_array_equal(first[field][first["reset"]], second[field][second["reset"]],
+                                                  err_msg=field)
 
 
 if __name__ == "__main__":

@@ -74,3 +74,100 @@ class Navigator:
         else:
             gait = [0., 1., 1.]
         return tuple(np.asarray(a, np.float32) for a in (goal, cmd, gait))
+
+
+class DailyNavigator(Navigator):
+    """Open-loop commands or sparse user waypoints tracked by the onboard FK estimate.
+
+    Receives no terrain, contact or simulator state. Waypoint switches, including
+    the pause before descending a platform, never depend on a privileged outcome.
+    """
+
+    def __init__(self, model, route, speed, duty, phase, mode, level, rng):
+        super().__init__(model, route[0], speed, duty, phase, False)
+        self.route = np.asarray(route, float).copy()
+        self.index = self.tick = self.segment = 0
+        self.mode = mode
+        self.stage = "approach"
+        self.stops = {}
+        self.program = []
+        if mode == "velocity":
+            sign = rng.choice((-1., 1.))
+            v = rng.uniform(.20, .26) + .045 * level
+            side = sign * (.13 + .03 * level)
+            turn = -sign * (.48 + .15 * level)
+            self.program = [
+                (25, (0., 0., 0.), "ready"),
+                (85, (v, 0., 0.), "forward"),
+                (85, (0., side, 0.), "lateral"),
+                (80, (-.74 * v, 0., 0.), "reverse"),
+                (75, (0., 0., turn), "turn"),
+                (85, (.73 * v, -.65 * side, -.4 * turn), "diagonal"),
+            ]
+        if mode == "start_stop":
+            self.stops[0] = 65
+        if mode == "traverse":
+            self.stops[len(route) - 2] = 95
+
+    def _velocity(self):
+        elapsed = self.tick
+        for i, (length, cmd, name) in enumerate(self.program):
+            if elapsed < length:
+                self.stage, self.segment = name, i
+                # A short command preview, not a world-space target.
+                return np.asarray(cmd[:2]) * .8, np.asarray(cmd)
+            elapsed -= length
+        self.stage, self.segment = "stop", len(self.program)
+        return np.zeros(2), np.zeros(3)
+
+    def _waypoint(self):
+        if self.mode == "start_stop" and self.tick < 25:
+            self.stage = "ready"
+            return np.zeros(2), np.zeros(3)
+        local = (self.goal - self.xy) @ heading(self.yaw)
+        dist = np.linalg.norm(local)
+        last = self.index == len(self.route) - 1
+        hold = self.stops.get(self.index, 0)
+        if dist <= (.10 if last or hold else .17):
+            if last:
+                self.stage = "stop"
+                return local, np.zeros(3)
+            self.dwell += 1
+            if self.dwell <= hold:
+                self.stage = "pause" if self.mode == "start_stop" else "top_pause"
+                return local, np.zeros(3)
+            self.index += 1
+            self.dwell = 0
+            self.goal[:] = self.route[self.index]
+            local = (self.goal - self.xy) @ heading(self.yaw)
+            dist = np.linalg.norm(local)
+        else:
+            self.dwell = 0
+        self.stage = "move"
+        if self.mode == "start_stop":
+            self.stage = "restart" if self.index else "start"
+        elif self.mode in ("climb", "traverse"):
+            self.stage = "descend" if self.mode == "traverse" and self.index == len(self.route)-1 else "ascend"
+        cmd = np.zeros(3)
+        cmd[:2] = min(self.speed, 1.45 * dist) * local / max(1.e-5, dist)
+        cmd[1] = np.clip(cmd[1], -.20, .20)
+        desired = np.arctan2(local[1], local[0])
+        cmd[2] = np.clip(1.45 * desired, -.75, .75) if dist > .20 else 0.
+        return local, cmd
+
+    def observe(self, imu, q):
+        self._track(imu, q)
+        if not self.speed:
+            self.stage = "stand"
+            goal, cmd = np.zeros(2), np.zeros(3)
+        elif self.mode == "velocity":
+            goal, cmd = self._velocity()
+        else:
+            goal, cmd = self._waypoint()
+        if np.linalg.norm(cmd) > 1.e-5:
+            gait = [np.sin(2*np.pi*self.phase), np.cos(2*np.pi*self.phase), self.duty]
+            self.phase = (self.phase + DT * gait_frequency(cmd)) % 1.
+        else:
+            gait = [0., 1., 1.]
+        self.tick += 1
+        return tuple(np.asarray(a, np.float32) for a in (goal, cmd, gait))

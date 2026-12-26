@@ -7,11 +7,15 @@ Nico Bohlinger, Jan Peters, Carmelo Sferrazza
 
 [Paper](https://arxiv.org/abs/2612.12774) / [Project page](https://forget-me-not-rl.github.io/)
 
-## Q1 分支 · QYRO Q1 V3 人形踏石往返
+## Q1 分支 · QYRO Q1 V3 人形日常运动与遮挡往返
 
 [安装、训练、评估与只读回放](q1_fmn/Q1.md) · [外部模型与来源](q1_core/SOURCES.md) · [双足步态、传感接口和随机化](q1_core/README.md)
 
-`python -m q1_fmn` 提供独立的 PyTorch + MuJoCo 入口，使用 G1 普通踏石任务的前行与遮挡倒退回程设计。22 关节、50 Hz 控制、10 Hz 深度。仅完成 CPU 接口和短更新验证，未提供已训练策略。
+[离线技术报告 · 下载后打开 HTML](Q1_TASKS.html) · [场景参数](q1_core/SCENES.md)
+
+`python -m q1_fmn tasks` 列出 16 个 MuJoCo 任务。保留踏石往返和遮挡倒退，新增起停、全向控制、门槛、家具、坡道、双向楼梯和独立高台等课程。训练用 `--task climb` 选择上台站稳，用 `--task climb_down` 选择上台后下台。策略根据传感器和相对指令自主迈步。
+
+CPU 已验证任务入口、反传、续训和只读回放。0.40 m 与 0.50 m 高台属于实验档，所有高度的自主攀爬能力均未验证。仓库不附模型或已训练策略。
 
 ## QYRO T1-V2 四足版
 

@@ -31,12 +31,29 @@ SOLE_POINTS = np.array([
 SOLE_CENTER = np.array([.0225, 0., -.0411])
 
 
-def action_target(action):
-    """Residual to PD target. Only the knees can cross their V3 limits at these scales."""
+# Climb only. Increase available flexion progressively outside small corrections.
+# These targets are inside the verified mechanical stops. No additional torque.
+CLIMB_LOW = np.array(
+    [-2.30, -.52, -.75, .10, -.70, -.29] + [-2.30, -.80, -.75, .10, -.70, -.29]
+    + [-.21, -.85] + [-2.45, .01, -1.15, -.76] + [-2.45, -1.22, -1.15, -.76], np.float32,
+)
+CLIMB_HIGH = np.array(
+    [.80, .80, .75, 2.30, .37, .29] + [.80, .52, .75, 2.30, .37, .29]
+    + [.21, .85] + [1.38, 1.22, 1.15, 1.48] + [1.38, -.01, 1.15, 1.48], np.float32,
+)
+
+
+def action_target(action, mode="walk"):
+    """Sensor-v1 residual to position command. The task selects the control map."""
     a = np.asarray(action, dtype=np.float32)
     if a.shape != (22,) or not np.isfinite(a).all():
         raise ValueError("Q1 expects 22 finite residual actions")
-    target = NOMINAL + ACTION_SCALE * np.clip(a, -1., 1.)
+    a = np.clip(a, -1., 1.)
+    if mode in ("climb", "traverse"):
+        span = np.where(a >= 0., CLIMB_HIGH - NOMINAL, NOMINAL - CLIMB_LOW)
+        scale = np.minimum(ACTION_SCALE, span)
+        return np.clip(NOMINAL + a * (scale + np.abs(a) * (span - scale)), CLIMB_LOW, CLIMB_HIGH)
+    target = NOMINAL + ACTION_SCALE * a
     target[[3, 9]] = np.maximum(target[[3, 9]], .1)
     return target
 

@@ -13,10 +13,11 @@ from torch.nn import functional as F
 
 from forget_me_not.algorithms.modules.memory_backbones.odometer import pose_step_torch
 from q1_core import JOINTS, NOMINAL
+from q1_core.registry import INPUT_VERSION, task_spec
 
 from .policy import (ACTOR_KEYS, FLAT_DIM, ActorState, ForgetMeNotPolicy, MemoryDecision,
                      PolicyConfig, actor_tensors, flat_fields, proprio_fields)
-from .task import TERRAIN_DIM, Curriculum, RoundTrip, terrain_target
+from .task import LEGACY_TASK, TERRAIN_DIM, Curriculum, EpisodeStats, episode_seed, task_metadata, terrain_target
 
 
 CHECKPOINT_FORMAT = "q1-fmn-ppo-v1"
@@ -74,21 +75,28 @@ class RolloutRow:
 class EnvironmentCursor:
     """Keep episode state across collection chunks and reset on either episode end."""
 
-    def __init__(self, env, curriculum: Curriculum, seed_offset: int = 0):
+    def __init__(self, env, curriculum: Curriculum, seed_offset: int = 0, *, root_seed: int | None = None):
+        if env.task_id != curriculum.spec.id:
+            raise ValueError("FMN environment and curriculum require the same task")
         self.env, self.curriculum = env, curriculum
         self.state: ActorState | None = None
         self.observation = self.info = self.stats = None
         self.started_episodes = seed_offset
+        self.root_seed = root_seed
 
     def reset(self, *, seed: int | None = None, stand: bool | None = None) -> None:
         options = {"level": self.curriculum.level}
+        if seed is None and self.root_seed is not None:
+            seed = episode_seed(self.root_seed, self.env.task_id, self.curriculum.level,
+                                self.started_episodes, stream="train")
         if seed is not None:
             options["seed"] = seed
         if stand is not None:
             options["stand"] = stand
         self.state = None
         self.observation, self.info = self.env.reset(**options)
-        self.stats = RoundTrip(self.curriculum.level, bool(self.info["stand"]))
+        self.stats = EpisodeStats(self.curriculum.level, bool(self.info["stand"]), self.env.task_id,
+                                  episode_index=self.started_episodes, episode_seed=seed)
         self.started_episodes += 1
 
     def advance(self, action: np.ndarray, output, long_entries: int) -> tuple[float, bool, bool]:
@@ -228,13 +236,16 @@ def update(policy: ForgetMeNotPolicy, heads: TrainingHeads, optimizer: torch.opt
 
 def save_checkpoint(path: Path, policy: ForgetMeNotPolicy, heads: TrainingHeads,
                     optimizer: torch.optim.Optimizer, curriculum: Curriculum,
-                    camera: dict, *, iteration: int, steps: int, episodes: int) -> None:
+                    camera: dict, *, iteration: int, steps: int, episodes: int, root_seed: int | None = None) -> None:
     record = {
         "format": CHECKPOINT_FORMAT, "joints": list(JOINTS), "policy_config": asdict(policy.config),
+        **task_metadata(curriculum.spec.id),
         "actor_keys": list(ACTOR_KEYS), "camera": camera, "policy": policy.state_dict(),
         "heads": heads.state_dict(), "optimizer": optimizer.state_dict(), "curriculum": curriculum.state_dict(),
         "iteration": iteration, "steps": steps, "episodes": episodes, "torch_rng": torch.get_rng_state(),
     }
+    if root_seed is not None:
+        record["root_seed"] = root_seed
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as file:
         temporary = Path(file.name)
@@ -252,6 +263,11 @@ def load_checkpoint(path: Path, device: torch.device) -> tuple[ForgetMeNotPolicy
     if (record.get("format") != CHECKPOINT_FORMAT or record.get("joints") != list(JOINTS)
             or record.get("actor_keys") != list(ACTOR_KEYS)):
         raise ValueError(f"Invalid Q1 FMN checkpoint or observation/actuator layout: {path}")
+    if "task_id" not in record and "task_input_version" not in record:
+        record.update(task_metadata(LEGACY_TASK))
+    if not isinstance(record.get("task_id"), str) or record.get("task_input_version") != INPUT_VERSION:
+        raise ValueError(f"Invalid Q1 FMN checkpoint task input version: {path}")
+    task_spec("fmn", record["task_id"])
     policy = ForgetMeNotPolicy(PolicyConfig(**record["policy_config"]))
     policy.load_state_dict(record["policy"])
     return policy.to(device), record

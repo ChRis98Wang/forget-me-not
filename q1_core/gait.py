@@ -10,8 +10,23 @@ from .prepare import FOOT_BODIES, FOOT_SPHERE_RADIUS
 class FootSensors:
     """Count load-bearing terrain contacts, aggregating all physics substeps."""
 
-    def __init__(self, model):
+    def __init__(self, model, climbing=False):
         self.model = model
+        self.platform = mj.mj_name2id(model, mj.mjtObj.mjOBJ_GEOM, "platform")
+        self.barriers = {i for i in range(model.ngeom)
+                         if (model.geom(i).name or "").startswith("barrier_")}
+        self.braces = set()
+        if climbing:
+            if self.platform < 0:
+                raise ValueError("climbing requires an independent platform")
+            # The verified V3 has wrist boxes and knee-link cylinders. There are
+            # no fingers, hooks or adhesion. Only top-facing contacts can brace.
+            for side in ("left", "right"):
+                for suffix in ("wrist_yaw_link", "knee_link"):
+                    body = model.body(f"{side}_{suffix}")
+                    if not body.geomnum[0]:
+                        raise ValueError(f"{body.name} has no contact primitive")
+                    self.braces.add(body.id)
         self.ids = [model.body(name).id for name in FOOT_BODIES]
         self.geoms = np.array([[model.geom(f"{name}_foot_{j}").id for j in range(5)]
                                for name in FOOT_BODIES])
@@ -30,6 +45,10 @@ class FootSensors:
         self.landing_surface = np.zeros(2)
         self.samples = 0
         self.body_hit = False
+        self.obstacle_force = 0.
+        self.slope_load = 0.
+        self.platform_load = np.zeros(2)
+        self.assist_force = 0.
 
     def record(self, data, velocity):
         self.samples += 1
@@ -42,16 +61,28 @@ class FootSensors:
                 continue
             mj.mj_contactForce(self.model, data, k, self.wrench)
             normal_force = max(0., self.wrench[0])
+            # Contact normal points from geom1 to geom2. Reorient it from the
+            # world surface to the robot, including for reversed geom order.
+            vertical = contact.frame[2] * (1. if contact.geom[0] == a else -1.)
             if b not in self.index:
-                self.body_hit |= normal_force > 8.
+                if (a == self.platform and vertical >= .90
+                        and self.model.geom_bodyid[b] in self.braces):
+                    self.assist_force = max(self.assist_force, normal_force * vertical)
+                elif a in self.barriers and not self.braces:
+                    self.obstacle_force = max(self.obstacle_force, normal_force)
+                else:
+                    self.body_hit |= normal_force > 8.
                 continue
-            # A vertical riser is an obstacle, not a support surface.
-            vertical = abs(contact.frame[2])
-            if vertical < .65:
+            if a in self.barriers or vertical < .65:
+                self.obstacle_force = max(self.obstacle_force, normal_force)
                 continue
             foot, point = self.index[b]
             load = normal_force * vertical
             self.load[foot, point] += load
+            if self.model.geom_type[a] == mj.mjtGeom.mjGEOM_HFIELD:
+                self.slope_load += load
+            if a == self.platform:
+                self.platform_load[foot] += load
             substep_load[foot] += load
             if substep_load[foot] > 3. and self.landing_substep[foot] < 0:
                 # mj_step contact geometry still corresponds to the pre-integration pose.
@@ -63,6 +94,8 @@ class FootSensors:
                 top = data.geom_xpos[a, 2]
                 if self.model.geom_type[a] == mj.mjtGeom.mjGEOM_BOX:
                     top += self.model.geom_size[a, 2]
+                if self.model.geom_type[a] == mj.mjtGeom.mjGEOM_HFIELD:
+                    top = contact.pos[2]
                 self.landing_surface[foot] = top
             mj.mj_jac(self.model, data, self.jac, None, contact.pos, self.ids[foot])
             speed = np.linalg.norm(self.jac[:2] @ velocity)
@@ -85,6 +118,9 @@ class FootSensors:
         yaw = np.arctan2(rot[:, 1, 0], rot[:, 0, 0]) - pose[3]
         return dict(feet=local.astype(np.float32), foot_yaw=np.arctan2(np.sin(yaw), np.cos(yaw)),
                     foot_world=feet, contact=contact,
+                    slope_load=self.slope_load/max(1, self.samples),
+                    platform_load=self.platform_load.copy() / max(1, self.samples),
+                    obstacle_force=float(self.obstacle_force), assist_force=float(self.assist_force),
                     landing_world=self.landing_world.copy(),
                     landing_rotation=self.landing_rotation.copy(),
                     landing_substep=self.landing_substep.copy(),
@@ -143,11 +179,15 @@ class GaitScore:
                 expected = np.clip(speed / gait_frequency(cmd), .10, .37)
                 if not self.stepped[i]:
                     expected *= .5
-                tiny = distance < .46 * expected or self.air[i] < .10 or touchdown.all()
+                # Turning in place also needs alternating support. A short
+                # translational stride is correct during pure yaw commands.
+                rotating = speed < .04 and abs(cmd[2]) > .15
+                tiny = (not rotating and distance < .46 * expected) or self.air[i] < .10 or touchdown.all()
                 shuffle += float(tiny)
                 if not tiny:
                     alternate += 1. if i != self.last_side else -1.
-                    stride += np.exp(-((distance - expected) / .105) ** 2)
+                    if not rotating:
+                        stride += np.exp(-((distance - expected) / .105) ** 2)
                     self.last_side = i
                     self.stepped[i] = True
             self.anchor[i] = landing

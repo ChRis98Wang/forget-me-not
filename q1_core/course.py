@@ -1,8 +1,11 @@
 """One source of geometry for simulation, optical depth and privileged labels."""
 from dataclasses import dataclass
+from functools import lru_cache
 from xml.etree import ElementTree as ET
 
 import numpy as np
+
+from .contract import SOLE_CENTER, SOLE_POINTS
 
 
 @dataclass
@@ -111,3 +114,48 @@ def support_fraction(terrain, footprint, support_height, *, tol=.008):
         clipped = clip_rectangle(footprint, (xs[ix], xs[ix + 1], ys[iy], ys[iy + 1]))
         contact_area += shoelace(clipped)
     return float(np.clip(contact_area / total, 0., 1.))
+
+
+def polygon_center(xy):
+    following = np.roll(xy, -1, axis=0)
+    cross = xy[:, 0] * following[:, 1] - xy[:, 1] * following[:, 0]
+    return ((xy + following) * cross[:, None]).sum(0) / (3 * cross.sum())
+
+
+def sole_quadrature(vertices, resolution=0.014):
+    """Area of each clipped square and its centroid over the actual sole polygon."""
+    xy = np.asarray(vertices, dtype=np.float64)[:, :2]
+    low, high = xy.min(axis=0), xy.max(axis=0)
+    xs = np.linspace(low[0], high[0], int(np.ceil((high[0] - low[0]) / resolution)) + 1)
+    ys = np.linspace(low[1], high[1], int(np.ceil((high[1] - low[1]) / resolution)) + 1)
+    centers, weights = [], []
+    for x0, x1 in zip(xs[:-1], xs[1:]):
+        for y0, y1 in zip(ys[:-1], ys[1:]):
+            clipped = clip_rectangle(xy, (x0, x1, y0, y1))
+            area = shoelace(clipped)
+            if area > 1e-12:
+                centers.append(polygon_center(clipped))
+                weights.append(area)
+    return np.asarray(centers, np.float32), np.asarray(weights, np.float32)
+
+
+@lru_cache(maxsize=1)
+def _weighted_sole():
+    xy, weights = sole_quadrature(SOLE_POINTS)
+    points = np.column_stack((xy, np.full(len(xy), SOLE_CENTER[2])))
+    return points - SOLE_CENTER, weights.astype(float)
+
+
+def landing_fraction(terrain, info, side, tol=.008):
+    """Diagnostic only. Estimate contact area at the actual first loaded substep."""
+    center = info["landing_world"][side]
+    rotation = info["landing_rotation"][side]
+    if getattr(terrain, "_heightfield", None) is None:
+        polygon = center + (SOLE_POINTS - SOLE_CENTER) @ rotation.T
+        return support_fraction(terrain, polygon[:, :2], info["landing_surface"][side], tol=tol)
+    # A pitched shoe can be flush with a ramp whose two ends differ in height.
+    offsets, weights = _weighted_sole()
+    samples = center + offsets @ rotation.T
+    z = terrain.height(samples[:, 0], samples[:, 1])
+    supported = (z > -.30) & (np.abs(z - samples[:, 2]) <= tol)
+    return float(np.average(supported, weights=weights))
